@@ -705,12 +705,30 @@ placement. Companion 0.7.0 no longer has the manual `repair_restored_tabs`,
 actions; an older companion that still has them works with this CLI, which never
 calls them. Per-window login journals make a partial browser retry idempotent.
 Periodic checkpoints capture Chrome read-only by window title once the login
-verified its Chrome restore; a window that cannot be told apart from another by
+verified its Chrome restore, a manual save accepted the live windows, or the
+restore ended with saved windows left unpaired; a window that cannot be told apart from another by
 title keeps its tabs and is marked placement-unknown. When a category's capture is
 incomplete, the checkpoint keeps that category's last-good data and reports the
 retention as partial state on stderr. A successful startup or explicit acceptance
 of a complete capture in the same login permits later intentional closes to be
 saved normally.
+
+When this login's Chrome restore ended and its receipt lists unpaired saved
+windows, periodic checkpoints capture live Chrome as well, so a window the user
+closes during the day is not resurrected by the next login. The unpaired saved
+windows stay in the recipe for the rest of the login, each tagged with that
+login in `carried_unpaired`, and `wsctl browser reopen` can still open them.
+They are found by the tag, not by their label. A carried window whose tab URLs
+equal a live window's (it was reopened) is not carried again. The first capture
+takes the windows from the recipe the receipt describes (the receipt's
+`source_browser_digest` must equal the recipe's digest; otherwise nothing is
+carried). The next login drops every window tagged by an earlier login before it
+reconciles, and neither reconciles nor reports it. While the browsers stage is
+still running or waiting, and when no window is unpaired, the recipe stays
+frozen. A manual `wsctl save` captures only live windows. Carried windows are
+never archived by Workspace Off (it archives from a live capture); while their
+workspace is switched off they are hidden from restores like other recipe
+windows.
 Full saves and tmux autosaves also refuse to replace a saved physical-monitor
 layout with an explicit fallback output such as `None-1`; the existing checkpoint
 remains available until the display driver recovers.

@@ -110,8 +110,10 @@
     URLs single it out and places it with its current content; windows that
     stay unpaired fail only their own item and are never closed or guessed;
   - periodic checkpoints capture Chrome read-only by window title, but only
-    after the login verified its Chrome restore or a manual save accepted the
-    live windows; the final save still keeps the last periodic recipe;
+    after the login verified its Chrome restore, a manual save accepted the
+    live windows, or the restore ended with unpaired saved windows (these are
+    carried in the recipe, tagged with the login, until the next login drops
+    them); the final save still keeps the last periodic recipe;
   - after pairing, placement-only restore (companion 0.5.8) binds each item
     only to its native window ID, type, incognito flag and profile, so pages
     that load, redirect or open tabs during the login restore, and new
@@ -202,8 +204,9 @@
   removed the option with the transaction.
 - **`save --auto` keeps the guards whose replacements have not landed.**
   - Until milestone 8 it never captured Chrome. It now reads Chrome by window
-    title once this login verified its Chrome restore or a manual save
-    accepted the live windows; until then, and after a failed or ambiguous
+    title once this login verified its Chrome restore, a manual save
+    accepted the live windows, or its restore ended with unpaired saved
+    windows, which stay in the recipe tagged with the login; until then, and after a failed or ambiguous
     read, it retains the recipe and its observation witness. The final save
     never reads Chrome.
   - Topology or login changes and a fallback display skip the whole
