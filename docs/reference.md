@@ -728,10 +728,11 @@ carried). The next login drops every window tagged by an earlier login before it
 reconciles, and neither reconciles nor reports it. While the browsers stage is
 still running or waiting, when no window is unpaired, and when the restore
 failed or left paired windows unverified (their live placement is not the saved
-one), the recipe stays frozen. A manual `wsctl save` captures only live windows. Carried windows are
-never archived by Workspace Off (it archives from a live capture); while their
-workspace is switched off they are hidden from restores like other recipe
-windows.
+one), the recipe stays frozen. A manual `wsctl save` captures only live windows.
+A profile whose windows are all carried (Chrome did not show it at login) does
+not count as a profile the capture missed. Carried windows are never archived
+by Workspace Off (it archives from a live capture): a carried window whose
+workspace is switched off is no longer carried from the next checkpoint on.
 Full saves and tmux autosaves also refuse to replace a saved physical-monitor
 layout with an explicit fallback output such as `None-1`; the existing checkpoint
 remains available until the display driver recovers.
