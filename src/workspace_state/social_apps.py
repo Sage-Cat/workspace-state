@@ -583,7 +583,8 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             notebooks: dict[int, str | None] = {}
 
             def notebook_of(window: dict[str, Any]) -> str | None:
-                if window["id"] not in notebooks:
+                # A new window may show before its process opens the database: only a found notebook is kept.
+                if notebooks.get(window["id"]) is None:
                     notebooks[window["id"]] = trilium_notebook(window.get("pid"))
                 return notebooks[window["id"]]
 

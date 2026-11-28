@@ -766,6 +766,22 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual(flags, [None, None, "--ozone-platform=wayland --new-window"])
         self.assertTrue(all(item[1].get("graceful") for item in launches))
 
+    def test_a_new_window_is_taken_once_its_process_opens_the_saved_notebook(self):
+        launches = self.trilium_launcher(["/a"])
+        saved = self.trilium_records(1)
+        saved["trilium"]["windows"][0]["trilium_dir"] = "/a"
+        answers = iter([None, None])
+        seen = []
+
+        def notebook(pid):
+            seen.append(pid)
+            return next(answers, self.notebooks.get(pid))
+
+        with patch.object(social, "trilium_notebook", side_effect=notebook):
+            result = social.restore_social_apps(saved, timeout=20, workspace="Work", workspace_switch=True)
+        self.assertEqual((int(result), len(launches)), (1, 1))
+        self.assertGreaterEqual(seen.count(8001), 2)
+
     def test_an_existing_window_is_never_taken_or_moved_for_a_new_launch(self):
         self.shell["windows"] = [dict(visible("trilium", 2), pid=7000, workspace=3)]
         launches = self.trilium_launcher(["/a"])
