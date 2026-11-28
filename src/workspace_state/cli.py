@@ -523,26 +523,69 @@ def _accept_browsers(login: dict[str, str] | None) -> None:
         atomic_json(directory / BROWSERS_ACCEPTED, {"schema_version": 1, **login})
 
 
-def _browsers_capturable(login: dict[str, str] | None) -> bool:
-    """Whether a periodic capture may replace the saved Chrome recipe.
+def _browsers_gate(login: dict[str, str] | None) -> str | None:
+    """Why a periodic capture may replace the saved Chrome recipe; None while it may not.
 
-    Until this login verified its Chrome restore, or the user saved Chrome by
-    hand during it, saved windows that were not restored exist only in the
-    recipe; a capture of the live windows would silently drop them.
+    "verified": this login restored its Chrome windows. "accepted": the user
+    saved the live windows by hand. "unpaired": this login's Chrome restore
+    ended, some saved windows stayed unpaired and are carried (see
+    `browser_carry`); that stage is no longer in progress, so nothing waits.
     """
     directory = _seen_directory(login) if login is not None else None
     if directory is None:
-        return False
+        return None
     from .provider_progress import login_status_document
     from .stage_state import stage_document, stage_verified
     stage = stage_document(login_status_document(login), "browsers")
     if stage and stage_verified(stage):
-        return True
+        return "verified"
     try:
         accepted = json.loads((directory / BROWSERS_ACCEPTED).read_text())
     except (OSError, ValueError):
-        return False
-    return accepted == {"schema_version": 1, **login}
+        accepted = None
+    if accepted == {"schema_version": 1, **login}:
+        return "accepted"
+    if stage.get("state") in TERMINAL_STATES and _unpaired_receipt(login) is not None:
+        return "unpaired"
+    return None
+
+
+def _unpaired_receipt(login: dict[str, str]) -> dict[str, Any] | None:
+    """This login's Chrome reconciliation receipt when it lists unpaired saved windows."""
+    directory = _seen_directory(login)
+    try:
+        receipt = json.loads((directory / "browser-reconciliation.json").read_text())
+        context = receipt["operation_context"]
+        listed = receipt["unpaired_windows"]
+        if (context["boot_id"] != login["boot_id"]
+                or context["login_generation"] != login["login_generation"]):
+            return None
+        return receipt if any(labels for labels in listed.values()) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _browsers_capturable(login: dict[str, str] | None) -> bool:
+    """Whether a periodic capture may replace the saved Chrome recipe.
+
+    Until this login's Chrome restore settled, saved windows that were not
+    restored exist only in the recipe; a capture of the live windows would
+    silently drop them. A capture is allowed once this login verified its
+    restore, once the user saved Chrome by hand, or once the restore ended with
+    saved windows left unpaired: the capture then carries those windows, tagged
+    with this login, so they stay in the recipe (and for `wsctl browser
+    reopen`) until the next login drops them. Without it the recipe would stay
+    frozen for the whole session and the next login would find the windows
+    Chrome no longer holds unpaired again.
+    """
+    return _browsers_gate(login) is not None
+
+
+def _restorable(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """The recipe an ordinary restore reads: switched-off parts and earlier logins' carried windows left out."""
+    from .browser_carry import drop_earlier
+    from .workspace_switch import suppress
+    return drop_earlier(suppress(snapshot), _checkpoint_login())
 
 
 def _carry_pending(snapshot: dict[str, Any], previous: dict[str, Any] | None,
@@ -654,12 +697,16 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
         return skip("no checkpoint exists yet; run wsctl save once")
     login = _checkpoint_login()
     # Chrome closes while the final save runs; its windows would look closed.
-    capture_browsers = "browsers" in categories and not final and _browsers_capturable(login)
+    gate = _browsers_gate(login) if "browsers" in categories and not final else None
+    capture_browsers = gate is not None
     captured = set(categories) - ({"browsers"} if not capture_browsers else set())
     protection = placement_guard.for_capture(_seen_directory(login), previous, captured)
+    # Carried windows are not live: they never take part in matching a capture to the recipe.
+    from .browser_carry import carry, without_carried
+    live_previous = without_carried(_browser_state(previous))
     try:
         snapshot = _capture_all(browsers=capture_browsers, browsers_by_title=True, only=captured,
-                                **({"previous_browsers": _browser_state(previous)} if capture_browsers else {}))
+                                **({"previous_browsers": live_previous} if capture_browsers else {}))
     except TopologyChanged as error:
         return skip(str(error))
     conversation_warnings = list(snapshot.get("capture_warnings", {}).get("conversations", []))
@@ -667,8 +714,11 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     if monitor_problem:
         return skip(monitor_problem)
     held = pending.keep_unchanged_clients(snapshot, previous)
+    problem_base = {**previous}
+    if capture_browsers:
+        _set_browser_state(problem_base, live_previous)
     problems = {category: failures for category, failures
-                in _category_problems(snapshot, previous, browsers=capture_browsers).items()
+                in _category_problems(snapshot, problem_base, browsers=capture_browsers).items()
                 if category in captured}
     if previous.get("sessions") and not snapshot.get("sessions") and not problems["terminals"]:
         problems["terminals"].append("tmux capture unexpectedly contains no sessions")
@@ -683,6 +733,14 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
             reason = _retain_last_good(snapshot, previous, category, failures)
             if reason is not None:
                 retained[category] = reason
+    if gate == "unpaired" and "browsers" in fresh:
+        # Saved windows this login left unpaired stay in the recipe, tagged.
+        from .browser_carry import drop_earlier
+        from .workspace_switch import suppress
+        prior = _browser_state(drop_earlier(suppress(copy.deepcopy(previous)), login))
+        chrome = _browser_state(snapshot)
+        if carry(chrome, prior, _unpaired_receipt(login) or {}, login):
+            _set_browser_state(snapshot, chrome)
     kept = {*AUTO_CATEGORIES, "browsers"} - captured
     for category in kept - {"browsers"}:
         field = category.replace("-", "_")
@@ -1963,11 +2021,10 @@ def _place_attached_terminal(snapshot: dict, args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     from . import placement_guard
-    from .workspace_switch import suppress
     with _startup_lock():
         path = getattr(args, "from_history", None)
         snapshot = load_history(path) if path is not None else load()
-        snapshot = suppress(snapshot)
+        snapshot = _restorable(snapshot)
         if getattr(args, "terminal_placement_only", False):
             return _place_attached_terminal(snapshot, args)
         counts = _restore(snapshot, args)
@@ -2388,8 +2445,7 @@ def _finish_deferred(provider: providers.Provider) -> bool:
             return not_failed(_status_stages().get(name))
         # A corrupt/missing checkpoint must stay visible; finalization catches
         # this failure and still warms drives. Do not silently mark it ready.
-        from .workspace_switch import suppress
-        snapshot = suppress(load())
+        snapshot = _restorable(load())
         update_stage(name, "running", f"Restoring {nouns} after cloud drives mounted")
         args = argparse.Namespace(
             category=name, workspace=None, session=None, select=False,
@@ -2510,16 +2566,15 @@ def _startup_workspace_names(
 
 
 def cmd_startup(args: argparse.Namespace) -> int:
-    from .workspace_switch import suppress
     if args.dry_run:
-        dry_counts = _restore(suppress(load()), args, startup=True)
+        dry_counts = _restore(_restorable(load()), args, startup=True)
         return int(not any(dry_counts[category] for category in CATEGORIES))
     set_overall("running", "Restoring saved workspace state")
     # tmux sessions are rebuilt by the terminal restore below; this stage has
     # no work of its own and must not claim completion before any work.
     update_stage("tmux", "skipped", "Part of terminal restore")
     with _startup_lock():
-        snapshot = suppress(load())
+        snapshot = _restorable(load())
         record_restored_snapshot(snapshot.get("created_at"))
         targets = _targets(args.category)
         stages = _status_stages()
