@@ -193,14 +193,41 @@ def trilium_wrapper() -> Path:
     return Path.home() / ".local/bin/trilium-repo"
 
 
-def trilium_notebook(pid: Any) -> str | None:
+TRILIUM_DATABASE = TRILIUM_NOTEBOOK + "/document.db"
+MAX_DESCRIPTORS = 4096
+
+
+def trilium_notebook(pid: Any, proc_root: Path = Path("/proc")) -> str | None:
     """The directory whose `.trilium/data` this Trilium process works on.
 
-    Only `TRILIUM_DATA_DIR` is read from the process environment and nothing
-    else of it is kept.
+    The database the process holds open names it. Chromium overwrites the
+    browser process's environment area with its process title, so
+    `TRILIUM_DATA_DIR` in the environment is only a fallback; of it nothing
+    else is read or kept. A process with databases of several notebooks open
+    names none.
     """
+    process = proc_root / str(pid)
+    found = set()
     try:
-        with (Path("/proc") / str(pid) / "environ").open("rb") as stream:
+        if process.stat().st_uid != os.getuid():
+            return None
+        for index, descriptor in enumerate((process / "fd").iterdir()):
+            if index >= MAX_DESCRIPTORS:
+                break
+            try:
+                target = os.readlink(descriptor)
+            except OSError:
+                continue
+            if target.startswith("/") and target.endswith(TRILIUM_DATABASE) and "\n" not in target:
+                found.add(target[:-len(TRILIUM_DATABASE)])
+    except (OSError, ValueError):
+        pass
+    if len(found) > 1:
+        return None
+    if found:
+        return found.pop() or None
+    try:
+        with (process / "environ").open("rb") as stream:
             if os.fstat(stream.fileno()).st_uid != os.getuid():
                 return None
             values = stream.read(1024 * 1024).split(b"\0")

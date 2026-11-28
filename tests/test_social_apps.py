@@ -830,3 +830,45 @@ class SocialAppTests(unittest.TestCase):
         other["slack"] = {"running": True, "mode": "windowed", "windows": [placement()]}
         with self.assertRaisesRegex(CommandError, "no independent launch"):
             social.restore_social_apps(other, timeout=5, workspace="Work", workspace_switch=True)
+
+
+class TriliumNotebookTests(unittest.TestCase):
+    """Which notebook a Trilium process works on, from a synthetic /proc."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.process = self.root / "4242"
+        (self.process / "fd").mkdir(parents=True)
+
+    def open_file(self, number, target):
+        (self.process / "fd" / str(number)).symlink_to(target)
+
+    def environment(self, *values):
+        (self.process / "environ").write_bytes(b"\0".join(value.encode() for value in values) + b"\0")
+
+    def test_the_open_database_names_the_notebook_when_the_environment_is_overwritten(self):
+        # Chromium writes its process title over the environment area.
+        self.environment("electron --type=browser" + " " * 64)
+        self.open_file(3, "/notes/thesis/.trilium/data/document.db-wal")
+        self.open_file(4, "/notes/thesis/.trilium/data/document.db")
+        self.open_file(5, "/notes/thesis/.trilium/data/log/trilium.log")
+        self.assertEqual(social.trilium_notebook(4242, self.root), "/notes/thesis")
+
+    def test_databases_of_two_notebooks_name_none(self):
+        self.open_file(3, "/notes/a/.trilium/data/document.db")
+        self.open_file(4, "/notes/b/.trilium/data/document.db")
+        self.environment("TRILIUM_DATA_DIR=/notes/a/.trilium/data")
+        self.assertIsNone(social.trilium_notebook(4242, self.root))
+
+    def test_without_an_open_database_the_environment_still_names_it(self):
+        self.open_file(3, "/notes/a/.trilium/data/document.db (deleted)")
+        self.environment("HOME=/home/user", "TRILIUM_DATA_DIR=/notes/a/.trilium/data")
+        self.assertEqual(social.trilium_notebook(4242, self.root), "/notes/a")
+
+    def test_a_default_profile_names_no_notebook(self):
+        self.open_file(3, "/home/user/.local/share/trilium-data/document.db")
+        self.environment("HOME=/home/user")
+        self.assertIsNone(social.trilium_notebook(4242, self.root))
+
+    def test_a_missing_process_names_no_notebook(self):
+        self.assertIsNone(social.trilium_notebook(999, self.root))
