@@ -93,6 +93,29 @@ class ChromeCarryTests(base.Base):
         record = storage.load()["category_provenance"]["browsers"]
         self.assertEqual((record["source"], record["state"]), ("auto-save", "captured"))
 
+    def test_a_profile_chrome_did_not_show_is_carried_not_missed(self):
+        recipe = storage.load()
+        chrome = _browser_state(recipe)
+        work = deepcopy(chrome["profiles"][0])
+        work.update(profile="Work", profile_directory="Profile 1")
+        window = self.gone_window()
+        window["id"] = "window-1"
+        window["tabs"][0]["url"] = "https://work.example.test/"
+        work["windows"] = [window]
+        chrome["profiles"].append(work)
+        cli._set_browser_state(recipe, chrome)
+        self.previous = self.seed(recipe)
+        self.start_login("degraded")
+        write_status(LOGIN, {"browsers": {"state": "degraded", "current": 5, "total": 7}})
+        self.assertEqual(self.receipt["unpaired_windows"], {"Default": ["window-6"], "Work": ["window-1"]})
+        capture = self.checkpoint(self.live())
+        capture.assert_called_once()
+        profiles = {p["profile"]: p["windows"] for p in _browser_state(storage.load())["profiles"]}
+        self.assertEqual([w["tabs"][0]["url"] for w in profiles["Work"]], ["https://work.example.test/"])
+        self.assertIn(browser_carry.CARRIED_KEY, profiles["Work"][0])
+        self.assertEqual(len(profiles["Default"]), 6)
+        self.assertEqual(storage.load()["category_provenance"]["browsers"]["state"], "captured")
+
     def test_later_checkpoints_carry_by_tag_even_when_labels_change(self):
         self.checkpoint(self.live(first=11))
         # Chrome now labels a live window "window-6": the carried one must make way, not vanish.

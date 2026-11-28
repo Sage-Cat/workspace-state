@@ -493,7 +493,8 @@ def _save_auto(args: argparse.Namespace) -> int:
     stay pending. Moments that make the whole desktop unsafe to compare skip
     the checkpoint with exit 0. Chrome is captured by window titles alone, so
     the user's windows are never touched, and only after this login verified
-    its Chrome restore or a manual save accepted the live windows. The final
+    its Chrome restore, a manual save accepted the live windows, or the restore
+    placed every paired window and left only unpaired ones (carried). The final
     save keeps the Chrome recipe, because Chrome closes while it runs.
     """
     for flag in ("allow_partial", "verify_idle_codex"):
@@ -715,9 +716,14 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     capture_browsers = gate is not None
     captured = set(categories) - ({"browsers"} if not capture_browsers else set())
     protection = placement_guard.for_capture(_seen_directory(login), previous, captured)
-    # Carried windows are not live: they never take part in matching a capture to the recipe.
-    from .browser_carry import carry, without_carried
-    live_previous = without_carried(_browser_state(previous))
+    # Carried windows are not live: they never take part in matching a capture to the
+    # recipe, and a profile that holds only them is not a profile Chrome failed to show.
+    from .browser_carry import carry, carry_labels, drop_earlier, without_carried
+    from .workspace_switch import suppress
+    receipt = (_unpaired_receipt(login) or {}) if gate == "unpaired" else {}
+    prior = _browser_state(drop_earlier(suppress(copy.deepcopy(previous)), login)) if gate == "unpaired" else {}
+    live_previous = without_carried(_browser_state(previous),
+                                    carry_labels(prior, receipt, login) if gate == "unpaired" else None)
     try:
         snapshot = _capture_all(browsers=capture_browsers, browsers_by_title=True, only=captured,
                                 **({"previous_browsers": live_previous} if capture_browsers else {}))
@@ -749,11 +755,8 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
                 retained[category] = reason
     if gate == "unpaired" and "browsers" in fresh:
         # Saved windows this login left unpaired stay in the recipe, tagged.
-        from .browser_carry import drop_earlier
-        from .workspace_switch import suppress
-        prior = _browser_state(drop_earlier(suppress(copy.deepcopy(previous)), login))
         chrome = _browser_state(snapshot)
-        if carry(chrome, prior, _unpaired_receipt(login) or {}, login):
+        if carry(chrome, prior, receipt, login):
             _set_browser_state(snapshot, chrome)
     kept = {*AUTO_CATEGORIES, "browsers"} - captured
     for category in kept - {"browsers"}:

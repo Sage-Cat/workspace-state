@@ -48,11 +48,14 @@ def drop_earlier(snapshot: dict[str, Any], login: dict[str, str] | None) -> dict
     return result
 
 
-def without_carried(chrome: dict[str, Any]) -> dict[str, Any]:
-    """The live part of a recipe: no carried window, and no profile that only held them."""
+def without_carried(chrome: dict[str, Any], labels: dict[str, set[Any]] | None = None) -> dict[str, Any]:
+    """The live part of a recipe: no carried window, none named in `labels`, no profile that only held them."""
+    labels = labels or {}
     profiles = []
     for profile in chrome.get("profiles", []):
-        windows = [window for window in profile.get("windows", []) if CARRIED_KEY not in window]
+        skip = labels.get(_profile_name(profile), set())
+        windows = [window for window in profile.get("windows", [])
+                   if CARRIED_KEY not in window and window.get("id") not in skip]
         if windows or not profile.get("windows"):
             profiles.append({**profile, "windows": windows})
     return {**chrome, "profiles": profiles}
@@ -62,32 +65,56 @@ def _key(window: dict[str, Any]):
     return tuple(sorted(_url_multiset(window).items()))
 
 
-def carry(live: dict[str, Any], prior: dict[str, Any], receipt: dict[str, Any],
-          login: dict[str, str]) -> int:
-    """Add the windows this login left unpaired to `live`, a fresh capture; return how many.
+def _candidates(prior: dict[str, Any], receipt: dict[str, Any],
+                login: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
+    """Per profile, the windows of `prior` this login carries.
 
-    `prior` is the saved recipe. Windows already tagged with this login carry
-    on. The receipt's labels name windows of the recipe startup reconciled, so
-    they are read only while `prior` is still exactly that recipe (its digest
-    equals the receipt's); a changed recipe carries nothing from the receipt.
-    A carried window equal (by tab URLs) to a live window that no other saved
-    window accounts for is not carried: it is open again.
+    Windows already tagged with this login carry on. The receipt's labels name
+    windows of the recipe startup reconciled, so they are read only while
+    `prior` is still exactly that recipe (its digest equals the receipt's).
     """
     tag = tag_for(login)
     seeded = (isinstance(receipt.get("source_browser_digest"), str)
               and recipe_digest(prior) == receipt["source_browser_digest"])
     unpaired = receipt.get("unpaired_windows") if seeded else {}
+    result = {}
+    for profile in prior.get("profiles", []):
+        windows = profile.get("windows", [])
+        labels = [window.get("id") for window in windows]
+        wanted = unpaired.get(_profile_name(profile), []) if isinstance(unpaired, dict) else []
+        result[_profile_name(profile)] = [
+            window for window in windows
+            if window.get(CARRIED_KEY) == tag
+            or (CARRIED_KEY not in window and window.get("id") in wanted and labels.count(window.get("id")) == 1)]
+    return result
+
+
+def carry_labels(prior: dict[str, Any], receipt: dict[str, Any], login: dict[str, str]) -> dict[str, set[Any]]:
+    """Labels of the windows `carry` would take from `prior`, per profile.
+
+    They are not live, so a capture must neither match them nor miss them: a
+    profile that holds only such windows is not a profile Chrome failed to show.
+    """
+    return {name: {window.get("id") for window in windows}
+            for name, windows in _candidates(prior, receipt, login).items() if windows}
+
+
+def carry(live: dict[str, Any], prior: dict[str, Any], receipt: dict[str, Any],
+          login: dict[str, str]) -> int:
+    """Add the windows this login left unpaired to `live`, a fresh capture; return how many.
+
+    `prior` is the saved recipe; `_candidates` picks the windows. A carried
+    window equal (by tab URLs) to a live window that no other saved
+    window accounts for is not carried: it is open again.
+    """
+    tag = tag_for(login)
+    chosen = _candidates(prior, receipt, login)
     live_profiles = {_profile_name(profile): profile for profile in live.get("profiles", [])}
     carried = 0
     for profile in prior.get("profiles", []):
         name = _profile_name(profile)
         windows = profile.get("windows", [])
-        labels = [window.get("id") for window in windows]
-        wanted = unpaired.get(name, []) if isinstance(unpaired, dict) else []
-        candidates = [window for window in windows
-                      if window.get(CARRIED_KEY) == tag
-                      or (CARRIED_KEY not in window and window.get("id") in wanted
-                          and labels.count(window.get("id")) == 1)]
+        candidates = chosen.get(name, [])
         if not candidates:
             continue
         target = live_profiles.get(name)
