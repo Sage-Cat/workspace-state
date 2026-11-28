@@ -98,9 +98,8 @@ def reopen(args: argparse.Namespace) -> int:
     from .browser_reconciliation import can_recreate_ungrouped, same_native_inventory
     from .provider_progress import observe_manual_placements
     from .storage import load
-    from .workspace_switch import suppress
 
-    snapshot = suppress(load())
+    snapshot = cli._restorable(load())
     chrome = snapshot_view._browser_state(snapshot)
     saved_profiles = sorted({str(item.get("profile") or "Default") for item in chrome.get("profiles", [])})
     blocked = frozenset(snapshot.get("_workspace_switch_blocked_profiles", ()))

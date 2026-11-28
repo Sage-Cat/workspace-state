@@ -364,6 +364,7 @@ def reconcile_navigation(snapshot, native_profiles, *, allow_elimination=True):
     return result, {"schema_version": 1, "state": "matched-reuse-only",
                     "content_basis": "current-native-session",
                     "source_checkpoint_digest": digest(snapshot),
+                    "source_browser_digest": recipe_digest(saved),
                     "native_windows": mappings, "unpaired_windows": unpaired,
                     "unpaired_reasons": reasons, "canonical_checkpoint_changed": False}
 
