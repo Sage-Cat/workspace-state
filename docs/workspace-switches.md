@@ -85,8 +85,9 @@ it still has processes. There is no SIGKILL and no `systemctl stop`. The
 archive keeps the list of the closed applications for reference only.
 
 Trilium Desktop is known, and each of its windows is a separate recipe that
-remembers the notebook directory of its process (`TRILIUM_DATA_DIR`, the only
-variable read). Windows are started one after another, each with
+remembers the notebook directory of its process (from the open
+`.trilium/data/document.db`, else `TRILIUM_DATA_DIR`, the only variable read).
+Windows are started one after another, each with
 `trilium-repo DIR`, or the plain launcher when no directory was saved and no
 such Trilium runs (otherwise it is skipped with a note). A second window of a
 notebook that already runs is started with `--new-window`, because Trilium

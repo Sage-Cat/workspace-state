@@ -428,9 +428,12 @@ own, one after another, at login and by Workspace On, and is placed on its
 saved workspace and display by name; a window is taken only if it did not
 exist before its launch and shows the saved notebook, and a window of another
 workspace is never taken, moved or closed. Turning a workspace off needs no single-window check for it.
-The save reads only `TRILIUM_DATA_DIR` from the process; when it ends in
-`/.trilium/data`, the directory before it is kept, and the restore starts
-`~/.local/bin/trilium-repo DIR` for it. Without the variable the launcher
+The save takes the notebook from the database the process holds open
+(`DIR/.trilium/data/document.db`; databases of two notebooks name none), since
+Chromium overwrites the process's environment area with its title; only then
+does it read `TRILIUM_DATA_DIR`, ending in `/.trilium/data`, and nothing else of
+the environment. The directory DIR is kept, and the restore starts
+`~/.local/bin/trilium-repo DIR` for it. Without a notebook the launcher
 starts a plain Trilium, which decides which notes it opens, unless one without
 a notebook already runs. A further window of a running notebook is launched
 with `--new-window` (`TRILIUM_ELECTRON_FLAGS`), since Trilium only focuses the
