@@ -528,8 +528,9 @@ def _browsers_gate(login: dict[str, str] | None) -> str | None:
 
     "verified": this login restored its Chrome windows. "accepted": the user
     saved the live windows by hand. "unpaired": this login's Chrome restore
-    ended, some saved windows stayed unpaired and are carried (see
-    `browser_carry`); that stage is no longer in progress, so nothing waits.
+    ended degraded only because some saved windows stayed unpaired, while every
+    paired window was verified in place; the unpaired ones are carried (see
+    `browser_carry`). A failed restore keeps the recipe frozen.
     """
     directory = _seen_directory(login) if login is not None else None
     if directory is None:
@@ -545,9 +546,22 @@ def _browsers_gate(login: dict[str, str] | None) -> str | None:
         accepted = None
     if accepted == {"schema_version": 1, **login}:
         return "accepted"
-    if stage.get("state") in TERMINAL_STATES and _unpaired_receipt(login) is not None:
+    receipt = _unpaired_receipt(login) if stage.get("state") == "degraded" else None
+    if receipt is not None and _only_unpaired_missing(stage, receipt):
         return "unpaired"
     return None
+
+
+def _only_unpaired_missing(stage: dict[str, Any], receipt: dict[str, Any]) -> bool:
+    """Whether every saved window that paired was verified in place.
+
+    A capture records where the live windows are now. After a restore that
+    could not reach Chrome or place its windows, that is not where they
+    belong, so only the unpaired windows may be missing from the stage count.
+    """
+    current, total = stage.get("current"), stage.get("total")
+    unpaired = sum(len(labels) for labels in receipt["unpaired_windows"].values())
+    return type(current) is int and type(total) is int and total - current == unpaired
 
 
 def _unpaired_receipt(login: dict[str, str]) -> dict[str, Any] | None:
@@ -571,8 +585,8 @@ def _browsers_capturable(login: dict[str, str] | None) -> bool:
     Until this login's Chrome restore settled, saved windows that were not
     restored exist only in the recipe; a capture of the live windows would
     silently drop them. A capture is allowed once this login verified its
-    restore, once the user saved Chrome by hand, or once the restore ended with
-    saved windows left unpaired: the capture then carries those windows, tagged
+    restore, once the user saved Chrome by hand, or once the restore placed every
+    window it paired and only left saved windows unpaired: the capture then carries those windows, tagged
     with this login, so they stay in the recipe (and for `wsctl browser
     reopen`) until the next login drops them. Without it the recipe would stay
     frozen for the whole session and the next login would find the windows

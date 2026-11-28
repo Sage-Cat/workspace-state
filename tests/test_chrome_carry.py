@@ -43,7 +43,8 @@ class ChromeCarryTests(base.Base):
         directory.mkdir(parents=True, exist_ok=True)
         receipt["operation_context"] = {"boot_id": LOGIN["boot_id"], "login_generation": LOGIN["login_generation"]}
         (directory / "browser-reconciliation.json").write_text(json.dumps(receipt))
-        write_status(LOGIN, {"browsers": {"state": state}})
+        # Five paired windows were verified in place; window-6 stayed unpaired.
+        write_status(LOGIN, {"browsers": {"state": state, "current": 5, "total": 6}})
         self.receipt = receipt
 
     def live(self, *, first=11, extra=()):
@@ -165,6 +166,18 @@ class ChromeCarryTests(base.Base):
         write_status(LOGIN, {"browsers": {"state": "failed"}})
         capture = self.checkpoint(self.live())
         capture.assert_not_called()
+
+    def test_a_restore_that_did_not_place_its_windows_keeps_the_recipe_frozen(self):
+        # Chrome's companion did not answer, or paired windows were never verified in place:
+        # the live windows are not where they belong, so a capture must not record them.
+        for stage in ({"state": "failed", "current": 0, "total": 6},
+                      {"state": "degraded", "current": 3, "total": 6},
+                      {"state": "degraded"}):
+            with self.subTest(stage):
+                write_status(LOGIN, {"browsers": stage})
+                capture = self.checkpoint(self.live())
+                capture.assert_not_called()
+                self.assertEqual(storage.load()["browsers"], self.previous["browsers"])
 
     def test_a_changed_recipe_carries_nothing_from_the_receipt(self):
         # Another publication replaced the recipe the receipt was computed from.
