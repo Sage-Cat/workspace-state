@@ -4,13 +4,14 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 import hashlib
+import itertools
 import json
 import time
 from pathlib import Path
 
 from . import login_status
 from .pending import social_key, vscode_key
-from .provider_results import EvidenceState
+from .provider_results import EvidenceState, placement_matches
 from .util import atomic_json
 
 
@@ -190,7 +191,22 @@ def preserve(protection: dict[str, set[str]], snapshot: dict, previous: dict,
             for app, target in previous["social_apps"].items():
                 key = social_key(app)
                 if app in current and _entry_id(key, target) in protected:
+                    if current[app]["mode"] == "windowed" and at_targets(current[app]["windows"], target["windows"]):
+                        # Every saved destination is observed: the guard has done its work, and the
+                        # live record keeps what only it knows (a Trilium window's notebook).
+                        continue
                     preserved.setdefault(category, set()).add(key)
                     if current[app]["mode"] == "windowed":
                         current[app] = deepcopy(target)
     return preserved, absent_vscode
+
+
+MAX_COMPARED_WINDOWS = 6
+
+
+def at_targets(windows: list[dict], targets: list[dict]) -> bool:
+    """Whether each observed window stands at its own saved destination."""
+    if not targets or len(windows) != len(targets) or len(targets) > MAX_COMPARED_WINDOWS:
+        return False
+    return any(all(placement_matches(window, target, tolerance=3) for window, target in zip(order, targets))
+               for order in itertools.permutations(windows))
