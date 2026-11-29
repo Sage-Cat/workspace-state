@@ -719,12 +719,13 @@ restore verified every window it paired and only left saved windows unpaired; a
 window that cannot be told apart from another by
 title keeps its tabs and is marked placement-unknown. Within one login, `wsctl`
 remembers (in `chrome-native-pairs.json` in its runtime directory, at most 256
-pairs, discarded at the next login or boot) which native window each Chrome
-window was proven to be: by exact identification when a restore places it, by a
-marker capture, at login for a window whose saved placement is unknown (never
-moved), or when its title alone allowed one native window. The checkpoint uses
-this only to tell apart windows whose titles collide; equal placement, size and
-focus are never remembered. When a category's capture is
+pairs, bound to the boot, session id and login key, and never used without a
+login key) which native window each Chrome window was proven to be: by exact
+identification when a restore or reopen places it, by a marker capture, when a
+restore leaves a normal window with unknown saved placement where it is (it is
+identified, never moved; popups are not), or when its title alone allowed one
+native window. The checkpoint uses this only to tell apart windows whose titles
+collide; equal placement, size and focus are never remembered. When a category's capture is
 incomplete, the checkpoint keeps that category's last-good data and reports the
 retention as partial state on stderr. A successful startup or explicit acceptance
 of a complete capture in the same login permits later intentional closes to be
