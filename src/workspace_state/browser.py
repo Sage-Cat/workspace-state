@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import itertools
 import json
@@ -25,7 +26,7 @@ from .desktop import (
     workspace_names,
     wait_for_scoped_handoff,
 )
-from .util import CommandError, environment_path, launch_graphical_service, runtime_home
+from .util import CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ADVISORY_PREFIX, placement_accepted,
                               native_handoff_token, placement_frame_matches)
 
@@ -102,6 +103,77 @@ NATIVE_WINDOW_TIMEOUT = 5.0
 
 def runtime_dir() -> Path:
     return runtime_home() / "workspace-state"
+
+
+NATIVE_PAIR_LIMIT = 256
+NATIVE_PAIR_FILE = "chrome-native-pairs.json"
+
+
+def _login_scope() -> dict[str, str] | None:
+    """The boot and login the memory of window pairs belongs to."""
+    try:
+        from . import cli  # Lazy: cli imports this module.
+        generation, boot = cli._login_generation_file(), cli._boot_id()
+    except Exception:
+        return None
+    return {"boot_id": boot, "login_generation": generation} if generation and boot != "current-boot" else None
+
+
+def _read_native_pairs(scope: dict[str, str]) -> list[dict[str, Any]]:
+    try:
+        document = json.loads((runtime_dir() / NATIVE_PAIR_FILE).read_text())
+    except (OSError, ValueError):
+        return []
+    if (not isinstance(document, dict) or document.get("version") != 1
+            or any(document.get(key) != value for key, value in scope.items())
+            or not isinstance(document.get("pairs"), list)):
+        return []
+    return [item for item in document["pairs"]
+            if isinstance(item, dict) and isinstance(item.get("profile"), str)
+            and type(item.get("window")) is int and type(item.get("native")) is int]
+
+
+def _remembered_native_pairs() -> dict[tuple[str, int], int]:
+    """Chrome windows whose GNOME window was proven earlier in this login."""
+    scope = _login_scope()
+    if scope is None:
+        return {}
+    return {(item["profile"], item["window"]): item["native"] for item in _read_native_pairs(scope)}
+
+
+def _remember_native_pairs(pairs: list[tuple[str, int, int]]) -> None:
+    """Record proven (profile, Chrome window id, native window id) pairs; best effort.
+
+    A native ID is never reused within a shell session, so a pair stays true until
+    the window closes. A newer pair replaces any older one naming the same Chrome
+    or native window; the oldest entries beyond the limit are dropped.
+    """
+    scope = _login_scope()
+    if scope is None or not pairs:
+        return
+    try:
+        directory = runtime_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(directory / (NATIVE_PAIR_FILE + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            for attempt in range(20):
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 19:
+                        return
+                    time.sleep(0.05)
+            kept = _read_native_pairs(scope)
+            for profile, window, native in pairs:
+                kept = [item for item in kept if (item["profile"], item["window"]) != (profile, window)
+                        and item["native"] != native]
+                kept.append({"profile": profile, "window": window, "native": native})
+            atomic_json(directory / NATIVE_PAIR_FILE, {"version": 1, **scope, "pairs": kept[-NATIVE_PAIR_LIMIT:]})
+        finally:
+            os.close(descriptor)
+    except Exception:
+        pass  # The memory is an aid; it never becomes a new failure.
 
 
 def profile_socket_path(profile: str) -> Path:
@@ -617,6 +689,36 @@ def _identify_native_window(
 
 
 @_serialized_identification
+def _learn_native_pair(
+    *,
+    profile: str,
+    chrome_window_id: int,
+    app_id: str,
+    authority_guard: Callable[[], None] | None = None,
+) -> None:
+    """Identify a window the restore will not move, only to remember its native window.
+
+    The marker is released at once. Every failure is ignored: the item's evidence
+    must not depend on this extra, best-effort step.
+    """
+    identification: dict[str, Any] | None = None
+    try:
+        native_id, identification = _identify_native_window(
+            profile=profile, chrome_window_id=chrome_window_id, app_id=app_id, preserve_focus=True,
+            **({"authority_guard": authority_guard} if authority_guard else {}),
+        )
+        _remember_native_pairs([(profile, chrome_window_id, native_id)])
+        _release_window_identification(profile, identification)
+        identification = None
+    except Exception:
+        if identification is not None:
+            try:
+                _release_window_identification(profile, identification)
+            except Exception:
+                pass
+
+
+@_serialized_identification
 def _place_browser_window(
     *,
     profile: str,
@@ -653,6 +755,7 @@ def _place_browser_window(
                 preserve_focus=window_type != "popup",
                 **({"authority_guard": authority_guard} if authority_guard else {}),
             )
+            _remember_native_pairs([(profile, chrome_window_id, native_id)])
             # The stable native ID now owns the mapping. Restore the original tab
             # before resizing, so marker cleanup cannot change the client's frame
             # after it has been handed to an inactive workspace.
@@ -746,6 +849,7 @@ def _attach_desktop_placements(
                 window["_native_id"] = native_id
                 window["_browser_window_id"] = runtime_id
             used_shell.add(native_id)
+            _remember_native_pairs([(str(profile.get("profile") or "Default"), runtime_id, native_id)])
         finally:
             if identification is not None:
                 _release_window_identification(str(profile.get("profile") or "Default"), identification)
@@ -886,10 +990,11 @@ class _Unresolved(set):
     def __init__(self):
         super().__init__()
         self.options: dict[int, list[dict[str, Any]]] = {}
+        self.proven: dict[int, Any] = {}  # Windows only their title could pair, and with which native window.
 
 
-def _title_matches(views: list[dict[str, Any]],
-                   shell_windows: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], set[int]]:
+def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, Any]],
+                   remembered: dict[int, Any] | None = None) -> tuple[dict[int, dict[str, Any]], set[int]]:
     """Map Chrome windows to native windows; windows that stay ambiguous are set aside.
 
     Chrome titles a window "<active tab title> - Google Chrome", possibly with
@@ -902,7 +1007,11 @@ def _title_matches(views: list[dict[str, Any]],
     every pair agrees with it; a size that disagrees for everyone (for example
     by frame shadows) therefore decides nothing. The rest are returned
     unresolved, so no window receives another's placement and the others are
-    still recorded. A title that matches no window, or windows that cannot be
+    still recorded. `remembered` maps a window to the native window an earlier
+    exact identification proved for it; it narrows only a window the title left
+    open, and only to a native window the title allows and while a complete
+    pairing remains. `unresolved.proven` lists the windows the title alone pinned
+    to one native window, whose identity is therefore worth remembering. A title that matches no window, or windows that cannot be
     paired one to one, fail the capture.
     """
     candidates = []
@@ -925,6 +1034,16 @@ def _title_matches(views: list[dict[str, Any]],
     def decided(options: set[Any]) -> bool:
         return len(options) == 1 or len({_placement_key(by_id[key]) for key in options}) == 1
 
+    proven = {index: next(iter(options)) for index, options in enumerate(possible) if len(options) == 1}
+    pinned = {index: key for index, key in (remembered or {}).items()
+              if index < len(possible) and not decided(possible[index])
+              and any(native.get("id") == key for native in candidates[index])}
+    if pinned:
+        narrowed = [[native for native in natives if native.get("id") == pinned[index]] if index in pinned else natives
+                    for index, natives in enumerate(candidates)]
+        exact = _possible_natives(narrowed)
+        if exact is not None:
+            candidates, possible = narrowed, exact
     if not all(decided(options) for options in possible):
         open_windows = [index for index, options in enumerate(possible) if not decided(options)]
         for signals in SIGNAL_SETS:
@@ -937,6 +1056,7 @@ def _title_matches(views: list[dict[str, Any]],
     pairing = _perfect_matching(candidates)
     matches: dict[int, dict[str, Any]] = {}
     unresolved = _Unresolved()
+    unresolved.proven = proven
     for index, options in enumerate(possible):
         if decided(options):
             matches[index] = by_id[pairing[index]]
@@ -959,8 +1079,13 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str]) -
         for profile in profiles for window in profile.get("windows", [])
     ]
     chrome_windows = [window for _profile, window in browser_windows]
+    # Both samples share one memory, so their consistency check still holds.
+    names_by_index = [(str(profile.get("profile") or "Default"), window.get("runtime_window_id"))
+                      for profile, window in browser_windows]
+    memory = _remembered_native_pairs()
+    remembered = {index: memory[key] for index, key in enumerate(names_by_index) if key in memory}
     first = _title_matches([_window_view(window) for window in chrome_windows],
-                           _chrome_shell_windows(profiles, capture_shell()))
+                           _chrome_shell_windows(profiles, capture_shell()), remembered)
     summaries_by_id: dict[tuple[str, Any], dict[str, Any]] = {}
     for profile in profiles:
         name = str(profile.get("profile") or "Default")
@@ -974,11 +1099,13 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str]) -
     views = [_window_view(window, summaries_by_id.get(
                 (str(profile.get("profile") or "Default"), window.get("runtime_window_id"))))
              for profile, window in browser_windows]
-    second = _title_matches(views, _chrome_shell_windows(profiles, capture_shell()))
+    second = _title_matches(views, _chrome_shell_windows(profiles, capture_shell()), remembered)
     if ({index: native.get("id") for index, native in first[0].items()} !=
             {index: native.get("id") for index, native in second[0].items()}
             or first[1] != second[1]):
         raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
+    _remember_native_pairs([(*names_by_index[index], native) for index, native in second[1].proven.items()
+                            if type(names_by_index[index][1]) is int and type(native) is int])
     for window in chrome_windows:
         window.pop("runtime_window_id", None)
     _apply_browser_placements(browser_windows, second[0], names, second[1].options)
@@ -1315,6 +1442,9 @@ def restore_browser(
                 placement_error = str(error)
         elif place and placement and paired:
             placement_error = "Native placement was not submitted because exact tab URLs or groups are unverified"
+        if unplaced and content_verified and not result.get("group_warnings") and window.get("type") != "popup":
+            _learn_native_pair(profile=profile_name, chrome_window_id=result["window_id"], app_id=app_id,
+                               **({"authority_guard": authority_guard} if authority_guard else {}))
         if authority_guard:
             authority_guard()
         if workspace_switch and placed and content_verified and not result.get("group_warnings"):
