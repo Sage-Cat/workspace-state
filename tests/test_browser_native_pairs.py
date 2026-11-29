@@ -11,11 +11,12 @@ from workspace_state.browser import BrowserUnavailable
 from workspace_state.provider_results import EvidenceState
 from test_browser_title_capture import chrome_window, native, profile
 
-SCOPE = {"boot_id": "boot-a", "login_generation": "login-a"}
+SCOPE = {"boot_id": "boot-a", "login_generation": "login-a", "login_key": "key-a"}
 
 
 class NativePairTests(unittest.TestCase):
     def setUp(self):
+        self.real_scope = browser._login_scope
         self.directory = Path(tempfile.mkdtemp(prefix="wsctl-pairs-"))
         self.scope = dict(SCOPE)
         for item in (patch.object(browser, "runtime_dir", return_value=self.directory),
@@ -129,6 +130,37 @@ class NativePairTests(unittest.TestCase):
         self.remember((11, 99))
         windows, shell = self.twins()
         self.assertTrue(all(w.get("placement_ambiguous") for w in self.capture(windows, [shell, shell])))
+
+    def test_a_repeated_session_id_with_a_new_login_key_starts_empty(self):
+        self.remember((11, 2), (12, 1))
+        self.scope["login_key"] = "key-b"
+        windows, shell = self.twins()
+        self.assertTrue(all(w.get("placement_ambiguous") for w in self.capture(windows, [shell, shell])))
+
+    def test_the_login_scope_needs_a_published_login_key(self):
+        from workspace_state import cli, startup
+        real = self.real_scope
+        with patch.object(cli, "_login_generation_file", return_value="login-a"), \
+                patch.object(cli, "_boot_id", return_value="boot-a"):
+            with patch.object(startup, "login_key_file", return_value=None):
+                self.assertIsNone(real())
+            with patch.object(startup, "login_key_file", return_value="key-a"):
+                self.assertEqual(real(), SCOPE)
+            with patch.object(cli, "_boot_id", return_value="current-boot"), \
+                    patch.object(startup, "login_key_file", return_value="key-a"):
+                self.assertIsNone(real())
+
+    def test_a_marker_that_will_not_release_is_retried_and_not_remembered(self):
+        attempts = []
+
+        def release(profile, identification):
+            attempts.append(identification["token"])
+            raise BrowserUnavailable("release timed out")
+        with patch.object(browser, "_release_window_identification", side_effect=release):
+            item, _calls = self.restore(lambda **kwargs: (2, {"window_id": 7, "token": "t"}))
+        self.assertEqual(attempts, ["t", "t"])
+        self.assertEqual(self.stored(), [])
+        self.assertIn("placement unknown", item.message)
 
     def test_the_memory_is_bounded_and_replaces_stale_pairs(self):
         for index in range(browser.NATIVE_PAIR_LIMIT + 5):

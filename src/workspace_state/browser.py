@@ -110,13 +110,22 @@ NATIVE_PAIR_FILE = "chrome-native-pairs.json"
 
 
 def _login_scope() -> dict[str, str] | None:
-    """The boot and login the memory of window pairs belongs to."""
+    """The boot and login the memory of window pairs belongs to.
+
+    A session id can repeat at the next login of the same boot while the runtime
+    directory stays, and native and Chrome window IDs then start over. Only the
+    published login key tells those logins apart, so without it nothing is
+    remembered.
+    """
     try:
         from . import cli  # Lazy: cli imports this module.
-        generation, boot = cli._login_generation_file(), cli._boot_id()
+        from .startup import login_key_file
+        generation, boot, key = cli._login_generation_file(), cli._boot_id(), login_key_file(runtime_dir())
     except Exception:
         return None
-    return {"boot_id": boot, "login_generation": generation} if generation and boot != "current-boot" else None
+    if not generation or not key or boot == "current-boot":
+        return None
+    return {"boot_id": boot, "login_generation": generation, "login_key": key}
 
 
 def _read_native_pairs(scope: dict[str, str]) -> list[dict[str, Any]]:
@@ -701,21 +710,22 @@ def _learn_native_pair(
     The marker is released at once. Every failure is ignored: the item's evidence
     must not depend on this extra, best-effort step.
     """
-    identification: dict[str, Any] | None = None
     try:
         native_id, identification = _identify_native_window(
             profile=profile, chrome_window_id=chrome_window_id, app_id=app_id, preserve_focus=True,
             **({"authority_guard": authority_guard} if authority_guard else {}),
         )
-        _remember_native_pairs([(profile, chrome_window_id, native_id)])
-        _release_window_identification(profile, identification)
-        identification = None
     except Exception:
-        if identification is not None:
-            try:
-                _release_window_identification(profile, identification)
-            except Exception:
-                pass
+        return
+    # A marker lease left behind would hold back the URL checks of the windows after this one.
+    for attempt in range(2):
+        try:
+            _release_window_identification(profile, identification)
+            break
+        except Exception:
+            if attempt:
+                return
+    _remember_native_pairs([(profile, chrome_window_id, native_id)])
 
 
 @_serialized_identification
@@ -755,11 +765,11 @@ def _place_browser_window(
                 preserve_focus=window_type != "popup",
                 **({"authority_guard": authority_guard} if authority_guard else {}),
             )
-            _remember_native_pairs([(profile, chrome_window_id, native_id)])
             # The stable native ID now owns the mapping. Restore the original tab
             # before resizing, so marker cleanup cannot change the client's frame
             # after it has been handed to an inactive workspace.
             _release_window_identification(profile, identification)
+            _remember_native_pairs([(profile, chrome_window_id, native_id)])
         except BrowserTransportUnavailable as error:
             raise BrowserPlacementDeferred(str(error)) from error
         released = True
@@ -829,6 +839,7 @@ def _attach_desktop_placements(
         if _shell_app_ids(window).intersection(configured_ids) or _looks_like_chrome(window)
     ]
     matches: dict[int, dict[str, Any]] = {}
+    proven: list[tuple[str, int, int]] = []
     used_shell: set[int] = set()
     native_by_id = {window.get("id"): window for window in shell_windows}
     for index, (profile, window) in enumerate(browser_windows):
@@ -849,13 +860,14 @@ def _attach_desktop_placements(
                 window["_native_id"] = native_id
                 window["_browser_window_id"] = runtime_id
             used_shell.add(native_id)
-            _remember_native_pairs([(str(profile.get("profile") or "Default"), runtime_id, native_id)])
+            proven.append((str(profile.get("profile") or "Default"), runtime_id, native_id))
         finally:
             if identification is not None:
                 _release_window_identification(str(profile.get("profile") or "Default"), identification)
 
     if used_shell != set(native_by_id):
         raise BrowserUnavailable("Not every native Chrome window had an exact companion identity; checkpoint preserved")
+    _remember_native_pairs(proven)
     _apply_browser_placements(browser_windows, matches, names)
 
 
