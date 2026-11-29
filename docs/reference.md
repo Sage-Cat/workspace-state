@@ -204,6 +204,12 @@ completely. `--allow-partial` is not a complete-save verification. Without a
 last good state, an incomplete category is published, marked failed in its
 provenance and not accepted.
 
+While a login restore leaves a VS Code or desktop app window's placement
+unverified, periodic checkpoints keep its saved destination rather than where
+the window stands now; a successful `wsctl save` accepts the live placement. A
+desktop app whose windows all stand at their saved destinations again is saved
+as observed, with what only the live window knows, such as a Trilium notebook.
+
 For unresolved older native clients, `wsctl save --verify-idle-codex` explicitly
 allows a bounded `/status` query in each affected pane. The client must be idle
 with an empty composer. Draft input, active work, copy mode, ambiguous output or

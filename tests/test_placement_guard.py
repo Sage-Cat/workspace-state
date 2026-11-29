@@ -113,6 +113,27 @@ class PlacementGuardTests(Base):
         self.assertEqual(saved["social_apps"]["steam"], self.previous["social_apps"]["steam"])
         self.assertEqual(set(saved["pending"]), {pending.vscode_key(old), "social-apps:steam"})
 
+    def test_an_app_seen_at_its_saved_destinations_is_saved_as_observed(self):
+        # The restore failed, the windows were then opened and placed by hand where they were saved.
+        self.publish("social-apps", evidence("social-apps", "steam:1", State.FAILED),
+                     evidence("social-apps", "steam:2", State.FAILED))
+        observed = app(location("Play", 305), location("Play", 300))
+        for window, notebook in zip(observed["windows"], ("/notes/b", "/notes/a")):
+            window["trilium_dir"] = notebook
+        self.live["social_apps"]["steam"] = observed
+        code, saved = self.save()
+        self.assertEqual(code, 0)
+        self.assertEqual(saved["social_apps"]["steam"], observed)
+        self.assertNotIn("social-apps:steam", saved["category_provenance"]["social-apps"].get("retained_placements", []))
+
+    def test_an_app_seen_elsewhere_keeps_its_saved_destinations(self):
+        self.publish("social-apps", evidence("social-apps", "steam:1", State.FAILED),
+                     evidence("social-apps", "steam:2", State.FAILED))
+        self.live["social_apps"]["steam"] = app(location("Play", 300), location("Play", 340))
+        code, saved = self.save()
+        self.assertEqual(code, 0)
+        self.assertEqual(saved["social_apps"]["steam"], self.previous["social_apps"]["steam"])
+
     def test_absent_same_project_preserves_the_unverified_destinations(self):
         first, second = self.previous["vscode"]["windows"]
         second = {**deepcopy(first), "placement": second["placement"]}
