@@ -321,6 +321,17 @@ class AgentDeckInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_deck.AgentDeckError, "pane process changed"):
                 agent_deck._foreground_provider(agent_deck._Pane(123, "/dev/pts/3"), root)
 
+    def test_a_codex_started_without_its_shared_daemon_is_classified(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            process(root, 123, foreground=400)
+            primary = process(root, 400, name="codex", parent=123)
+            command_line(primary, "/home/example/.local/bin/codex", "--no-daemon", "resume", NATIVE)
+            pane = agent_deck._Pane(123, "/dev/pts/2")
+            self.assertEqual(agent_deck._foreground_provider(pane, root, binding=("codex", NATIVE)), "codex")
+            command_line(primary, "codex", "--no-daemon", "exec", "background")
+            self.assertIsNone(agent_deck._foreground_provider(pane, root))
+
     def test_capture_shares_one_deadline_between_commands(self):
         with (patch.object(agent_deck, "_executable", return_value=DECK),
               patch.object(agent_deck.time, "monotonic", side_effect=[100.0, 100.0, 104.0, 105.0]),

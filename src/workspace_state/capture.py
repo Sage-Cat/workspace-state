@@ -154,7 +154,7 @@ def _interactive_codex(argv: list[bytes]) -> bool | None:
                      b"-C", b"--cd", b"-s", b"--sandbox", b"-a", b"--ask-for-approval",
                      b"-i", b"--image", b"--enable", b"--disable", b"--local-provider",
                      b"--remote"}
-    flag_options = {b"--no-alt-screen", b"--search", b"--full-auto", b"--oss",
+    flag_options = {b"--no-alt-screen", b"--no-daemon", b"--search", b"--full-auto", b"--oss",
                     b"--dangerously-bypass-approvals-and-sandbox"}
     position = 1
     while position < len(argv):
@@ -241,10 +241,14 @@ def _explicit_resume_uuid(argv: list[bytes]) -> str | None:
     Unknown options intentionally remain unresolved instead of guessing which
     argument is their value. Rollout ownership remains stronger evidence.
     """
-    if len(argv) < 3 or argv[1] != b"resume":
+    flags = {b"--no-alt-screen", b"--no-daemon"}
+    position = 1
+    while position < len(argv) and argv[position] == b"--no-daemon":
+        position += 1  # Codex accepts this global flag before the subcommand.
+    if position + 1 >= len(argv) or argv[position] != b"resume":
         return None
-    arguments = argv[2:]
-    if arguments and arguments[0] == b"--no-alt-screen":
+    arguments = argv[position + 1:]
+    while arguments and arguments[0] in flags:
         arguments = arguments[1:]
     if not arguments:
         return None
