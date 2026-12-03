@@ -96,6 +96,12 @@ the user; its scope is not kept, and a kept scope never counts as seen. A dashbo
 the tab last had. A saved dashboard tab that is a shell after restore, or whose
 dashboard exited, is an `attention` item named `session:window`; the terminal
 stage is `degraded` (or `failed` when nothing else verified), never `ready`.
+Agent Deck keys a group by its path, so after a group is renamed or deleted a
+dashboard saved with `-g` and the old path exits at once. When Agent Deck's
+profile and group lists show that the group is gone, the item names the group
+and is not kept for the next login; start the dashboard of the new group in that
+tab and the next checkpoint saves it. A list that cannot be read keeps the
+dashboard pending as before.
 An open Agent Deck record without a native conversation ID is never resumed,
 counted as restored or verified; it stays pending and is reported for
 attention, also with `registered_only`.
