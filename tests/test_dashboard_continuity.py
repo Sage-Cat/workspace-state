@@ -195,7 +195,7 @@ class DashboardStatusTests(unittest.TestCase):
                 restore, "_dashboard_scopes", return_value=[dict(SCOPE)]):
             self.assertEqual(restore.dashboard_state(session, "Example")[0], 1)
 
-    def run_layout(self, missing):
+    def run_layout(self, missing, *, gone=False, seen=None):
         session = {"name": "Example", "launch_terminal": False,
                    "windows": [window(3, "DECK", pane(0, agent_deck=dict(SCOPE)))]}
         args = argparse.Namespace(dry_run=False, no_place=True, workspace=None, session=None,
@@ -203,8 +203,33 @@ class DashboardStatusTests(unittest.TestCase):
         with patch.object(cli, "_live_terminal_clients", return_value={}), \
                 patch.object(cli, "recreate_tmux", return_value=("Example", [])), \
                 patch.object(cli, "_await_dashboards", return_value=(missing, set())), \
-                patch.object(cli, "_record_seen"), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            return cli._restore_terminal_layout({}, args, [session], deck_managed=True)
+                patch.object(agent_deck, "dashboard_group_gone", return_value=gone) as check, \
+                patch.object(cli, "_record_seen", side_effect=lambda keys: (seen if seen is not None else set()).update(keys)), \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            outcome = cli._restore_terminal_layout({}, args, [session], deck_managed=True)
+        if missing:
+            check.assert_called_once_with(SCOPE)
+        return outcome
+
+    def test_a_dashboard_whose_group_is_still_there_stays_pending(self):
+        from workspace_state import pending
+        seen = set()
+        failed = next(item for item in self.run_layout(["Example:3"], seen=seen).results
+                      if item.provider == "agent-deck")
+        self.assertIn("not running", failed.attention[0])
+        self.assertNotIn(pending.dashboard_item("Example", SCOPE), seen)
+        self.assertNotIn(pending.session_key("Example"), seen)
+
+    def test_a_dashboard_whose_group_is_gone_is_named_once_and_not_kept(self):
+        from workspace_state import pending
+        seen = set()
+        failed = next(item for item in self.run_layout(["Example:3"], gone=True, seen=seen).results
+                      if item.provider == "agent-deck")
+        self.assertFalse(failed.success)
+        self.assertIn("group project no longer exists in profile work", failed.attention[0])
+        # Seen items are not carried as pending into the next login.
+        self.assertIn(pending.dashboard_item("Example", SCOPE), seen)
+        self.assertIn(pending.session_key("Example"), seen)
 
     def test_a_tab_restored_as_a_shell_is_an_attention_item_and_not_verified(self):
         outcome = self.run_layout(["Example:3"])

@@ -526,3 +526,61 @@ class AgentDeckDashboardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DashboardGroupGoneTests(unittest.TestCase):
+    PROFILES = {"success": True, "total": 1, "profiles": [{"name": "work"}]}
+    GROUPS = {"groups": [
+        {"name": "Team", "path": "team", "session_count": 1,
+         "children": [{"name": "project", "path": "team/project", "session_count": 0}]},
+        {"name": "My Things", "path": "my-things", "session_count": 0},
+    ]}
+
+    def gone(self, group, *, profiles=None, groups=None, failure=None):
+        calls = []
+
+        def fake(command, _deadline, _operation):
+            calls.append(command[1:])
+            if failure is not None and command[1:] == failure:
+                return subprocess.CompletedProcess([], 1, b"", b"")
+            if command[1:] == ["profile", "list", "--json"]:
+                return reply(self.PROFILES if profiles is None else profiles)
+            self.assertEqual(command[1:], ["-p", "work", "group", "list", "--json"])
+            return reply(self.GROUPS if groups is None else groups)
+
+        with patch.object(agent_deck, "_executable", return_value=DECK), \
+                patch.object(agent_deck, "_cli", side_effect=fake):
+            return agent_deck.dashboard_group_gone({"profile": "work", "group": group}), calls
+
+    def test_a_group_is_found_by_its_path_not_its_name(self):
+        self.assertFalse(self.gone("team")[0])
+        self.assertFalse(self.gone("team/project")[0])
+        self.assertTrue(self.gone("Team")[0])
+
+    def test_spaces_are_read_as_agent_deck_reads_them(self):
+        self.assertFalse(self.gone("my things")[0])
+
+    def test_a_renamed_group_is_gone(self):
+        self.assertTrue(self.gone("former")[0])
+
+    def test_a_group_of_a_removed_profile_is_gone(self):
+        gone, calls = self.gone("team", profiles={"success": True, "total": 0, "profiles": None})
+        self.assertTrue(gone)
+        self.assertEqual(calls, [["profile", "list", "--json"]])
+
+    def test_an_unscoped_dashboard_needs_no_lookup(self):
+        gone, calls = self.gone("")
+        self.assertFalse(gone)
+        self.assertEqual(calls, [])
+
+    def test_an_unreadable_list_is_no_proof(self):
+        for failure in (["profile", "list", "--json"], ["-p", "work", "group", "list", "--json"]):
+            with self.subTest(failure=failure):
+                self.assertFalse(self.gone("former", failure=failure)[0])
+        for groups in ({}, {"groups": [{"name": "x"}]}, {"groups": [{"path": "x", "children": None}]}):
+            with self.subTest(groups=groups):
+                self.assertFalse(self.gone("former", groups=groups)[0])
+
+    def test_no_agent_deck_is_no_proof(self):
+        with patch.object(agent_deck, "_executable", return_value=None):
+            self.assertFalse(agent_deck.dashboard_group_gone({"profile": "work", "group": "team"}))

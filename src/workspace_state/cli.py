@@ -1236,6 +1236,15 @@ def _await_dashboards(session: dict, name: str) -> tuple[list[str], set[str]]:
         time.sleep(min(0.10, end - now))
 
 
+def _gone_dashboard(session: dict, tab: str) -> dict | None:
+    """The saved scope of a missing tab when Agent Deck no longer has its group."""
+    from .agent_deck import dashboard_group_gone
+    index = int(tab.rpartition(":")[2])
+    scopes = [pane["agent_deck"] for window in session.get("windows", []) if int(window["index"]) == index
+              for pane in window.get("panes", []) if "agent_deck" in pane]
+    return scopes[0] if len(scopes) == 1 and dashboard_group_gone(scopes[0]) else None
+
+
 def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
                              sessions: list[dict[str, Any]], *,
                              deck_managed: bool = False) -> TerminalRestoreOutcome:
@@ -1279,7 +1288,7 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
         }
     restored_names: dict[str, str] = {}
     placement_results = []
-    from .pending import pending_layout, session_key
+    from .pending import dashboard_item, pending_layout, session_key
     _pending_sessions, pending_windows = pending_layout(snapshot)
 
     def record_terminal(index, name, result=None, *, reused=False):
@@ -1336,18 +1345,29 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
             restored_names[saved_name] = actual_name
             if not args.dry_run:
                 missing, observed = _await_dashboards(session, actual_name) if deck_managed else ([], set())
-                if missing:
-                    # A tab that should run a dashboard but shows a shell, or whose
-                    # dashboard exited, is never verified; each one is named.
-                    for tab in missing:
-                        failed_results.append(ProviderItemResult(
-                            "agent-deck", tab,
-                            PhaseEvidence(EvidenceState.FAILED, "the tab shows a shell; its Agent Deck dashboard is not running"),
-                            PhaseEvidence(EvidenceState.SKIPPED, "Saved dashboard stays pending"),
-                            PhaseEvidence(EvidenceState.SKIPPED, "Dashboard placement is handled by Alacritty"),
-                            attention=("the tab shows a shell; its Agent Deck dashboard is not running",),
-                        ))
-                else:
+                waiting = False
+                # A tab that should run a dashboard but shows a shell, or whose
+                # dashboard exited, is never verified; each one is named.
+                for tab in missing:
+                    gone = _gone_dashboard(session, tab)
+                    if gone is None:
+                        waiting = True
+                        message = "the tab shows a shell; its Agent Deck dashboard is not running"
+                        kept = "Saved dashboard stays pending"
+                    else:
+                        # It cannot open again, so it is not brought back at the next login.
+                        observed.add(dashboard_item(saved_name, gone))
+                        message = (f"the tab shows a shell; Agent Deck group {gone['group']} no longer "
+                                   f"exists in profile {gone['profile']}; start the dashboard of its new group")
+                        kept = "Saved dashboard is dropped with its group"
+                    failed_results.append(ProviderItemResult(
+                        "agent-deck", tab,
+                        PhaseEvidence(EvidenceState.FAILED, message),
+                        PhaseEvidence(EvidenceState.SKIPPED, kept),
+                        PhaseEvidence(EvidenceState.SKIPPED, "Dashboard placement is handled by Alacritty"),
+                        attention=(message,),
+                    ))
+                if not waiting:
                     observed.add(session_key(saved_name))
                 if observed:
                     _record_seen(observed)

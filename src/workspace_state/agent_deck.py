@@ -637,6 +637,38 @@ def dashboard(pane_pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, st
     return found[0] if len(found) == 1 else None
 
 
+def dashboard_group_gone(recipe: dict[str, str], *, timeout: float = _TIMEOUT) -> bool:
+    """True only when Agent Deck's own lists show that the dashboard's group is gone.
+
+    Agent Deck keys a group by its path, so a renamed or deleted group leaves
+    no trace, and `-g` with that path exits before the dashboard opens. A list
+    that cannot be read never counts as proof.
+    """
+    if not recipe.get("group") or (binary := _executable()) is None:
+        return False
+    try:
+        deadline = _deadline(timeout)
+        if recipe["profile"] not in _profiles(binary, deadline):
+            return True
+        result = _json(binary, ["-p", recipe["profile"], "group", "list", "--json"], deadline, "group list")
+    except AgentDeckError:
+        return False
+    paths: set[str] = set()
+    pending = [result.get("groups") if isinstance(result, dict) else None]
+    while pending:
+        rows = pending.pop()
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+                return False
+            paths.add(row["path"])
+            if "children" in row:
+                pending.append(row["children"])
+    # Agent Deck turns spaces into dashes before it looks the path up.
+    return recipe["group"].replace(" ", "-") not in paths
+
+
 def dashboard_command(recipe: dict[str, str]) -> list[str]:
     """Launch the same scoped dashboard, without starting a conversation."""
     validate_dashboard(recipe)
