@@ -164,6 +164,40 @@ class AgentDeckRestoreTest(unittest.TestCase):
         self.assertEqual(result.pending, ())
         self.assertEqual(result.total, 3)
 
+    def unverified_inventory(self, current, doubtful):
+        def inventory(*, timeout, unverified=None, visible_routes=None):
+            if unverified is None:
+                raise agent_deck.AgentDeckError("strict inventory")
+            unverified.update(doubtful)
+            return deepcopy(current)
+        return inventory
+
+    def test_client_that_cannot_be_verified_is_named_and_never_started_again(self):
+        doubtful = {("work", "record-1"): "registry and client disagree"}
+        for start in (True, False):
+            with self.subTest(start=start), \
+                    patch.object(agent_deck, "inventory",
+                                 side_effect=self.unverified_inventory(deck(row(open=False)), doubtful)), \
+                    patch.object(agent_deck, "start_exact") as launch, \
+                    patch.object(agent_deck_restore.conversation_guard, "live_locations", return_value={}):
+                result = restore_deck({"agent_deck": deck(row())}, start=start)
+            launch.assert_not_called()
+            self.assertFalse(result.verified)
+            self.assertEqual(result.ready, ())
+            self.assertEqual(result.stopped, ())
+            self.assertEqual(result.detail, "Agent Deck could not verify Example in project: "
+                                            "registry and client disagree")
+
+    def test_client_that_cannot_be_verified_elsewhere_does_not_fail_this_restore(self):
+        current = deck(row(), row(id="record-2", group="other", native_id=OTHER, open=False))
+        with patch.object(agent_deck, "inventory", side_effect=self.unverified_inventory(
+                current, {("work", "record-2"): "registry and client disagree"})), \
+                patch.object(agent_deck, "start_exact") as launch:
+            result = restore_deck({"agent_deck": deck(row())})
+        launch.assert_not_called()
+        self.assertTrue(result.verified)
+        self.assertEqual(result.ready, (row(),))
+
     def test_unmanaged_live_client_prevents_duplicate_start(self):
         with patch.object(agent_deck, "inventory", return_value=deck(row(open=False))), \
                 patch.object(agent_deck, "start_exact") as launch, \
@@ -305,6 +339,19 @@ class AgentDeckRestoreTest(unittest.TestCase):
         pending.carry(observed, previous, fresh={"terminals"}, seen={pending.deck_item(row())}, now="now")
         self.assertNotIn("pending", observed)
         self.assertFalse(observed["agent_deck"]["sessions"][0]["open"])
+
+    def test_conversation_seen_open_and_now_unverified_stays_open(self):
+        previous = {"agent_deck": deck(row())}
+        current = {"agent_deck": deck(row(open=False))}
+        current["capture_warnings"] = {"agent_deck": [
+            {"row": current["agent_deck"]["sessions"][0], "reason": "registry and client disagree"}]}
+        held, warnings = cli._unverified_deck(current)
+        self.assertEqual(held, {pending.deck_item(row())})
+        self.assertEqual(warnings, ["Agent Deck conversation Example in work/project was not verified, "
+                                    "its saved state is kept: registry and client disagree"])
+        # It was seen open earlier in this login; only held it does not count as closed.
+        pending.carry(current, previous, fresh={"terminals"}, seen={pending.deck_item(row())} - held, now="now")
+        self.assertTrue(current["agent_deck"]["sessions"][0]["open"])
 
     def test_explicit_deck_stop_wins_over_previous_open_intent(self):
         previous = {"agent_deck": deck(row())}

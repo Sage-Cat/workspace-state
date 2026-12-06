@@ -299,9 +299,14 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
             snapshot = capture(**arguments)
         else:
             routes: set[str] = set()
-            inventory = agent_deck.inventory(visible_routes=routes)
+            unverified: dict[tuple[str, str], str] = {}
+            inventory = agent_deck.inventory(visible_routes=routes, unverified=unverified)
             snapshot = capture(**arguments, deck_routes=routes)
             snapshot["agent_deck"] = inventory
+            if unverified:
+                snapshot.setdefault("capture_warnings", {})["agent_deck"] = [
+                    {"row": row, "reason": unverified[(row["profile"], row["id"])]}
+                    for row in inventory["sessions"] if (row["profile"], row["id"]) in unverified]
         if include_native_ids:
             for terminal in snapshot["terminals"]:
                 terminal["_native_id"] = (terminal.get("placement") or {}).get("id")
@@ -640,6 +645,20 @@ def _carry_pending(snapshot: dict[str, Any], previous: dict[str, Any] | None,
     return warnings
 
 
+def _unverified_deck(snapshot: dict[str, Any]) -> tuple[set[str], list[str]]:
+    """Agent Deck conversations whose client this capture could not verify.
+
+    They are held: a conversation saved open stays open in the recipe instead
+    of counting as closed. Return their keys and one warning for each.
+    """
+    from .pending import deck_item
+    entries = snapshot.get("capture_warnings", {}).get("agent_deck", [])
+    return ({deck_item(entry["row"]) for entry in entries},
+            [f"Agent Deck conversation {entry['row']['title'] or entry['row']['id']} in "
+             f"{entry['row']['profile']}/{entry['row']['group']} was not verified, its saved state is kept: "
+             + entry["reason"] for entry in entries])
+
+
 def _record_seen(keys: Collection[str]) -> None:
     from . import pending
     if keys:
@@ -734,6 +753,8 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     if monitor_problem:
         return skip(monitor_problem)
     held = pending.keep_unchanged_clients(snapshot, previous)
+    doubtful, deck_warnings = _unverified_deck(snapshot)
+    held.update(doubtful)
     problem_base = {**previous}
     if capture_browsers:
         _set_browser_state(problem_base, live_previous)
@@ -817,6 +838,8 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     print(f"wsctl: checkpoint saved to {path}")
     for warning in conversation_warnings:
         print("Duplicate conversation pane: " + warning, file=sys.stderr)
+    for warning in deck_warnings:
+        print(warning, file=sys.stderr)
     _report_carried_dashboards(carried_dashboards)
     report = [retained.get(category) or "; ".join(failures)
               for category, failures in problems.items() if failures]
@@ -863,6 +886,8 @@ def cmd_save(args: argparse.Namespace) -> int:
                         pane["codex"] = record
                         status_proofs.append(proof)
         held = pending.keep_unchanged_clients(snapshot, previous)
+        doubtful, deck_warnings = _unverified_deck(snapshot)
+        held.update(doubtful)
         monitor_problem = _fallback_monitor_problem(snapshot, previous)
         if monitor_problem:
             raise RuntimeError("state not saved: " + monitor_problem + ". The existing checkpoint was preserved.")
@@ -931,6 +956,8 @@ def cmd_save(args: argparse.Namespace) -> int:
         print(f"  VS Code workspaces: {len(snapshot['vscode'].get('windows', []))} saved window(s)")
     for warning in conversation_warnings:
         print("Duplicate conversation pane: " + warning, file=sys.stderr)
+    for warning in deck_warnings:
+        print(warning, file=sys.stderr)
     _report_carried_dashboards(carried_dashboards)
     if problems:
         print("Partial state: " + "; ".join(problems), file=sys.stderr)

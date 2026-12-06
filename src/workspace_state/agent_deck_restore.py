@@ -250,8 +250,9 @@ def restore(snapshot: dict, sessions: list[dict], *, deadline: float,
             raise TimeoutError("Agent Deck restoration deadline expired")
         return time_left
 
+    unverified: dict[tuple[str, str], str] = {}
     try:
-        current = agent_deck.inventory(timeout=remaining())["sessions"]
+        current = agent_deck.inventory(timeout=remaining(), unverified=unverified)["sessions"]
     except (agent_deck.AgentDeckError, TimeoutError) as error:
         if not start:
             return Outcome((), len(expected), str(error), stopped=tuple(expected), inactive=True)
@@ -276,15 +277,20 @@ def restore(snapshot: dict, sessions: list[dict], *, deadline: float,
     exact = [binding(row) for row in expected if row["native_id"]
              and len(by_native.get(_native(row), [])) == 1 and binding(row) in by_binding]
     ready = {key for key in exact if by_binding[key]["open"]}
+    # A client that runs but cannot be verified is never started a second time.
+    doubtful = [row for row in expected if (row["profile"], row["id"]) in unverified]
+    doubt = "; ".join(f"Agent Deck could not verify {row['title'] or row['id']} in {row['group']}: "
+                      + unverified[(row["profile"], row["id"])] for row in doubtful)
     if not start:
         open_ids = {(row["profile"], row["id"]) for row in current if row["open"] and not row["archived"]}
         running = [row for row in expected
                    if (binding(row) in ready if row["native_id"] else (row["profile"], row["id"]) in open_ids)]
         # Legacy identities absent from Agent Deck are not items to run here.
-        return Outcome(tuple(running), len(expected),
-                       stopped=tuple(row for row in expected if row not in running),
+        return Outcome(tuple(running), len(expected), doubt,
+                       stopped=tuple(row for row in expected if row not in running and row not in doubtful),
                        legacy_retained=len(retained), inactive=True)
-    to_start = [key for key in exact if key not in ready and not by_binding[key]["stopped"]]
+    to_start = [key for key in exact if key not in ready and not by_binding[key]["stopped"]
+                and (key[0], key[1]) not in unverified]
     accepted = set()
     detail = ""
     for key in to_start:
@@ -311,7 +317,7 @@ def restore(snapshot: dict, sessions: list[dict], *, deadline: float,
             accepted.add(key)
     while accepted - ready:
         try:
-            live = agent_deck.inventory(timeout=remaining())["sessions"]
+            live = agent_deck.inventory(timeout=remaining(), unverified={})["sessions"]
         except (agent_deck.AgentDeckError, TimeoutError) as error:
             detail = str(error)
             break
@@ -319,7 +325,7 @@ def restore(snapshot: dict, sessions: list[dict], *, deadline: float,
         if accepted - ready:
             time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
     return Outcome(tuple(row for row in expected if row["native_id"] and binding(row) in ready),
-                   len(expected) + missing_legacy, detail,
+                   len(expected) + missing_legacy, "; ".join(part for part in (doubt, detail) if part),
                    tuple(row for row in expected if not row["native_id"] or binding(row) not in ready),
                    legacy_retained=len(retained),
                    unresolved=tuple(row for row in expected if not row["native_id"]))

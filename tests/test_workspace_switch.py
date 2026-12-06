@@ -170,6 +170,33 @@ class WorkspaceSwitchTests(unittest.TestCase):
         self.assertEqual(self.archive()["snapshot"], before["snapshot"])
         self.assertEqual(self.archive()["token"], before["token"])
 
+    def test_unverified_conversation_blocks_only_the_workspace_that_shows_it(self):
+        doubtful = {"profile": "work", "group": "team/project", "id": "record-1", "title": "Example"}
+        captured = {"capture_warnings": {"agent_deck": [{"row": doubtful, "reason": "client disagrees"}]}}
+
+        def workspace(group):
+            return {"sessions": [{"name": "Example", "windows": [{"index": 1, "panes": [
+                {"index": 0, "agent_deck": {"profile": "work", "group": group}}]}]}]}
+
+        self.assertEqual(switch._unverified_here(captured, workspace("team")),
+                         ["Agent Deck could not verify Example: client disagrees"])
+        self.assertEqual(switch._unverified_here(captured, workspace("other")), [])
+        self.assertEqual(switch._unverified_here({}, workspace("team")), [])
+
+    def test_unverified_conversations_are_named_when_on_is_incomplete(self):
+        self.shell = desktop_state(native(14))
+        self.close.side_effect = lambda *_a, **_k: self.shell["windows"].clear()
+        with patch.object(switch, "_snapshot", return_value=recipe((14, 0))):
+            self.assertEqual(self.apply("off"), 0)
+        self.shell = desktop_state(epoch="after-login")
+        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 0, "codex_ready": 0,
+                  "codex_total": 1, "codex_alert": "Agent Deck could not verify Example in project: disagrees"}
+        with patch.object(cli, "_restore", return_value=counts):
+            self.assertEqual(self.apply("on"), 3)
+        self.assertIn("A provider could not verify all restored windows or conversations: 0 of 1 AI "
+                      "conversations verified; Agent Deck could not verify Example in project: disagrees",
+                      self.err.getvalue())
+
     def test_partial_on_requires_positive_evidence_and_keeps_archive(self):
         self.shell = desktop_state(native(14))
         self.close.side_effect = lambda *_a, **_k: self.shell["windows"].clear()

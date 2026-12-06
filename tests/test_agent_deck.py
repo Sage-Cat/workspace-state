@@ -257,6 +257,37 @@ class AgentDeckInventoryTests(unittest.TestCase):
                   self.assertRaisesRegex(agent_deck.AgentDeckError, message)):
                 agent_deck.inventory()
 
+    def test_one_client_that_cannot_be_verified_leaves_the_others_readable(self):
+        other = "22222222-2222-4222-8222-222222222222"
+        rows = [cli_row(), cli_row(id="doubtful", title="Side work", group="team", codex_session_id=other,
+                                   tmux_session="agentdeck-side")]
+
+        def provider(pane, binding):
+            if binding[1] == other:
+                raise agent_deck.AgentDeckError("Agent Deck registry and foreground client disagree on the native UUID")
+            return "codex"
+
+        def run_inventory(**options):
+            with (patch.object(agent_deck, "_executable", return_value=DECK),
+                  patch.object(agent_deck, "_foreground_provider", side_effect=provider),
+                  patch.object(agent_deck.subprocess, "run", side_effect=[
+                      profiles("default"), reply(rows),
+                      panes("%0|1001|/dev/pts/2|0|agentdeck-local", "%1|1002|/dev/pts/3|0|agentdeck-side"),
+                      profiles("default"),
+                  ])):
+                return agent_deck.inventory(**options)
+
+        with self.assertRaisesRegex(agent_deck.AgentDeckError, "disagree on the native UUID"):
+            run_inventory()
+        unverified, visible_routes = {}, set()
+        state = run_inventory(unverified=unverified, visible_routes=visible_routes)
+        self.assertEqual(unverified, {("default", "doubtful"): (
+            "Agent Deck registry and foreground client disagree on the native UUID")})
+        self.assertEqual([(row["id"], row["open"]) for row in state["sessions"]],
+                         [("c0958511-1795673077", True), ("doubtful", False)])
+        # Its tmux session still belongs to Agent Deck, not to the terminal layout.
+        self.assertEqual(visible_routes, {"agentdeck-local", "agentdeck-side"})
+
     def test_live_status_alone_does_not_mark_a_shell_or_stale_route_open(self):
         rows = [cli_row(), cli_row(id="stopped", tmux_session="absent", status="stopped", status_source="cached"),
                 cli_row(id="stale", tmux_session="absent", status="stopped", status_source="stale")]

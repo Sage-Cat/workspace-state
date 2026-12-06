@@ -593,6 +593,18 @@ def suppress(snapshot: dict) -> dict:
     return result
 
 
+def _unverified_here(captured: dict, relevant: dict) -> list[str]:
+    """Conversations of this workspace whose client the capture could not verify.
+
+    Such a conversation blocks only the workspace whose dashboards show it.
+    """
+    from .agent_deck_restore import scope_contains, scopes
+    owned = scopes(relevant.get("sessions", []))
+    return [f"Agent Deck could not verify {entry['row']['title'] or entry['row']['id']}: {entry['reason']}"
+            for entry in captured.get("capture_warnings", {}).get("agent_deck", [])
+            if any(scope_contains(recipe, entry["row"]) for recipe in owned)]
+
+
 def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool = True) -> dict:
     from .browser import _chrome_shell_windows
     from .checkpoint import CaptureContext
@@ -619,6 +631,7 @@ def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_clo
         relevant, None, browsers="browsers" in categories,
     ).items() if category in categories and (category != "terminals" or relevant["terminals"])
         for problem in issues]
+    problems.extend(_unverified_here(captured, relevant))
     if problems:
         raise SwitchBlocked([f"{slot['name']}: {problem}" for problem in problems])
     if for_close:
@@ -1313,10 +1326,15 @@ def _on(cli, shell: dict, slot: dict, entry: dict | None) -> None:
             counts = cli._restore(snapshot, args)
             evidence = [item for name in cli.CATEGORIES for item in getattr(counts[name], "results", ())]
             failed = next((item for item in evidence if not item.success), None)
-            if failed is not None or not counts["codex_verified"]:
+            if failed is None and not counts["codex_verified"]:
+                alert = counts.get("codex_alert") or ""
+                raise CommandError("A provider could not verify all restored windows or conversations: "
+                                   f"{counts.get('codex_ready', 0)} of {counts.get('codex_total', 0)} AI conversations verified"
+                                   + (f"; {alert}" if alert else ""))
+            if failed is not None:
                 reason = next((phase.detail for phase in (failed.identity, failed.content, failed.placement)
                                if phase.state not in {EvidenceState.VERIFIED, EvidenceState.SKIPPED} and phase.detail),
-                              None) if failed is not None else None
+                              None)
                 raise CommandError("A provider could not verify all restored windows or conversations"
                                    + (f": {failed.provider} {failed.item_id}: {reason}" if reason else ""))
             if sum(int(counts[name]) for name in cli.CATEGORIES) != expected or len(evidence) != expected:

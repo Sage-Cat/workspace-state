@@ -360,28 +360,49 @@ def _foreground_provider(pane: _Pane, proc_root: Path = Path("/proc"), *,
     return providers[0] if providers else None
 
 
-def _observe_open(routes: list[tuple[dict[str, Any], str, str]], deadline: float) -> set[str]:
+def _observe_open(routes: list[tuple[dict[str, Any], str, str]], deadline: float,
+                  unverified: dict[tuple[str, str], str] | None = None) -> set[str]:
     sockets = {socket: _list_panes(socket, deadline) for socket in sorted({route[1] for route in routes})}
     verified: set[tuple[str, str]] = set()
+    doubtful: set[tuple[str, str]] = set()
     with process_snapshot():
         for row, socket, name in routes:
             if time.monotonic() >= deadline:
                 raise AgentDeckError("Agent Deck inventory timed out")
-            providers = [provider for pane in sockets[socket].get(name, ())
-                         if (provider := _foreground_provider(pane, binding=(row["tool"], row["native_id"]))) is not None]
+            try:
+                providers = [provider for pane in sockets[socket].get(name, ())
+                             if (provider := _foreground_provider(
+                                 pane, binding=(row["tool"], row["native_id"]))) is not None]
+                if providers and (len(providers) != 1 or providers[0] != row["tool"]):
+                    raise AgentDeckError("ambiguous Agent Deck tmux route")
+            except AgentDeckError as error:
+                if unverified is None:
+                    raise
+                # The client of this one session cannot be verified. It stays
+                # not open here, and the other sessions are still read.
+                unverified[(row["profile"], row["id"])] = str(error)
+                doubtful.add((socket, name))
+                continue
             if not providers:
                 continue
-            if len(providers) != 1 or providers[0] != row["tool"] or (socket, name) in verified:
+            if (socket, name) in verified:
                 raise AgentDeckError("ambiguous Agent Deck tmux route")
             row["open"] = True
             row["stopped"] = False
             verified.add((socket, name))
-    return {name for socket, name in verified if socket == "default"}
+    # A doubtful route still belongs to Agent Deck, never to the terminal layout.
+    return {name for socket, name in verified | doubtful if socket == "default"}
 
 
 def inventory(*, timeout: float = _TIMEOUT,
-              visible_routes: set[str] | None = None) -> dict[str, Any]:
-    """Return session references instead of copying Agent Deck's database."""
+              visible_routes: set[str] | None = None,
+              unverified: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
+    """Return session references instead of copying Agent Deck's database.
+
+    With `unverified`, a session whose running client cannot be verified is
+    listed there by profile and ID with the reason, and is not marked open;
+    without it, such a session fails the whole inventory.
+    """
     binary = _required_executable()
     deadline = _deadline(timeout)
     profiles = _profiles(binary, deadline)
@@ -396,7 +417,7 @@ def inventory(*, timeout: float = _TIMEOUT,
             sessions.append(session)
             if route := _route(row):
                 routes.append((session, *route))
-    verified_routes = _observe_open(routes, deadline) if routes else set()
+    verified_routes = _observe_open(routes, deadline, unverified) if routes else set()
     if _profiles(binary, deadline) != profiles:
         raise AgentDeckError("Agent Deck profiles changed during capture")
     record = {"version": 1, "sessions": sessions}
