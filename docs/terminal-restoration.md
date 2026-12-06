@@ -105,6 +105,11 @@ dashboard pending as before.
 An open Agent Deck record without a native conversation ID is never resumed,
 counted as restored or verified; it stays pending and is reported for
 attention, also with `registered_only`.
+A record whose running client cannot be verified, for example because the
+client shows another conversation than the registry, affects only that record.
+A checkpoint keeps its saved state and warns; a restore never starts it again
+and names it; a workspace switch is blocked only for the workspace whose
+dashboard shows it. The other conversations are saved and restored as usual.
 
 For a legacy terminal with a confirmed profile and group, open the dashboard in
 its already attached terminal with `wsctl restore terminals`:
