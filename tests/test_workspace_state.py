@@ -52,7 +52,7 @@ from workspace_state.cli import (
     parser,
 )
 from workspace_state.snapshot_view import _session_workspace, _workspace_groups
-from workspace_state.capture import ROLLOUT_RE, _parse_proc_stat, _session_from_open_files
+from workspace_state.capture import ROLLOUT_RE, _open_rollout_sessions, _parse_proc_stat, _session_from_open_files
 from workspace_state.desktop import (
     capture_shell,
     desktop_readiness,
@@ -1414,6 +1414,41 @@ class ProcessTests(unittest.TestCase):
             (descriptors / "4").symlink_to(second)
 
             self.assertIsNone(_session_from_open_files(123, proc_root=root / "proc"))
+
+    def _side_chat_process(self, root: Path, *, with_parent: bool) -> Path:
+        root_id = "11111111-1111-4111-8111-111111111111"
+        side_id = "33333333-3333-4333-8333-333333333333"
+        sessions = root / "sessions/2026/08/04"
+        sessions.mkdir(parents=True)
+        parent = sessions / f"rollout-2026-08-04T20-00-00-{root_id}.jsonl"
+        side = sessions / f"rollout-2026-08-04T20-02-00-{side_id}.jsonl"
+        parent.write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": root_id, "session_id": root_id, "source": "cli"},
+        }) + "\n")
+        # Codex records a side chat with its own ID as session_id.
+        side.write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": side_id, "session_id": side_id, "forked_from_id": root_id,
+                        "attached_thread": True, "source": "cli", "thread_source": "tui_side_chat"},
+        }) + "\n")
+        descriptors = root / "proc/123/fd"
+        descriptors.mkdir(parents=True)
+        (descriptors / "3").symlink_to(side)
+        if with_parent:
+            (descriptors / "4").symlink_to(parent)
+        return root / "proc"
+
+    def test_open_side_chat_does_not_compete_with_its_conversation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = self._side_chat_process(Path(directory), with_parent=True)
+            self.assertEqual(_open_rollout_sessions(123, proc_root=proc),
+                             {"11111111-1111-4111-8111-111111111111"})
+
+    def test_open_side_chat_alone_names_no_conversation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = self._side_chat_process(Path(directory), with_parent=False)
+            self.assertEqual(_open_rollout_sessions(123, proc_root=proc), set())
 
 
 class RetiredStartupShimTests(unittest.TestCase):

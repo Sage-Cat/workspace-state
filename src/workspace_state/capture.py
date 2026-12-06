@@ -193,6 +193,12 @@ def _rollout_root_session(path: Path) -> str | None:
     if first.get("type") != "session_meta" or not isinstance(payload, dict):
         return None
 
+    # A side chat is a thread attached to the conversation open in the same
+    # client. It records its own ID as session_id, but Codex never resumes it
+    # on its own, so it proves no root conversation.
+    if payload.get("attached_thread") is True:
+        return None
+
     session_id = payload.get("session_id")
     if isinstance(session_id, str) and UUID_RE.fullmatch(session_id):
         return session_id
