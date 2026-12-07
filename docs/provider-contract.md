@@ -22,6 +22,12 @@ leave an item waiting. Only a compositor request can be waiting. The former
 `chrome-content:` continuation, which submitted a move after exact URLs loaded,
 no longer exists.
 
+URL verification of a restored Chrome window (at login, by `wsctl restore` and
+by Workspace On) accepts a tab whose page rewrote its own address: the scheme,
+host and path are the same byte for byte and the decoded query parameters are
+the same and in the same order; the fragment is not compared. Checkpoint reuse
+below still needs the exact URLs.
+
 Checkpoint reuse is narrower still: the newer observation must match the full
 native profile and window catalog, including exact URL/group content and saved
 placement. An overlap, count match, or duplicate with different placement does
@@ -149,10 +155,11 @@ process tree) within 2 s and such a change began meanwhile, it is repeated once
 after the change ends. A visible window is never launched again.
 
 For a workspace switch, a desktop app's window belongs to the launch when its
-process carries the launch receipt (`WSCTL_WORKSPACE_LAUNCH`). Snap Slack and
-Discord restart into a process without it. When the app had no window anywhere
-before the launch, a window whose process carries no receipt at all is taken as
-the launch's; a window of a process with another launch's receipt never is.
+process carries the launch receipt (`WSCTL_WORKSPACE_LAUNCH`). The main process
+of snap Slack and Discord reads as an empty environment in `/proc`, so its
+receipt cannot be seen. When the app had no window anywhere before the launch, a
+window whose process shows no receipt at all is taken as the launch's; a window
+of a process with another launch's receipt never is.
 
 Steam windows record their title (`steam_title`); restore moves only a window
 whose title and frame still match the saved one, and reports `verified` only
