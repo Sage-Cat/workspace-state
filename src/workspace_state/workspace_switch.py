@@ -781,9 +781,10 @@ def _write(entry: dict, phase: str, detail: str = "") -> None:
 
 def _closing_windows(cli, shell: dict, slot: dict, entry: dict) -> dict[int, dict]:
     windows = _inventory(cli, shell, slot)
-    witness = _witness(windows)
+    # The slot was found by name. Its GNOME index may have shifted since the
+    # archive was written, when another workspace was inserted or removed.
     if (windows and shell["enable_epoch"] != entry["epoch"]) or any(
-        entry["originals"].get(wid) != record for wid, record in witness.items()
+        (entry["originals"].get(str(wid)) or {}).get("pid") != window.get("pid") for wid, window in windows.items()
     ):
         raise CommandError("Workspace windows changed; the archived copy was preserved")
     # A target window moved elsewhere must not be mistaken for a closed one.
@@ -1469,19 +1470,18 @@ def _insert_index(order: list[str], shell: dict, name: str, hint: int | None = N
     return sum(1 for item in order[:me] if item.casefold() in present)
 
 
-def _edit_ready(shell: dict, action: str, *, own: str) -> None:
-    """GNOME can insert or remove a workspace and nothing waits on workspace indices."""
+def _edit_ready(shell: dict, action: str) -> None:
+    """GNOME can insert or remove a workspace.
+
+    An unfinished switch of another workspace does not wait: it finds its
+    workspace and windows by name, never by a GNOME index that this edit shifts.
+    """
     if EDIT_CAPABILITY not in shell.get("capabilities", ()):
         raise CommandError(f"Update gnome-winctl: it cannot {action} a workspace")
     if not shell.get("enable_epoch") or shell.get("dynamic_workspaces") is not False:
         raise CommandError("Workspace editing requires static GNOME workspaces")
     if shell.get("screen_unavailable") is not False:
         raise CommandError("Unlock GNOME before switching a workspace")
-    # An unfinished switch compares window indices of its own workspace.
-    waiting = sorted(entry["name"] for entry in _archives().values()
-                     if entry["phase"] in {"closing", "opening"} and entry["name"].casefold() != own.casefold())
-    if waiting:
-        raise CommandError(f"Finish the switch of workspace {_text(waiting[0])} before changing another workspace")
 
 
 def _placement_retry(action, *, wait: bool = True):
@@ -1500,7 +1500,7 @@ def _placement_retry(action, *, wait: bool = True):
 
 def _insert_slot(shell: dict, name: str, order: list[str], hint: int | None = None) -> dict:
     """Put a removed workspace back where the canonical order says; return GNOME's new state."""
-    _edit_ready(shell, "insert", own=name)
+    _edit_ready(shell, "insert")
     index = _insert_index(order, shell, name, hint)
     _placement_retry(lambda: desktop.insert_workspace(index, name, shell["enable_epoch"]))
     after = desktop.capture_shell()
@@ -1533,7 +1533,7 @@ def _remove_slot(name: str, *, quiet: bool = False, report=None, wait: bool = Tr
         reason = "it has windows"
     else:
         try:
-            _edit_ready(shell, "remove", own=slot["name"])
+            _edit_ready(shell, "remove")
         except CommandError as error:
             reason = str(error)
     if reason:

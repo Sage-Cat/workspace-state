@@ -662,16 +662,39 @@ class RemovalAndInsertionTests(DisposableBase):
         self.assertEqual(self.apply("on", "Echo"), 2)
         self.assertIn("Update gnome-winctl", self.err.getvalue())
 
-    def test_another_unfinished_switch_blocks_editing_workspaces_but_not_off(self):
+    def test_unfinished_off_neither_holds_others_nor_breaks_when_its_index_shifts(self):
         self.windows = [window(14, 2)]
         self.close.side_effect = lambda wid, **_k: None
         with patch.object(switch, "CLOSE_WAIT_SECONDS", 0):
             self.off_with("Charlie", expect=3)
         self.assertEqual(self.archive("Charlie")["phase"], "closing")
-        self.assertEqual(self.apply("off", "Echo"), 0)
-        self.assertIn("stays in GNOME: Finish the switch of workspace Charlie", self.err.getvalue())
-        self.remove.assert_not_called()
-        self.assertEqual(self.archive("Echo")["phase"], "off")
+        # Bravo comes before Charlie: its removal moves Charlie from index 2 to 1.
+        self.assertEqual(self.apply("off", "Bravo"), 0, self.err.getvalue())
+        self.assertNotIn("Bravo", self.names)
+        self.assertEqual(self.windows[0]["workspace"], 1)
+        self.close.side_effect = self.closed
+        self.off_with("Charlie")
+        self.assertEqual(self.archive("Charlie")["phase"], "off")
+        self.assertNotIn("Charlie", self.names)
+        self.assertEqual(switch._native_ids(self.archive("Charlie")["snapshot"]), [14])
+        self.assertEqual(self.apply("on", "Bravo"), 0, self.err.getvalue())
+        self.assertEqual(self.archive("Bravo")["phase"], "on")
+        self.assertIn("Bravo", self.names)
+
+    def test_unfinished_on_does_not_hold_turning_another_workspace_on(self):
+        self.off_with("Delta")
+        self.off_with("Bravo")
+        entry = self.archive("Delta")
+        with patch.object(switch, "_on", side_effect=lambda *_a: switch._write(entry, "opening", "Waiting")) as on:
+            self.assertEqual(self.apply("on", "Delta"), 0)
+        on.assert_called_once()
+        self.assertEqual(self.archive("Delta")["phase"], "opening")
+        # Bravo goes back before Delta, so Delta's index shifts while it is unfinished.
+        self.assertEqual(self.apply("on", "Bravo"), 0, self.err.getvalue())
+        self.assertEqual(self.archive("Bravo")["phase"], "on")
+        self.assertEqual(self.apply("on", "Delta"), 0, self.err.getvalue())
+        self.assertEqual(self.archive("Delta")["phase"], "on")
+        self.assertEqual(self.names, ORDER)
 
     def test_forget_puts_a_removed_workspace_back_before_discarding_its_archive(self):
         self.off_with("Echo")
@@ -899,18 +922,19 @@ class MigrationTests(DisposableBase):
         self.windows = []
         self.assertEqual(switch.prune_disabled(), 0)
 
-    def test_cleanup_waits_for_an_unfinished_switch_and_an_old_gnome_winctl(self):
+    def test_cleanup_does_not_wait_for_another_unfinished_switch(self):
         self.present_off("Echo")
-        entry = self.archive("Echo")
-        entry["name"] = "Other"
         self.windows = [window(14, 2)]
         self.close.side_effect = lambda wid, **_k: None
         with patch.object(switch, "CLOSE_WAIT_SECONDS", 0):
             self.off_with("Charlie", expect=3)
-        self.assertEqual(switch.prune_disabled(), 0)
-        self.windows = []
+        self.assertEqual(switch.prune_disabled(), 1)
+        self.assertNotIn("Echo", self.names)
+        self.assertEqual(self.archive("Charlie")["phase"], "closing")
+
+    def test_cleanup_waits_for_an_old_gnome_winctl(self):
+        self.present_off("Echo")
         self.capabilities = ["close_window"]
-        switch._path("Charlie").unlink()
         self.assertEqual(switch.prune_disabled(), 0)
         self.remove.assert_not_called()
 
