@@ -1270,6 +1270,39 @@ async function testLateUrlCompletion() {
     }
 }
 
+async function testRestoredUrlEquivalence() {
+    // tests/test_browser_restored_urls.py checks Python against the same table.
+    const cases = JSON.parse(fs.readFileSync(path.join(__dirname, 'restored_url_cases.json'), 'utf8'));
+    for (const item of cases)
+        assert.equal(context.sameRestoredUrl(item.saved, item.found), item.same, item.why);
+
+    const savedUrls = ['https://tracker.example.test/issues?filter=owner%20%3D%20alice',
+        'https://search.example.test/search?q=cats#sv=abc', 'https://docs.example.test/page'];
+    const saved = {type: 'normal', incognito: false, groups: [], tabs: savedUrls.map(url => ({url}))};
+    const status = async urls => {
+        reset();
+        windows = [chromeWindow(601, urls)];
+        session['rewritten'] = {windowId: 601, created: true, windowState: saved};
+        return context.restoredWindowStatus({restore_token: 'rewritten'});
+    };
+    const rewritten = ['https://tracker.example.test/issues?filter=owner+%3D+alice',
+        'https://search.example.test/search?q=cats#ip=1&sv=abc', 'https://docs.example.test/page'];
+    assert.equal((await status(rewritten)).urls_restored, true,
+        'a page that rewrote its own query encoding or fragment still shows the saved page');
+
+    const redirected = await status(['https://login.example.test/sso?next=%2Fissues', ...rewritten.slice(1)]);
+    assert.equal(redirected.urls_restored, false);
+    assert.match(redirected.url_errors.join(' '), /Tab 1 URL mismatch/);
+
+    reset();
+    windows = [chromeWindow(602, rewritten)];
+    windows[0].tabs[2].status = 'loading';
+    session['loading'] = {windowId: 602, created: true, windowState: saved};
+    const loading = await context.restoredWindowStatus({restore_token: 'loading'});
+    assert.equal(loading.urls_restored, false);
+    assert.equal(loading.urls_pending, true, 'a rewritten neighbour does not end a pending load');
+}
+
 async function testRestoreClaimRetrySafety() {
     const urls = ['https://example.test/one', 'https://example.test/two'];
     const saved = chromeWindow('saved', urls);
@@ -2253,6 +2286,7 @@ async function main() {
     await testOverlapCatalogFromPython();
     await testNativeGroupReuseOnly();
     await testLateUrlCompletion();
+    await testRestoredUrlEquivalence();
     await testNativeReconnect();
     await testRestoreClaimRetrySafety();
     await testNativeIdentityAfterBrowserRestart();

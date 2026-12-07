@@ -376,12 +376,61 @@ function restoredUrlErrors(window, windowState) {
             errors.push(`Tab ${index + 1} has not finished loading ${saved.url}`);
         }
         // pendingUrl is an intention, not evidence that navigation succeeded.
-        if (tab.url !== saved.url)
+        if (!sameRestoredUrl(saved.url, tab.url))
             errors.push(`Tab ${index + 1} URL mismatch: expected ${saved.url}; found ${tab.url ?? '(missing URL)'}`);
         if (Boolean(tab.pinned) !== Boolean(saved.pinned))
             errors.push(`Tab ${index + 1} pinned state differs from the saved tab`);
     });
     return errors;
+}
+
+function formDecode(text) {
+    if (/%(?![0-9A-Fa-f]{2})/.test(text))
+        return null;
+    try {
+        return decodeURIComponent(text.replace(/\+/g, ' '));
+    } catch (_error) {
+        return null;
+    }
+}
+
+// After Chrome opens a saved address, the server can re-encode the query
+// (`%20` as `+`) and a script can rewrite the fragment. The scheme, host and
+// path stay byte for byte, the query keeps its decoded parameters in order, and
+// the fragment is the page's own. restored_url_key in Python applies the same rule.
+function restoredUrlKey(url) {
+    if (typeof url !== 'string' || !/^https?:\/\/[^/?#]/i.test(url))
+        return null;
+    const address = url.split('#')[0];
+    const mark = address.indexOf('?');
+    const pairs = [];
+    for (const piece of (mark < 0 ? '' : address.slice(mark + 1)).split('&')) {
+        if (!piece)
+            continue;
+        const split = piece.indexOf('=');
+        const pair = (split < 0 ? [piece, ''] : [piece.slice(0, split), piece.slice(split + 1)]).map(formDecode);
+        if (pair.includes(null))
+            return null;
+        pairs.push(pair);
+    }
+    return JSON.stringify([mark < 0 ? address : address.slice(0, mark), pairs]);
+}
+
+function sameRestoredUrl(saved, found) {
+    if (saved === found)
+        return true;
+    const key = restoredUrlKey(saved);
+    return key !== null && key === restoredUrlKey(found);
+}
+
+function sameRestoredContent(window, windowState) {
+    const tabs = [...(window.tabs ?? [])].sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+    const saved = windowState.tabs ?? [];
+    return (window.type === 'popup') === (windowState.type === 'popup') &&
+        Boolean(window.incognito) === Boolean(windowState.incognito) &&
+        tabs.length === saved.length &&
+        tabs.every((tab, index) => Boolean(tab.pinned) === Boolean(saved[index].pinned) &&
+            sameRestoredUrl(saved[index].url ?? 'chrome://newtab/', tab.pendingUrl ?? tab.url ?? 'chrome://newtab/'));
 }
 
 function hasExactCommittedUrls(window, windowState) {
@@ -396,7 +445,7 @@ function restoredUrlsPending(window, windowState) {
     // underway. Keep observing its existing window without creating or loading
     // anything; redirects, missing tabs and conflicting claims remain failures.
     return Boolean(windowState && window &&
-        windowFullSignature(window) === windowFullSignature(windowState) &&
+        sameRestoredContent(window, windowState) &&
         (window.tabs ?? []).every(tab => isLazyTab(tab) ||
             tab.status === 'complete' || tab.status === 'loading') &&
         (window.tabs ?? []).some(tab => tab.pendingUrl || tab.status === 'loading'));

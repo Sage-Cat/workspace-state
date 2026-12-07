@@ -1119,10 +1119,14 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
         raise SwitchPartial(detail) from error
 
 
-def _window_recipes(snapshot: dict):
-    """Yield complete provider content identity and the saved native destination."""
+def _window_recipes(snapshot: dict, *, restored: bool = False):
+    """Yield complete provider content identity and the saved native destination.
+
+    With restored, a Chrome tab counts as its saved page after the page
+    rewrote its own query encoding or fragment (restored_url_key).
+    """
     from .browser import browser_window_placement, browser_windows
-    from .browser_reconciliation import window_signature
+    from .browser_reconciliation import restored_signature, window_signature
     from .snapshot_view import _browser_state
     from .vscode import _identity as code_identity, saved_text_editors
 
@@ -1130,7 +1134,8 @@ def _window_recipes(snapshot: dict):
         yield item, ("terminal", item["session"]), item["placement"]
     for profile, item in browser_windows(_browser_state(snapshot)):
         active = tuple(index for index, tab in enumerate(item["tabs"]) if tab.get("active"))
-        yield item, ("chrome", profile["profile"], window_signature(item), active), browser_window_placement(item)
+        signature = restored_signature(item) if restored else window_signature(item)
+        yield item, ("chrome", profile["profile"], signature, active), browser_window_placement(item)
     for item in (snapshot.get("file_manager") or {}).get("windows", []):
         yield item, ("nemo", tuple(item["locations"]), item["active_tab"]), item["placement"]
     for item in (snapshot.get("vscode") or {}).get("windows", []):
@@ -1166,7 +1171,7 @@ def _verified_windows(saved: dict, live: dict, shell: dict, surviving: set[int],
     from .provider_results import placement_frame_matches
     observed = {}
     rows = {window["id"]: window for window in shell["windows"]}
-    for item, key, _ in _window_recipes(live):
+    for item, key, _ in _window_recipes(live, restored=True):
         wid = item["_native_id"]
         if wid in observed or wid not in rows:
             raise CommandError("A native window was captured ambiguously after restoration")
@@ -1175,7 +1180,7 @@ def _verified_windows(saved: dict, live: dict, shell: dict, surviving: set[int],
         raise CommandError("A surviving original window could no longer be verified")
 
     candidates = []
-    for _, content, placement in _window_recipes(saved):
+    for _, content, placement in _window_recipes(saved, restored=True):
         target = desktop.remap_monitor(desktop.remap_workspace(placement, shell=shell), shell=shell)
         choices = [wid for wid, key in observed.items() if wid not in surviving and key == content
                    and wid in receipts and placement_frame_matches(rows[wid], target)]

@@ -10,8 +10,9 @@ from datetime import datetime
 import hashlib
 import json
 import math
+import re
 from collections import Counter, defaultdict
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 from uuid import UUID
 
 from .provider_results import ADVISORY_PREFIX
@@ -89,6 +90,57 @@ def navigation_signature(window):
             parsed = urlsplit(url)
             if parsed.scheme in {"http", "https"} and parsed.netloc:
                 tab["url"] = url.partition("#")[0]
+    return window_signature(value)
+
+
+def _form_decode(text):
+    if re.search(r"%(?![0-9A-Fa-f]{2})", text):
+        return None
+    try:
+        return unquote_to_bytes(text.replace("+", " ")).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def restored_url_key(url):
+    """What a page may not change about its restored HTTP(S) address, else None.
+
+    After Chrome opens a saved address, the server can re-encode the query
+    (`%20` as `+`) and a script can rewrite the fragment. The scheme, host and
+    path stay byte for byte, the query keeps its decoded parameters in order, and
+    the fragment is the page's own. The extension's sameRestoredUrl applies the
+    same rule.
+    """
+    if not isinstance(url, str) or not re.match(r"(?i)https?://[^/?#]", url):
+        return None
+    base, _, query = url.split("#", 1)[0].partition("?")
+    pairs = []
+    for piece in query.split("&"):
+        if not piece:
+            continue
+        name, _, value = piece.partition("=")
+        decoded = [_form_decode(name), _form_decode(value)]
+        if None in decoded:
+            return None
+        pairs.append(decoded)
+    return json.dumps([base, pairs], separators=(",", ":"), ensure_ascii=False)
+
+
+def same_restored_url(saved, found):
+    """A restored tab still shows its saved page: the same address, or one only the page rewrote."""
+    if saved == found:
+        return True
+    key = restored_url_key(saved)
+    return key is not None and key == restored_url_key(found)
+
+
+def restored_signature(window):
+    """window_signature with each HTTP(S) address reduced to restored_url_key."""
+    value = deepcopy(window)
+    for tab in value.get("tabs", []) if isinstance(value, dict) else ():
+        key = restored_url_key(tab.get("url")) if isinstance(tab, dict) else None
+        if key is not None:
+            tab["url"] = key
     return window_signature(value)
 
 
