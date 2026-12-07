@@ -676,9 +676,10 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                 raise CommandError(f"{app.label}: no independent launch is available while another window is open")
             launched = (len(reusable) if workspace_switch else len(existing)) < len(targets)
             launch_token = None
-            # Snap Slack and Discord restart into a process without the launch
-            # receipt. With no window of the app before the launch, a window
-            # without any receipt can only be this launch's.
+            # The main process of snap Slack and Discord reads as an empty
+            # environment, so its launch receipt cannot be seen. With no window
+            # of the app before the launch, a window without any receipt can
+            # only be this launch's.
             sole_launch = False
             deadline = None
             snap_started = None

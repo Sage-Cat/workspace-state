@@ -127,10 +127,10 @@ def workspace_launch_matches(pid: int, token: str) -> bool:
 
 
 def workspace_launch_unmarked(pid: int) -> bool:
-    """True when a readable process of the user carries no launch receipt at all.
+    """True when a readable process of the user shows no launch receipt at all.
 
-    Some apps hand their window to a process that does not inherit the
-    launcher's environment, such as an Electron app that restarts itself.
+    The main process of snap Slack and Discord reads as an empty environment,
+    so the receipt it inherited cannot be seen.
     """
     values = _launch_environment(pid)
     prefix = f"{WORKSPACE_LAUNCH_ENV}=".encode()
