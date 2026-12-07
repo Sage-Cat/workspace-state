@@ -146,12 +146,19 @@ within the restore deadline and at most 15 s, for unfinished snapd changes of
 that snap (`/v2/changes?select=in-progress&for=<snap>`) before launching. If the
 launch shows no window of this launch (for a workspace switch, none in its own
 process tree) within 2 s and such a change began meanwhile, it is repeated once
-after the change ends. A visible window is never launched again. Steam windows
-record their title (`steam_title`); restore moves only a window whose title and
-frame still match the saved one, and reports `verified` only after observing the
-saved placement. A recipe saved before `steam_title` existed keeps the earlier
-frame-only rules, so it can still match a window by size alone until the next
-save records the titles.
+after the change ends. A visible window is never launched again.
+
+For a workspace switch, a desktop app's window belongs to the launch when its
+process carries the launch receipt (`WSCTL_WORKSPACE_LAUNCH`). Snap Slack and
+Discord restart into a process without it. When the app had no window anywhere
+before the launch, a window whose process carries no receipt at all is taken as
+the launch's; a window of a process with another launch's receipt never is.
+
+Steam windows record their title (`steam_title`); restore moves only a window
+whose title and frame still match the saved one, and reports `verified` only
+after observing the saved placement. A recipe saved before `steam_title` existed
+keeps the earlier frame-only rules, so it can still match a window by size alone
+until the next save records the titles.
 
 Schema version 7 is unchanged: `placement_ambiguous` and `steam_title` are
 optional extra fields. A release without them ignores `steam_title`, and treats a

@@ -223,6 +223,14 @@ of the URL archive. Even native window restore may omit the Back history of a
 tab in a saved Chrome group. Private windows require separate handling and
 are left open.
 
+Turning on checks each reopened tab against its archived URL. A page may
+rewrite its own address once it loads: the server can re-encode the query
+(`%20` as `+`) and a script can change the fragment. Such a tab still counts as
+restored when the scheme, host and path are the same byte for byte and the
+query has the same decoded parameters in the same order; the fragment is not
+compared. A redirect to another host or path, such as a login page, still fails
+verification, and the window stays open for inspection.
+
 Turning off needs every tab to be reopenable by its URL: `http:`, `https:`,
 `file:`, `about:blank` and `chrome://` pages (settings, extensions, history and
 the like) qualify. `data:`, `blob:`, `devtools:`, `view-source:`,
