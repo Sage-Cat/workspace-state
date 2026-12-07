@@ -105,18 +105,36 @@ def launch_graphical_service(
     return unit
 
 
-def workspace_launch_matches(pid: int, token: str) -> bool:
-    """Only a process spawned by this launch can carry its random receipt."""
-    if type(pid) is not int or pid <= 0 or not re.fullmatch(r"[0-9a-f]{32}", token):
-        return False
+def _launch_environment(pid: object) -> list[bytes] | None:
+    """The environment of one of the user's own processes, else None."""
+    if type(pid) is not int or pid <= 0:
+        return None
     try:
         with (Path("/proc") / str(pid) / "environ").open("rb") as stream:
             if os.fstat(stream.fileno()).st_uid != os.getuid():
-                return False
-            values = stream.read(1024 * 1024).split(b"\0")
+                return None
+            return stream.read(1024 * 1024).split(b"\0")
     except OSError:
+        return None
+
+
+def workspace_launch_matches(pid: int, token: str) -> bool:
+    """Only a process spawned by this launch can carry its random receipt."""
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
         return False
-    return f"{WORKSPACE_LAUNCH_ENV}={token}".encode() in values
+    values = _launch_environment(pid)
+    return values is not None and f"{WORKSPACE_LAUNCH_ENV}={token}".encode() in values
+
+
+def workspace_launch_unmarked(pid: int) -> bool:
+    """True when a readable process of the user carries no launch receipt at all.
+
+    Some apps hand their window to a process that does not inherit the
+    launcher's environment, such as an Electron app that restarts itself.
+    """
+    values = _launch_environment(pid)
+    prefix = f"{WORKSPACE_LAUNCH_ENV}=".encode()
+    return values is not None and not any(value.startswith(prefix) for value in values)
 
 
 def run(args: Iterable[str], *, check: bool = True, timeout: float = 10,

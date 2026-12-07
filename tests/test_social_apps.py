@@ -4,13 +4,15 @@ import copy
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import cli, login_status, social_apps as social, storage
+from workspace_state import cli, login_status, social_apps as social, storage, util
 from workspace_state.util import CommandError
 
 REAL_RUNNING_APPS = social.running_apps
@@ -402,6 +404,28 @@ class SocialAppTests(unittest.TestCase):
         result, launches = self.scoped_snap_launch([snap_changes(), refresh, refresh], show_window=False)
         self.assertEqual((int(result), len(launches)), (1, 2))
         self.assertEqual(launches[0], launches[1])
+
+    def receiptless_launch(self, *, unmarked, before=(), saved_windows=1):
+        """A scoped launch whose window belongs to a process without this launch's receipt."""
+        saved = records()
+        saved["slack"] = {"running": True, "mode": "windowed", "windows": [placement()] * saved_windows}
+        self.shell["windows"] = list(before)
+        self.launch.side_effect = lambda *_a, **_k: self.shell["windows"].append(dict(visible("slack", 5), pid=4242))
+        with patch.object(social, "workspace_launch_matches", return_value=False), \
+                patch.object(social, "workspace_launch_unmarked", side_effect=lambda pid: unmarked and pid == 4242):
+            return social.restore_social_apps(saved, timeout=20, workspace="Work", workspace_switch=True)
+
+    def test_scoped_launch_takes_the_window_of_a_process_that_lost_the_receipt(self):
+        result = self.receiptless_launch(unmarked=True)
+        self.assertEqual([item.native_window_id for item in result.results if item.native_window_id], [5])
+
+    def test_scoped_launch_never_takes_a_window_marked_by_another_launch(self):
+        with self.assertRaises(CommandError):
+            self.receiptless_launch(unmarked=False)
+
+    def test_window_without_a_receipt_is_not_taken_when_the_app_already_had_a_window(self):
+        with self.assertRaises(CommandError):
+            self.receiptless_launch(unmarked=True, before=[visible("slack", 2)], saved_windows=2)
 
     def test_launcher_outside_snapd_never_queries_snap_even_with_a_snap_like_name(self):
         saved = self.snap_records("slack", "slack_slack")
@@ -888,3 +912,22 @@ class TriliumNotebookTests(unittest.TestCase):
 
     def test_a_missing_process_names_no_notebook(self):
         self.assertIsNone(social.trilium_notebook(999, self.root))
+
+class LaunchReceiptTests(unittest.TestCase):
+    def spawn(self, **extra):
+        env = {key: value for key, value in os.environ.items() if key != util.WORKSPACE_LAUNCH_ENV}
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env={**env, **extra})
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child.pid
+
+    def test_only_a_readable_process_without_any_receipt_is_unmarked(self):
+        token = "0123456789abcdef0123456789abcdef"
+        plain = self.spawn()
+        marked = self.spawn(**{util.WORKSPACE_LAUNCH_ENV: token})
+        self.assertTrue(util.workspace_launch_unmarked(plain))
+        self.assertFalse(util.workspace_launch_unmarked(marked))
+        self.assertTrue(util.workspace_launch_matches(marked, token))
+        self.assertFalse(util.workspace_launch_matches(plain, token))
+        for pid in (1, 0, -1, None, "123"):
+            self.assertFalse(util.workspace_launch_unmarked(pid))

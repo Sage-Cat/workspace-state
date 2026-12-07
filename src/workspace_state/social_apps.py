@@ -18,7 +18,7 @@ from .desktop import (
     resolve_placement_target, wait_for_scoped_handoff,
 )
 from .concurrency import completed_jobs
-from .util import CommandError, launch_graphical_service, run, workspace_launch_matches
+from .util import CommandError, launch_graphical_service, run, workspace_launch_matches, workspace_launch_unmarked
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount, ProviderRestoreError, placement_accepted, PlacementPending)
 from .provider_results import waiting_only, placement_frame_matches as _placement_matches
 from .provider_results import native_handoff_token
@@ -409,12 +409,16 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                     on_selected: Callable[[int], None] | None = None,
                     scoped: bool = False, reusable: frozenset[int] = frozenset(),
                     launch_token: str | tuple[str, ...] | None = None,
+                    unmarked_ok: bool = False,
                     accept: Callable[[dict[str, Any]], bool] | None = None) -> int:
     """Follow a launcher's window replacement without extending its deadline.
 
     Discord's updater is a NORMAL window too. Its ID must not stay pinned after
     it disappears, and a newly launched splash must not immediately count as a
     restored main window. Claim only the final, continuously verified window.
+
+    With unmarked_ok, a scoped launch also owns a window whose process carries
+    no launch receipt: the caller saw no window of the app before launching.
     """
     window_id = None
     pending = False
@@ -432,7 +436,8 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
         candidates = [item for item in matching_windows(app, shell) if item["id"] not in claimed and
                       (not scoped or (item["id"] in reusable and item["workspace"] == target["workspace"]
                        and not item.get("sticky"))
-                       or _launched_by(item["pid"], launch_token))
+                       or _launched_by(item["pid"], launch_token)
+                       or (unmarked_ok and workspace_launch_unmarked(item["pid"])))
                       and (accept is None or accept(item))]
         if steam and (not pending or all(item["id"] != window_id for item in candidates)):
             matches = [item for item in candidates if _matches_steam_frame(item, target)
@@ -671,6 +676,10 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                 raise CommandError(f"{app.label}: no independent launch is available while another window is open")
             launched = (len(reusable) if workspace_switch else len(existing)) < len(targets)
             launch_token = None
+            # Snap Slack and Discord restart into a process without the launch
+            # receipt. With no window of the app before the launch, a window
+            # without any receipt can only be this launch's.
+            sole_launch = False
             deadline = None
             snap_started = None
             snap = None
@@ -713,6 +722,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         launched = not snap_started()
             if launched:
                 launch_token = uuid.uuid4().hex if workspace_switch else None
+                sole_launch = workspace_switch and not existing
                 if deadline is not None and time.monotonic() >= deadline:
                     raise CommandError(f"{app.label}: restoration deadline elapsed before launch")
                 launch_options = {"workspace_launch": launch_token} if launch_token else {}
@@ -725,6 +735,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                     shell = capture_shell(timeout=1)
                     return shell.get("available") is True and any(
                         _launched_by(item["pid"], launch_token)
+                        or (sole_launch and workspace_launch_unmarked(item["pid"]))
                         for item in matching_windows(app, shell))
 
                 if snap_started is not None and _refresh_interrupted_launch(
@@ -748,6 +759,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         notify=lambda message: report("running", message, completed),
                         on_selected=selected_ids.append,
                         scoped=workspace_switch, reusable=reusable, launch_token=launch_token,
+                        unmarked_ok=sole_launch,
                     )
                     claimed.add(window_id)
                     evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
