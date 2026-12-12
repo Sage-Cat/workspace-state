@@ -261,6 +261,12 @@ def _family_root(everything: dict[int, dict], wid: int) -> int:
     return wid
 
 
+def _everything(shell: dict) -> dict[int, dict]:
+    """Every window GNOME reports, with the ones it keeps out of `windows`."""
+    return {item["id"]: item for item in [*shell["windows"], *shell.get("other_windows", ())]
+            if isinstance(item.get("id"), int)}
+
+
 def _kind(window: dict) -> str:
     kind = str(window.get("type") or "window").upper()
     return "dialog" if "DIALOG" in kind else kind.lower().replace("_", " ")
@@ -281,7 +287,7 @@ def _blocker_problems(shell: dict, slot: dict, unknown: dict | None = None,
     NORMAL, and refuses to close on a workspace with any such blocker, so
     each one has to be closed by the user first.
     """
-    everything = {item["id"]: item for item in shell["other_windows"] if isinstance(item.get("id"), int)}
+    everything = _everything(shell)  # the parent of a dialog is usually a listed window
     problems = []
     for wid in slot["blockers"]:
         window = everything.get(wid)
@@ -297,8 +303,7 @@ def _blocker_problems(shell: dict, slot: dict, unknown: dict | None = None,
 def _stray_family_problems(shell: dict, slot: dict, unknown: dict, baseline: frozenset | None = None) -> list[str]:
     """A family of an unknown window is closed with its root, so none of it may be
     on another workspace: Mutter puts an unattached child on the active one."""
-    everything = {item["id"]: item for item in [*shell["windows"], *shell.get("other_windows", ())]
-                  if isinstance(item.get("id"), int)}
+    everything = _everything(shell)
     roots = {_family_root(everything, wid) for wid in unknown}
     names = {item.get("index"): item.get("name") for item in shell.get("workspaces", ())}
     problems = []
@@ -944,7 +949,24 @@ def _close_unknown(cli, shell: dict, slot: dict, entry: dict) -> None:
                          if isinstance(item.get("id"), int))
     closable = {wid: window for wid, window in unknown.items()
                 if not window.get("transient_for") or window["transient_for"] not in unknown}
+
+    def still_open(windows: dict[int, dict]) -> CommandError:
+        return CommandError(_summary(sorted({
+            f"{slot['name']}: unrecognized {_describe(window)} did not close; it may be asking to save. "
+            "Close it and retry" for window in windows.values()})))
+
+    def asking() -> dict[int, dict]:
+        now, target_now = _refresh(shell, slot)
+        everything = _everything(now)
+        roots = {_family_root(everything, wid) for wid in target_now.get("blockers") or ()}
+        return {wid: unknown[wid] for wid in roots if wid in unknown}
+
     for wid, window in sorted(closable.items()):
+        # GNOME refuses every close on a workspace that shows a dialog, so the
+        # one an earlier request opened has to be answered first.
+        _wait_until(lambda: not asking(), UNKNOWN_CLOSE_WAIT_SECONDS)
+        if waiting := asking():
+            raise still_open(waiting)
         current, target = _refresh(shell, slot)
         _known, now, problems = _classify(cli, current, target, baseline)
         if problems:
@@ -976,18 +998,14 @@ def _close_unknown(cli, shell: dict, slot: dict, entry: dict) -> None:
             raise SwitchBlocked(problems_now)
         return remaining
 
-    def still_open() -> CommandError:
-        return CommandError(_summary(sorted({
-            f"{slot['name']}: unrecognized {_describe(window)} did not close; it may be asking to save. "
-            "Close it and retry" for window in left().values()})))
-
     _wait_until(lambda: not left(), UNKNOWN_CLOSE_WAIT_SECONDS)
-    if left():
-        raise still_open()
+    if remaining := left():
+        raise still_open(remaining)
     current, _target = _refresh(shell, slot)
     entry["terminated"] = _terminate_scopes(current, entry, set(records))
-    if not _wait_until(lambda: not left(), UNKNOWN_CLOSE_WAIT_SECONDS):
-        raise still_open()
+    _wait_until(lambda: not left(), UNKNOWN_CLOSE_WAIT_SECONDS)
+    if remaining := left():
+        raise still_open(remaining)
 
 
 def _recipe_problems(cli, shell: dict, slot: dict, windows: dict[int, dict]) -> list[str]:
