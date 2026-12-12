@@ -71,7 +71,9 @@ and has to be closed by you first. Without the capability, or when GNOME refuses
 (for example a dialog-type window), turning off fails naming the window. Closing runs first,
 with a fresh check of each window before its request. If one stays open (it
 may be asking to save), turning off fails with the window named, no scope is
-signalled and no known window has been closed yet.
+signalled and no known window has been closed yet. A dialog that such a window
+opens on the same workspace makes GNOME refuse every further close there, so
+turning off waits up to 10 seconds for your answer before its next request.
 
 Only when no window of the application is left anywhere (nor one GNOME cannot
 list), its own scope is ended, for an application that has left tray processes
@@ -97,6 +99,10 @@ same notebook; an existing window is never moved. The launch unit stops
 gracefully at logout (SIGTERM to the whole group, SIGKILL only after 30
 seconds). Turning on restores Trilium after the workspace is on, and a Trilium
 that cannot be restored is a note, never a workspace left in `opening`.
+
+Any other known desktop app (Telegram, Viber, Slack) has one main window. When
+that window is already open on another workspace, turning on leaves it there,
+says so and does not restore the archived one.
 
 Without `close_x11_window` (an older gnome-winctl) turning off behaves as
 before: an X11 window blocks and the message asks for the update.
@@ -225,11 +231,13 @@ are left open.
 
 Turning on checks each reopened tab against its archived URL. A page may
 rewrite its own address once it loads: the server can re-encode the query
-(`%20` as `+`) and a script can change the fragment. Such a tab still counts as
-restored when the scheme, host and path are the same byte for byte and the
-query has the same decoded parameters in the same order; the fragment is not
-compared. A redirect to another host or path, such as a login page, still fails
-verification, and the window stays open for inspection.
+(`%20` as `+`) and a script can change the fragment, reorder the parameters or
+drop those it has used. Such a tab still counts as restored when the scheme,
+host and path are the same byte for byte and every decoded query parameter was
+in the archived address with that value; the fragment is not compared. Tab
+groups are compared by the same rule. A redirect to another host or path, such
+as a login page, still fails verification, and the window stays open for
+inspection.
 
 Turning off needs every tab to be reopenable by its URL: `http:`, `https:`,
 `file:`, `about:blank` and `chrome://` pages (settings, extensions, history and

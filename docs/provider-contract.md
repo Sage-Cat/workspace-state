@@ -24,9 +24,10 @@ no longer exists.
 
 URL verification of a restored Chrome window (at login, by `wsctl restore` and
 by Workspace On) accepts a tab whose page rewrote its own address: the scheme,
-host and path are the same byte for byte and the decoded query parameters are
-the same and in the same order; the fragment is not compared. Checkpoint reuse
-below still needs the exact URLs.
+host and path are the same byte for byte, and every decoded query parameter was
+in the saved address. The page may drop or reorder its parameters, but not add
+or change one; the fragment is not compared. Workspace On checks the members of
+tab groups by the same rule. Checkpoint reuse below still needs the exact URLs.
 
 Checkpoint reuse is narrower still: the newer observation must match the full
 native profile and window catalog, including exact URL/group content and saved
