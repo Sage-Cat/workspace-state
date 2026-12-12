@@ -35,6 +35,8 @@ from .provider_results import waiting_only, native_handoff_token, placement_fram
 _serialized_identification = serialized_identification()
 
 
+# VS Code ends an extension host at most 5 seconds after its window closed.
+CLOSING_SECONDS = 6
 MAX_WINDOWS = 32
 MAX_MESSAGE = 1024 * 1024
 ALIASES = {"code", "code.desktop", "visual-studio-code", "com.visualstudio.code", "com.microsoft.vscode"}
@@ -47,6 +49,10 @@ class UnsafeEditorState(CommandError):
 
 class CompanionNotReady(CommandError):
     """A native Code window is not yet discoverable through its companion."""
+
+
+class CompanionBusy(CompanionNotReady):
+    """A companion took a request and did not answer: its host starts, works or closes."""
 
 
 class _DeadlineExceeded(CommandError):
@@ -235,7 +241,11 @@ def _request(endpoint: Path, method: str, token: str | None = None, *, timeout: 
         # A listening extension host can still be busy activating other
         # extensions. Its short RPC budget must not bypass the longer startup
         # readiness deadline, or make an unknown native window look absent.
-        raise CompanionNotReady("VS Code companion is busy or still starting") from error
+        raise CompanionBusy("VS Code companion is busy or still starting") from error
+    except (ConnectionResetError, BrokenPipeError) as error:
+        # A closing window takes requests until its extension host exits, and
+        # then drops them. This alone proves neither a live nor a closed window.
+        raise CompanionBusy("VS Code companion disconnected before acknowledging") from error
 
 
 def _request_once(endpoint: Path, method: str, token: str | None = None, *, timeout: float = 1.0, payload: dict | None = None) -> dict:
@@ -268,7 +278,7 @@ def _request_once(endpoint: Path, method: str, token: str | None = None, *, time
             connection.settimeout(remaining())
             chunk = connection.recv(8192)
             if not chunk:
-                raise CommandError("VS Code companion disconnected before acknowledging")
+                raise ConnectionResetError("VS Code companion disconnected before acknowledging")
             data.extend(chunk)
             if len(data) > MAX_MESSAGE:
                 raise CommandError("Oversized VS Code companion response")
@@ -488,6 +498,8 @@ class _LiveWindows:
             if native is None:
                 try:
                     native = self._identify(state, deadline)
+                except (FileNotFoundError, ConnectionRefusedError):
+                    continue  # closed after it reported its state
                 except CommandError:
                     if strict:
                         raise
@@ -590,6 +602,18 @@ def _wait_for_live_windows(live: _LiveWindows, deadline: float, *,
     raise CommandError(f"VS Code startup readiness timed out: {reason}; no extra window was launched")
 
 
+def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True) -> list[dict]:
+    """Read the live windows, waiting for one that is just closing to be gone."""
+    until = min(deadline, time.monotonic() + CLOSING_SECONDS)
+    while True:
+        try:
+            return live.get(deadline, strict=strict)
+        except CompanionBusy:
+            if time.monotonic() >= until:
+                raise
+        time.sleep(.1)
+
+
 def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = False,
                    native_window_ids: frozenset[int] | None = None) -> dict:
     shell = shell if shell is not None else capture_shell()
@@ -604,9 +628,9 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
     deadline = time.monotonic() + 15
     live = _LiveWindows()
     if native_window_ids is None:
-        captured = live.get(deadline)
+        captured = _settled_windows(live, deadline)
     else:
-        captured = [item for item in live.get(deadline, strict=False) if item["shell"]["id"] in native_window_ids]
+        captured = [item for item in _settled_windows(live, deadline, strict=False) if item["shell"]["id"] in native_window_ids]
     if {item["shell"]["id"] for item in captured} != {window["id"] for window in before}:
         raise CommandError("VS Code windows changed while capturing; checkpoint not replaced")
     workspaces = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
