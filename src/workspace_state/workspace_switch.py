@@ -1319,6 +1319,24 @@ def _restore_independent(soft: dict, slot: dict) -> None:
         print(f"wsctl: Trilium Desktop was not restored: {error}", file=sys.stderr)
 
 
+def _leave_open_elsewhere(cli, snapshot: dict, shell: dict, slot: dict) -> None:
+    """Drop the recipe of an app whose only window is already open on another workspace.
+
+    Such an app cannot open a second window, and an open window is never moved.
+    """
+    names = {item.get("index"): item.get("name") for item in shell.get("workspaces", ())}
+    for app in cli.configured_apps():
+        record = (snapshot.get("social_apps") or {}).get(app.id)
+        if app.independent_windows or not record or not record["windows"]:
+            continue
+        windows = cli.matching_social_windows(app, shell)
+        if not windows or any(item["workspace"] == slot["index"] and not item.get("sticky") for item in windows):
+            continue
+        record.update(windows=[], running=False, mode="stopped")
+        print(f"wsctl: {app.label} stays on {_text(names.get(windows[0]['workspace']) or 'another workspace')}, "
+              "where it is already open", file=sys.stderr)
+
+
 def _on(cli, shell: dict, slot: dict, entry: dict | None) -> None:
     if entry is None or entry["phase"] == "on":
         return
@@ -1343,6 +1361,7 @@ def _on(cli, shell: dict, slot: dict, entry: dict | None) -> None:
             _cancel_browser_markers(_browser_windows(cli, entry), originals)
             snapshot = _project(snapshot, lambda item, _: item.get("_native_id") not in originals,
                                 include_detached=False)
+        _leave_open_elsewhere(cli, snapshot, current, target)
         expected = len(list(_records(snapshot)))
         restored_ids = set()
         browser_ids = set()
