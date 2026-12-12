@@ -11,6 +11,7 @@ const IDENTIFY_PAGE = chrome.runtime.getURL('identify.html');
 const WORKSPACE_MARKER_PREFIX = 'chrome://version/#wsctl-workspace-';
 const URL_CHECK_INTERVAL_MS = 250;
 const URL_CHECK_ATTEMPTS = 40;
+const GROUP_CHECK_ATTEMPTS = 8;
 const IDENTIFICATION_LEASE_KEY = '__wsctl_identification_leases';
 const IDENTIFICATION_LEASE_MS = 60000;
 const ABORTED_RESTORES_KEY = '__wsctl_aborted_restores';
@@ -394,11 +395,8 @@ function formDecode(text) {
     }
 }
 
-// After Chrome opens a saved address, the server can re-encode the query
-// (`%20` as `+`) and a script can rewrite the fragment. The scheme, host and
-// path stay byte for byte, the query keeps its decoded parameters in order, and
-// the fragment is the page's own. restored_url_key in Python applies the same rule.
-function restoredUrlKey(url) {
+// The address without its query and the decoded query parameters, or null.
+function restoredAddress(url) {
     if (typeof url !== 'string' || !/^https?:\/\/[^/?#]/i.test(url))
         return null;
     const address = url.split('#')[0];
@@ -411,16 +409,35 @@ function restoredUrlKey(url) {
         const pair = (split < 0 ? [piece, ''] : [piece.slice(0, split), piece.slice(split + 1)]).map(formDecode);
         if (pair.includes(null))
             return null;
-        pairs.push(pair);
+        pairs.push(JSON.stringify(pair));
     }
-    return JSON.stringify([mark < 0 ? address : address.slice(0, mark), pairs]);
+    return {base: mark < 0 ? address : address.slice(0, mark), pairs};
 }
 
+// After Chrome opens a saved address, the server can re-encode the query
+// (`%20` as `+`) and a script can rewrite the fragment, reorder the parameters
+// or drop those it has used. The scheme, host and path stay byte for byte, and
+// no parameter is new or has another value. same_restored_url in Python applies
+// the same rule.
 function sameRestoredUrl(saved, found) {
     if (saved === found)
         return true;
-    const key = restoredUrlKey(saved);
-    return key !== null && key === restoredUrlKey(found);
+    const before = restoredAddress(saved);
+    const after = restoredAddress(found);
+    if (!before || !after || before.base !== after.base)
+        return false;
+    const unused = [...before.pairs];
+    return after.pairs.every(pair => {
+        const index = unused.indexOf(pair);
+        return index >= 0 && unused.splice(index, 1).length === 1;
+    });
+}
+
+// The captured window with the saved address in each tab whose page rewrote it.
+function withSavedUrls(window, windowState) {
+    const saved = windowState.tabs ?? [];
+    return {...window, tabs: window.tabs.map((tab, index) =>
+        sameRestoredUrl(saved[index]?.url, tab.url) ? {...tab, url: saved[index].url} : tab)};
 }
 
 function sameRestoredContent(window, windowState) {
@@ -532,9 +549,17 @@ async function restoredWindowResult(windowId, windowState,
     const {native_window: sample, ...verification} = await verifyRestoredUrls(
         windowId, windowState, true, operationContext, workspaceMarker);
     requireRestoreActive(operationContext);
-    const groups = sample ? await verifyRestoredGroups(windowId, windowState, sample, Boolean(workspaceMarker)) :
+    let groups = sample ? await verifyRestoredGroups(windowId, windowState, sample, Boolean(workspaceMarker)) :
         {groups_reused: 0, group_warnings: verification.verification_deferred ? [] :
             ['Restored window sample unavailable for group verification']};
+    // A reopened window can report its groups a moment after its tabs.
+    for (let attempt = 0; workspaceMarker && verification.urls_restored && groups.group_warnings.length &&
+        attempt < GROUP_CHECK_ATTEMPTS; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, URL_CHECK_INTERVAL_MS));
+        requireRestoreActive(operationContext);
+        groups = await verifyRestoredGroups(windowId, windowState,
+            workspaceContent(await chrome.windows.get(windowId, {populate: true}), workspaceMarker), true);
+    }
     return {
         window_id: windowId,
         created,
@@ -707,7 +732,8 @@ async function verifyRestoredGroups(windowId, windowState, sample, strict = fals
         return result;
     const window = sample ?? await chrome.windows.get(windowId, {populate: true});
     if (strict) {
-        if (reconciliationSignature(await captureWindow(window, 0)) !== reconciliationSignature(windowState))
+        const captured = withSavedUrls(await captureWindow(window, 0), windowState);
+        if (reconciliationSignature(captured) !== reconciliationSignature(windowState))
             result.group_warnings.push('Restored Chrome groups or their member tabs differ from the archived window');
         else
             result.groups_reused = savedGroups.length;
