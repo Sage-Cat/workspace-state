@@ -1189,6 +1189,50 @@ class WinctlWrapperTests(unittest.TestCase):
                 desktop.insert_workspace(0, "Echo", "e")
 
 
+class SingleWindowAppTests(DisposableBase):
+    """An app that cannot open a second window, reopened by the user on another workspace."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = social_apps.App("chat", "Chat", ("chat",), ("chat",), ("chat",))
+        self.enterContext(patch.object(cli, "configured_apps", return_value=(self.app,)))
+        self.windows = [window(51, 3, app="chat", pid=5100)]
+        geometry = {"x": 0, "y": 0, "width": 800, "height": 600}
+        self.record = {"running": True, "mode": "windowed", "_native_window_count": 1, "windows": [{
+            "workspace": 3, "workspace_name": "Delta", "monitor": 0, "monitor_identity": {"connector": "HDMI-2"},
+            "monitor_geometry": geometry, "geometry": geometry, "geometry_relative": geometry,
+            "state": "normal", "_native_id": 51}]}
+        captured = {"version": 7, "name": "current", "desktop": {"workspace_names": ORDER}, "sessions": [],
+                    "terminals": [], "social_apps": {"chat": self.record}}
+        with patch.object(cli, "_capture_all", return_value=captured), patch.object(storage, "validate"):
+            self.assertEqual(self.apply("off", "Delta"), 0, self.err.getvalue())
+
+    def on(self):
+        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1}
+        with patch.object(cli, "_restore", return_value=counts) as restore:
+            return self.apply("on", "Delta"), restore
+
+    def test_the_app_stays_where_it_is_open_and_the_workspace_is_on(self):
+        self.windows = [window(61, 1, app="chat", pid=6100)]
+        code, restore = self.on()
+        self.assertEqual(code, 0, self.err.getvalue())
+        restore.assert_not_called()  # nothing but the app was saved
+        self.assertEqual(self.archive("Delta")["phase"], "on")
+        self.assertIn("Chat stays on Bravo, where it is already open", self.err.getvalue())
+        self.assertEqual([(item["id"], item["workspace"]) for item in self.windows], [(61, 1)])
+
+    def test_an_app_without_an_open_window_is_still_restored(self):
+        code, restore = self.on()
+        self.assertEqual(code, 3)  # the fake provider verified nothing
+        self.assertEqual(len(restore.call_args.args[0]["social_apps"]["chat"]["windows"]), 1)
+
+    def test_a_window_already_on_the_workspace_is_left_to_the_provider(self):
+        self.names.insert(3, "Delta")
+        self.windows = [window(61, 3, app="chat", pid=6100)]
+        _code, restore = self.on()
+        self.assertEqual(len(restore.call_args.args[0]["social_apps"]["chat"]["windows"]), 1)
+
+
 class TriliumSwitchTests(DisposableBase):
     def test_two_trilium_windows_do_not_block_off_and_are_archived_independently(self):
         from workspace_state.social_apps import TRILIUM

@@ -1854,6 +1854,52 @@ async function testReopenedPlacedWorkspaceNeedsPlacement() {
     reset();
 }
 
+async function testWorkspaceGroupsOfRewrittenPages() {
+    const savedUrls = ['https://tracker.example.test/browse/AB-1?comment=7&source=mention&page=2&origin=mail',
+        'https://search.example.test/search?q=cats#sv=abc', 'https://docs.example.test/page'];
+    const rewritten = ['https://tracker.example.test/browse/AB-1?comment=7&page=2&source=mention',
+        'https://search.example.test/search?q=cats#ip=1&sv=abc', 'https://docs.example.test/page'];
+    const marker = 'd'.repeat(64);
+    const token = 'park:Default:window-4';
+    const open = async (urls, group) => {
+        reset();
+        const original = chromeWindow(70, savedUrls);
+        original.tabs[0].groupId = original.tabs[1].groupId = 46;
+        nativeGroups = [{id: 46, windowId: 70, title: 'Reading', color: 'blue', collapsed: false}];
+        windows = [original];
+        const saved = await context.captureWindow(original, 0);
+        const markerUrl = context.workspaceMarkerUrl(marker);
+        const target = chromeWindow(71, [...urls, markerUrl + '-ready']);
+        target.tabs[0].groupId = target.tabs[1].groupId = 47;
+        nativeGroups = [{id: 47, windowId: 71, title: 'Reading', color: 'blue', collapsed: false, ...group}];
+        windows = [target];
+        session[token] = {windowId: 71, created: true, windowState: saved, workspaceMarker: markerUrl};
+        return context.dispatch({action: 'restore_window', payload: {
+            window: saved, workspace_switch: true, marker, restore_token: token, place_expected: true}});
+    };
+    const result = await open(rewritten);
+    assert.equal(result.urls_restored, true);
+    assert.deepEqual([...result.group_warnings], [], 'a rewritten address does not change the group of its tab');
+    assert.equal(result.groups_reused, 1);
+
+    const renamed = await open(rewritten, {title: 'Other'});
+    assert.equal(renamed.urls_restored, true);
+    assert.equal(renamed.group_warnings.length, 1, 'another group is still reported');
+
+    // Chrome names the group of a reopened window after its tabs are complete.
+    let sleeps = 0;
+    const pending = open(savedUrls, {title: ''});
+    onSleep = () => {
+        if (++sleeps === 3)
+            nativeGroups[0].title = 'Reading';
+    };
+    const settled = await pending;
+    assert.equal(sleeps, 3);
+    assert.equal(settled.urls_restored, true);
+    assert.deepEqual([...settled.group_warnings], [], 'late group metadata is observed again');
+    reset();
+}
+
 async function testInterruptedNativeWorkspaceGroup() {
     reset();
     const target = chromeWindow(15, ['https://example.test/plain', 'https://example.test/member']);
@@ -1920,6 +1966,7 @@ async function main() {
     await testWorkspaceArchive();
     await testReopenedPlacedWorkspaceNeedsPlacement();
     await testInterruptedNativeWorkspaceGroup();
+    await testWorkspaceGroupsOfRewrittenPages();
     const url = 'https://chatgpt.com/c/12345678?model=example#message';
     const saved = chromeWindow('saved', [url]);
     for (const wrong of [
