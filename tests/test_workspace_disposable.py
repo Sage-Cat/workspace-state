@@ -484,6 +484,57 @@ class OtherWindowTests(DisposableBase):
         self.assertEqual([call.args[0] for call in self.close.call_args_list], [31, 32])
         self.assertEqual(self.terminated, [])
 
+    def asks_on_the_workspace(self, *windows, answered=False):
+        """The first window answers a close with a dialog on its own workspace.
+
+        GNOME refuses every other close there until the dialog is gone.
+        """
+        self.windows, self.other, self.blockers, self.scopes = list(windows), [], {}, {}
+
+        def close(wid, **_kwargs):
+            if self.blockers:
+                raise CommandError("GNOME refused to close the exact workspace window (workspace_blocked)")
+            if wid != windows[0]["id"]:
+                self.closed(wid)
+                return
+            self.other = [{"id": 40, "pid": windows[0]["pid"], "type": "dialog", "workspace": 8, "sticky": False,
+                           "transient_for": wid, "title": "", "wm_class": "viewer", "client_type": "wayland",
+                           "close_blocker": "unsupported_window"}]
+            self.blockers = {8: [40]}
+
+        def answer(_seconds):
+            if answered and self.blockers:
+                self.other, self.blockers = [], {}
+                self.closed(windows[0]["id"])
+        self.close.side_effect = close
+        self.enterContext(patch.object(switch.time, "sleep", side_effect=answer))
+
+    def test_a_dialog_the_request_opens_on_the_same_workspace_keeps_the_save_hint(self):
+        self.asks_on_the_workspace(window(31, 8, app="viewer", title="Unknown Viewer"))
+        with patch.object(switch, "UNKNOWN_CLOSE_WAIT_SECONDS", 0):
+            self.off_with("India", expect=3)
+        message = self.err.getvalue()
+        self.assertIn('unrecognized window "Unknown Viewer" did not close; it may be asking to save', message)
+        self.assertNotIn("untitled dialog", message)
+
+    def test_an_open_dialog_stops_the_next_request_and_only_its_window_is_named(self):
+        self.asks_on_the_workspace(window(31, 8, app="viewer", title="Unknown Viewer"),
+                                   window(32, 8, app="unknown_app.py", title="Not Asked"))
+        with patch.object(switch, "UNKNOWN_CLOSE_WAIT_SECONDS", 0):
+            self.off_with("India", expect=3)
+        message = self.err.getvalue()
+        self.assertIn('unrecognized window "Unknown Viewer" did not close; it may be asking to save', message)
+        self.assertNotIn("Not Asked", message)
+        self.assertNotIn("workspace_blocked", message)
+        self.assertEqual([call.args[0] for call in self.close.call_args_list], [31])
+
+    def test_off_goes_on_once_the_dialog_is_answered(self):
+        self.asks_on_the_workspace(window(31, 8, app="viewer", title="Unknown Viewer"),
+                                   window(32, 8, app="unknown_app.py", title="Next"), answered=True)
+        self.off_with("India")
+        self.assertEqual([call.args[0] for call in self.close.call_args_list], [31, 32])
+        self.assertEqual(self.archive("India")["phase"], "off")
+
     def test_a_window_without_a_title_is_never_named_by_its_number(self):
         self.other[0].update(title="")
         self.off_with("India", expect=2)
