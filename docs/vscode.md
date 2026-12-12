@@ -59,6 +59,12 @@ initialization can finish.
 Drive-backed projects defer until the post-workspace mount phase to avoid a
 startup dependency cycle. Filesystem probes and companion requests are bounded.
 
+A closing window takes requests until its extension host exits, then drops
+them. A capture, including the one before each window that a workspace switch
+closes, asks again for up to six seconds until that companion is gone. A
+companion that keeps failing to answer still fails the capture: its window may
+be open.
+
 ## What is saved
 
 Each window records its full folder URIs or `.code-workspace` URI, ordered
