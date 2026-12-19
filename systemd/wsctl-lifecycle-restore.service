@@ -1,0 +1,22 @@
+[Unit]
+Description=Restore configured active workspaces for this GNOME session
+DefaultDependencies=no
+Requisite=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target
+After=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target
+PartOf=graphical-session.target
+Wants=wsctl-lifecycle-checkpoint.timer wsctl-lifecycle-shutdown.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecCondition=%h/.local/bin/wsctl-python workspace_state.lifecycle_shutdown --check
+ExecStart=%h/.local/bin/wsctl lifecycle login
+RemainAfterExit=yes
+TimeoutStartSec=26min
+TimeoutStopSec=15s
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=graphical-session.target
