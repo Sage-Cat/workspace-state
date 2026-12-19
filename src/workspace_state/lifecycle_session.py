@@ -1,0 +1,582 @@
+"""Scoped desktop capture, close and restoration for permanent workspace slots.
+
+The lifecycle controller owns persistence and locking. This module supplies
+observed recipes and effect receipts without changing the legacy checkpoint.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import time
+from collections.abc import Callable, Collection, Iterable
+from contextlib import nullcontext
+
+from . import browser, cli, desktop, operations, storage, workspace_switch as switch
+from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
+from .provider_results import EvidenceState, ProviderRestoreError, placement_frame_matches
+from .util import CommandError
+
+Record = Callable[[str, dict], None]
+
+
+def _inventory(shell: dict, name: str) -> tuple[dict, dict[int, dict]]:
+    slot = switch._slot(shell, name)
+    known, unknown, problems = switch._classify(cli, shell, slot)
+    # Older WinCtl releases classify every closable window as known. Only
+    # an actual supported provider can authorize parking it.
+    apps = cli.configured_apps()
+    for wid, window in known.items():
+        if not switch._known_identity(cli, apps, window):
+            unknown[wid] = window
+    problems.extend(f"{name}: {switch._describe(window)} has no verified recovery provider"
+                    for window in unknown.values())
+    if slot["blocking_windows"]:
+        problems.append(f"{name}: GNOME reports additional blocking windows")
+    if problems:
+        raise switch.SwitchBlocked(problems)
+    return slot, known
+
+
+def _empty_recipe(shell: dict) -> dict:
+    from .capture import snapshot_time
+
+    return {"version": CURRENT_VERSION, "name": "current", "created_at": snapshot_time(),
+            "desktop": {"workspace_names": desktop.workspace_names(shell=shell), "shell_companion": True},
+            "sessions": [], "terminals": []}
+
+
+def _identify(snapshot: dict) -> dict:
+    """Assign immutable occurrence IDs within one recipe generation."""
+    used_ids = set()
+    native_ids = set()
+    for index, item in enumerate(switch._records(snapshot), 1):
+        key = item.setdefault("_lifecycle_id", f"window-{index}")
+        if not isinstance(key, str) or not key or key in used_ids:
+            raise CommandError("Workspace recipe contains invalid or duplicate item identities")
+        used_ids.add(key)
+        # The existing scoped launch markers need a numeric occurrence.
+        # A negative synthetic ID is never interpreted as a native witness.
+        native = item.setdefault("_native_id", -index)
+        if type(native) is not int or native in native_ids:
+            raise CommandError("Workspace recipe contains duplicate native occurrences")
+        native_ids.add(native)
+    return snapshot
+
+
+def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
+    recipe = switch._project_capture(cli, captured, slot, windows, switch._capture_categories(cli, windows),
+                                     for_close=for_close, require_complete=True)
+    # A tray/background record has no window ownership in this slot.
+    for item in (recipe.get("social_apps") or {}).values():
+        if not item["windows"]:
+            item.update(running=False, mode="stopped")
+    return _identify(recipe)
+
+
+def _capture(shell: dict, windows: dict[int, dict], *, for_close: bool = False) -> dict:
+    categories = switch._capture_categories(cli, windows)
+    return cli._capture_all(only=categories, browsers="browsers" in categories,
+                            context=CaptureContext.begin(shell=shell), include_native_ids=True,
+                            native_window_ids=frozenset(windows),
+                            **({"strict_close": True} if for_close and "vscode" in categories else {}))
+
+
+def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
+    if not windows:
+        return _empty_recipe(shell)
+    recipe = _project_capture(_capture(shell, windows, for_close=for_close), slot, windows, for_close=for_close)
+    _targets(recipe, slot["name"], shell)
+    return recipe
+
+
+def _check_capture(shell: dict, slot: dict, windows: dict[int, dict], current: dict) -> None:
+    latest_slot, latest_windows = _inventory(current, slot["name"])
+    if (current["enable_epoch"] != shell["enable_epoch"] or latest_slot["index"] != slot["index"]
+            or desktop.desktop_topology_signature(current) != desktop.desktop_topology_signature(shell)
+            or switch._witness(latest_windows) != switch._witness(windows)):
+        raise CommandError("Workspace windows or topology changed during capture")
+
+
+def capture_workspace(name: str, *, shell=None, for_close: bool = False) -> dict:
+    """Capture every window of one unique, permanent slot, or refuse."""
+    shell = desktop.capture_shell() if shell is None else shell
+    slot, windows = _inventory(shell, name)
+    snapshot = _capture_scoped(shell, slot, windows, for_close=for_close)
+    _check_capture(shell, slot, windows, desktop.capture_shell())
+    return snapshot
+
+
+def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str, str]]:
+    """Share an inventory and provider capture; keep per-workspace failures."""
+    shell = desktop.capture_shell()
+    targets = {}
+    recipes, errors = {}, {}
+    for name in dict.fromkeys(names):
+        try:
+            targets[name] = _inventory(shell, name)
+        except (OSError, RuntimeError, ValueError) as error:
+            errors[name] = str(error)
+    windows = {wid: window for _, group in targets.values() for wid, window in group.items()}
+    captured = None
+    capture_error = None
+    if windows:
+        try:
+            captured = _capture(shell, windows)
+        except (OSError, RuntimeError, ValueError) as error:
+            capture_error = str(error)
+    current = desktop.capture_shell()
+    for name, (slot, group) in targets.items():
+        try:
+            _check_capture(shell, slot, group, current)
+            if group:
+                if captured is None:
+                    raise CommandError(capture_error or "Provider capture unavailable")
+                recipe = _project_capture(captured, slot, group, for_close=False)
+                _targets(recipe, name, shell)
+                recipes[name] = recipe
+            else:
+                recipes[name] = _empty_recipe(shell)
+        except (OSError, RuntimeError, ValueError) as error:
+            errors[name] = str(error)
+    return recipes, errors
+
+
+def _verify_safe_apps(snapshot: dict, shell: dict, slot: dict, approved: Collection[str]) -> None:
+    apps = {app.id: app for app in cli.configured_apps()}
+    for app, recipe in (snapshot.get("social_apps") or {}).items():
+        if not recipe["windows"]:
+            continue
+        if app not in approved or app not in apps:
+            raise CommandError(f"{app}: no explicit stateless desktop-app close approval")
+        if any(window["workspace"] != slot["index"] or window.get("sticky")
+               for window in cli.matching_social_windows(apps[app],
+                   {"windows": list(switch._everything(shell).values())})):
+            raise CommandError(f"{app}: also has a window outside this workspace")
+
+
+def prepare_park(name: str, token: str, *, close_safe_apps: Collection[str] = ()) -> dict:
+    """Provide the pre-close checkpoint and exact same-epoch witnesses."""
+    shell = desktop.capture_shell()
+    slot, windows = _inventory(shell, name)
+    snapshot = _capture_scoped(shell, slot, windows, for_close=True)
+    current = desktop.capture_shell()
+    _check_capture(shell, slot, windows, current)
+    _verify_safe_apps(snapshot, current, slot, close_safe_apps)
+    return {"name": name, "token": token, "epoch": shell["enable_epoch"],
+            "originals": switch._witness(windows), "snapshot": snapshot,
+            "boot_id": operations.boot_id(), "close_safe_apps": sorted(set(close_safe_apps))}
+
+
+def _remaining(entry: dict) -> tuple[dict, dict, dict[int, dict]]:
+    shell = desktop.capture_shell()
+    slot, windows = _inventory(shell, entry["name"])
+    if shell["enable_epoch"] != entry["epoch"]:
+        if windows or entry.get("boot_id") == operations.boot_id():
+            raise CommandError("Workspace epoch changed; no window is authorized for close")
+        return shell, slot, windows
+    originals = entry["originals"]
+    if any(originals.get(str(wid)) != {"pid": window["pid"], "workspace": window["workspace"]}
+           for wid, window in windows.items()):
+        raise CommandError("Workspace contains a changed or newly opened window")
+    for wid, window in switch._everything(shell).items():
+        if str(wid) in originals and wid not in windows:
+            raise CommandError("An original window moved elsewhere or is no longer a regular window")
+    return shell, slot, windows
+
+
+def _receipt(action: str, state: str, epoch: str, **fields) -> dict:
+    return {"action": action, "state": state, "epoch": epoch, "boot_id": operations.boot_id(), **fields}
+
+
+def _window_witness(window: dict) -> dict:
+    return {"id": window["id"], "pid": window["pid"], "workspace": window["workspace"]}
+
+
+def _clear_browser_marker(profile: str, token: str, before_effect: Callable[[], None],
+                          *, browser_id: int) -> None:
+    before_effect()
+    response = cli.request_browser("cancel_workspace_window", {
+        "marker": browser._workspace_marker(token), "window_id": browser_id,
+    }, profile=profile, timeout=2)
+    if not isinstance(response, dict) or response.get("cancelled") is not True:
+        raise CommandError("Chrome could not safely clear the exact workspace marker")
+
+
+def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: Record,
+                    close_safe_apps: Collection[str] = ()) -> None:
+    """Close only archived windows in their original epoch, retaining the slot."""
+    snapshot = _identify(copy.deepcopy(entry["snapshot"]))
+    storage.validate(snapshot)
+    records = {item["_native_id"]: item for item in switch._records(snapshot)}
+    if set(map(str, records)) != set(entry["originals"]):
+        raise CommandError("Park recipe does not match its original window witnesses")
+    browser_windows = switch._browser_windows(cli, {**entry, "snapshot": snapshot})
+    approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
+    for wid, saved in records.items():
+        shell, slot, windows = _remaining(entry)
+        key = saved["_lifecycle_id"]
+        if wid not in windows:
+            record(key, _receipt("close", "verified", shell["enable_epoch"]))
+            continue
+
+        _verify_safe_apps(snapshot, shell, slot, approved)
+        # An interrupted close may have left this exact token in Chrome.
+        if wid in browser_windows:
+            profile, browser_saved, token = browser_windows[wid]
+            _clear_browser_marker(profile, token, before_effect, browser_id=browser_saved["_browser_window_id"])
+        before_effect()
+        fresh = _capture_scoped(shell, slot, {wid: windows[wid]}, for_close=True)
+        expected = switch._project(snapshot, lambda item, _: item.get("_native_id") == wid,
+                                   include_detached=False)
+        if switch._recipe(fresh) != switch._recipe(expected):
+            raise CommandError("A window changed after its verified checkpoint")
+        saved_item, saved_key, _ = next(switch._window_recipes(expected))
+        current_item, current_key, _ = next(switch._window_recipes(fresh))
+        if not _matches(saved_item, saved_key, current_item, current_key):
+            raise CommandError("A window's provider identity changed after capture")
+        shell, slot, candidates = _remaining(entry)
+        if wid not in candidates:
+            record(key, _receipt("close", "verified", shell["enable_epoch"]))
+            continue
+        witness = _window_witness(candidates[wid])
+        record(key, _receipt("close", "requested", entry["epoch"], witness=witness))
+        try:
+            if wid in browser_windows:
+                # Chrome verifies content in its native API immediately before
+                # close; refresh the runtime Chrome ID from this capture.
+                current, = switch._records(fresh)
+                before_effect()
+                browser.prepare_workspace_window(profile, {**browser_saved,
+                    "_browser_window_id": current["_browser_window_id"]}, token)
+            else:
+                from . import file_manager, vscode
+                for provider in (file_manager, vscode):
+                    field = "file_manager" if provider is file_manager else "vscode"
+                    for item in (fresh.get(field) or {}).get("windows", []):
+                        before_effect()
+                        provider.verify_switch_close(item, **({"strict": True} if provider is vscode else {}))
+            shell, slot, candidates = _remaining(entry)
+            if wid in candidates:
+                _verify_safe_apps(snapshot, shell, slot, approved)
+                before_effect()
+                desktop.close_window(wid, workspace=slot["index"], name=slot["name"],
+                                     pid=candidates[wid]["pid"], epoch=entry["epoch"])
+            deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
+            while True:
+                shell, _, candidates = _remaining(entry)
+                if wid not in candidates:
+                    record(key, _receipt("close", "verified", shell["enable_epoch"]))
+                    break
+                if time.monotonic() >= deadline:
+                    raise CommandError("An archived window is still open; resolve its save prompt")
+                time.sleep(.1)
+        except (OSError, RuntimeError, ValueError) as error:
+            record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=str(error)))
+            # A kept marker is recoverable on retry; never cancel a marker
+            # whose original native window has moved elsewhere.
+            if wid in browser_windows:
+                try:
+                    if wid in _remaining(entry)[2]:
+                        _clear_browser_marker(profile, token, before_effect, browser_id=browser_saved["_browser_window_id"])
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            raise
+    if _remaining(entry)[2]:
+        raise CommandError("Workspace still contains windows")
+
+
+def _category(key: tuple) -> str:
+    return {"terminal": "terminals", "chrome": "browsers", "nemo": "file-manager",
+            "vscode": "vscode", "desktop app": "social-apps"}[key[0]]
+
+
+def _matches(saved: dict, key: tuple, live: dict, live_key: tuple) -> bool:
+    if not switch._shows_recipe(saved, key, live, live_key):
+        return False
+    if key[0] == "desktop app":
+        # Native notebook/window identity is part of the independent app recipe.
+        return all(saved.get(field) == live.get(field) for field in ("trilium_dir", "steam_title", "steam_main"))
+    return True
+
+
+def _targets(snapshot: dict, name: str, shell: dict) -> list[tuple[dict, tuple, dict]]:
+    if {item["name"] for item in snapshot["sessions"]} - {item["session"] for item in snapshot["terminals"]}:
+        raise CommandError("Workspace recipe contains an unassigned tmux session")
+    result = []
+    for item, key, placement in switch._window_recipes(snapshot):
+        if not placement or placement.get("workspace_name") != name:
+            raise CommandError("Saved window is not unambiguously assigned to this workspace")
+        result.append((item, key, desktop.resolve_placement_target(placement, provider=key[0], shell=shell)))
+    return result
+
+
+def _observe(name: str, before_effect: Callable[[], None]) -> tuple[dict, dict, list]:
+    before_effect()
+    shell = desktop.capture_shell()
+    slot, windows = _inventory(shell, name)
+    snapshot = _capture_scoped(shell, slot, windows, for_close=False)
+    current = desktop.capture_shell()
+    _check_capture(shell, slot, windows, current)
+    return current, snapshot, list(switch._window_recipes(snapshot))
+
+
+def _native_receipt_window(receipt: dict, shell: dict, slot: dict) -> int | None:
+    if receipt.get("epoch") != shell["enable_epoch"]:
+        return None
+    witness = receipt.get("witness")
+    if not isinstance(witness, dict):
+        return None
+    window = switch._everything(shell).get(witness.get("id"))
+    if window is None:
+        return None
+    if _window_witness(window) != witness or window["workspace"] != slot["index"]:
+        raise CommandError("A previously claimed window changed identity or moved elsewhere")
+    return window["id"]
+
+
+def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: str,
+                  shell: dict, excluded: set[int]) -> list:
+    scoped = switch._project(snapshot, lambda row, _: row.get("_native_id") == item["_native_id"],
+                            include_detached=False)
+    args = argparse.Namespace(category=_category(key), workspace=name, session=None, select=False,
+                              dry_run=False, no_place=False, verify_codex=False, wait=45,
+                              workspace_switch=True, lifecycle=True, switch_token=token,
+                              excluded_windows=frozenset(excluded),
+                              workspace_names=tuple(desktop.workspace_names(shell=shell)))
+    counts = cli._restore(scoped, args)
+    result = counts[_category(key)]
+    evidence = list(getattr(result, "results", ()))
+    if int(result) != 1 or len(evidence) != 1:
+        raise ProviderRestoreError("Provider did not verify exactly one requested window", evidence)
+    if not counts.get("codex_verified", True):
+        raise ProviderRestoreError("Provider could not verify the terminal context", evidence)
+    return evidence
+
+
+def _verified(evidence: list) -> bool:
+    return len(evidence) == 1 and evidence[0].success and (
+        evidence[0].identity.state is EvidenceState.VERIFIED
+        and evidence[0].placement.state is EvidenceState.VERIFIED)
+
+
+def _candidate(saved: dict, key: tuple, items: list, claimed: set[int], preferred: int | None) -> list:
+    return [item for item, observed_key, _ in items
+            if item["_native_id"] not in claimed and (preferred is None or item["_native_id"] == preferred)
+            and _matches(saved, key, item, observed_key)]
+
+
+def _by_id(shell: dict, wid: int) -> dict:
+    return {window["id"]: window for window in shell["windows"]}[wid]
+
+
+def _session_record(snapshot: dict, item: dict) -> dict:
+    sessions = [session for session in snapshot["sessions"] if session["name"] == item["session"]]
+    if len(sessions) != 1:
+        raise CommandError("Terminal recipe lacks an exact tmux session")
+    return sessions[0]
+
+
+def _tmux_identity(snapshot: dict, item: dict, allowed: list[dict]) -> dict | None:
+    """Refuse a live name collision even when its layout happens to match."""
+    from . import agent_deck, restore, tmux_server
+
+    name = item["session"]
+    context = tmux_server.workspace_socket() if "agent_deck" in snapshot or agent_deck.enabled() else nullcontext()
+    with context:
+        identity = restore.tmux_runtime_identity(name)
+        if identity is None:
+            if restore._tmux_exists(name):
+                raise CommandError("Cannot verify the live tmux session identity")
+            return None
+    if identity not in allowed:
+        raise CommandError("A live tmux session uses the saved name without verified ownership")
+    return identity
+
+
+def _terminal_content(saved: dict, live: dict, item: dict) -> bool:
+    from .restore import _session_fingerprint
+    sessions = [{session["name"]: session for session in recipe["sessions"]} for recipe in (saved, live)]
+    name = item["session"]
+    if not all(name in rows for rows in sessions):
+        return False
+    first, second = (rows[name] for rows in sessions)
+    # A still-live detached tmux session can evolve while its UI is parked.
+    # The provider's exact session identity protects the live work.
+    if first.get("tmux_identity") is not None and first["tmux_identity"] == second.get("tmux_identity"):
+        return True
+
+    def structure(value):
+        value = copy.deepcopy(value)
+        for window in value["windows"]:
+            for pane in window["panes"]:
+                pane.pop("conversation", None)
+                pane.pop("codex", None)
+        return _session_fingerprint(value)
+
+    return structure(first) == structure(second)
+
+
+def _verify_item(snapshot: dict, live: dict, shell: dict, item: dict, key: tuple,
+                 target: dict, candidate: dict) -> None:
+    if not placement_frame_matches(_by_id(shell, candidate["_native_id"]), target):
+        raise CommandError("Window is present but its saved physical placement has not been verified")
+    if key[0] == "terminal" and not _terminal_content(snapshot, live, item):
+        raise CommandError("Terminal session identity or layout is not verified")
+
+
+def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict) -> int | None:
+    for profile, saved in browser.browser_windows(switch.snapshot_view._browser_state(snapshot)):
+        if saved["_native_id"] != item["_native_id"]:
+            continue
+        claim = f"{token}:{profile['profile']}:{saved['id']}"
+        status = cli.request_browser("restore_status", {"restore_token": claim,
+            "marker": browser._workspace_marker(claim), "window": saved}, profile=profile["profile"], timeout=2)
+        if not isinstance(status, dict) or status.get("exists") is not True or type(status.get("window_id")) is not int:
+            raise CommandError("Chrome restore claim could not be verified")
+        matches = [window["_native_id"] for found, window in browser.browser_windows(switch.snapshot_view._browser_state(live))
+                   if found["profile"] == profile["profile"] and window.get("_browser_window_id") == status["window_id"]]
+        if len(matches) != 1:
+            raise CommandError("Chrome restore claim does not identify one local window")
+        return matches[0]
+    return None
+
+
+def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict | None = None,
+                      epoch: str | None = None, receipts: dict | None = None,
+                      before_effect: Callable[[], None], record: Record) -> None:
+    """Restore one recipe using existing scoped providers and durable item claims.
+
+    Never launch again after an uncertain same-epoch attempt. Observe existing
+    content first, and leave missing or ambiguous evidence for explicit repair.
+    """
+    snapshot = _identify(migrate(snapshot))
+    storage.validate(snapshot)
+    receipts = receipts or {}
+    originals = originals or {}
+    shell, live, items = _observe(name, before_effect)
+    slot = switch._slot(shell, name)
+    targets = _targets(snapshot, name, shell)
+    claimed: set[int] = set()
+    assignments = {}
+    trusted_sessions = {}
+    for receipt in receipts.values():
+        if (receipt.get("action") == "restore" and receipt.get("state") == "verified"
+                and receipt.get("boot_id") == operations.boot_id() and isinstance(receipt.get("tmux_identity"), dict)
+                and isinstance(receipt.get("tmux_session"), str)):
+            trusted_sessions.setdefault(receipt["tmux_session"], []).append(receipt["tmux_identity"])
+    restored_epoch = shell["enable_epoch"]
+
+    for item, key, target in targets:
+        shell, live, items = _observe(name, before_effect)
+        slot = switch._slot(shell, name)
+        if shell["enable_epoch"] != restored_epoch:
+            raise CommandError("GNOME session changed during restoration")
+        if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
+               for saved in assignments.values()):
+            raise CommandError("A previously assigned window moved or disappeared")
+        item_id = item["_lifecycle_id"]
+        target = desktop.resolve_placement_target(
+            next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
+            provider=key[0], shell=shell)
+        receipt = receipts.get(item_id, {})
+        preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
+        if preferred is None and epoch == shell["enable_epoch"] and str(item["_native_id"]) in originals:
+            original = originals[str(item["_native_id"])]
+            window = switch._everything(shell).get(item["_native_id"])
+            if window is not None:
+                if (window["pid"] != original.get("pid") or window["workspace"] != slot["index"]):
+                    raise CommandError("A surviving original window changed identity or moved elsewhere")
+                preferred = window["id"]
+        trusted_identity = None
+        if key[0] == "terminal":
+            saved_identity = _session_record(snapshot, item).get("tmux_identity")
+            allowed = [saved_identity] if isinstance(saved_identity, dict) and saved_identity.get("boot_id") == operations.boot_id() else []
+            allowed.extend(trusted_sessions.get(item["session"], []))
+            trusted_identity = _tmux_identity(snapshot, item, allowed)
+        matches = _candidate(item, key, items, claimed, preferred)
+        if len(matches) > 1 or (preferred is not None and not matches):
+            raise CommandError("The saved window has ambiguous or changed live content")
+        evidence = None
+        if matches:
+            current = matches[0]
+            if preferred is None and any(
+                saved["_lifecycle_id"] != item_id and saved["_lifecycle_id"] not in assignments
+                and _matches(saved, saved_key, current, key)
+                for saved, saved_key, _ in targets
+            ):
+                raise CommandError("A live window could represent several saved occurrences")
+        else:
+            # Do not mutate a workspace that contains unaccounted windows.
+            if any(not any(_matches(saved, saved_key, row, observed_key)
+                           for saved, saved_key, _ in targets)
+                   for row, observed_key, _ in items if row["_native_id"] not in claimed):
+                raise CommandError("Workspace contains a window not accounted for by its recipe")
+            if receipt.get("action") == "restore" and (receipt.get("epoch") == shell["enable_epoch"]
+                    or receipt.get("boot_id") == operations.boot_id()):
+                raise CommandError("Previous restore attempt is unresolved; no duplicate window was launched")
+            record(item_id, _receipt("restore", "requested", shell["enable_epoch"]))
+            try:
+                before_effect()
+                evidence = _restore_item(snapshot, name, item, key, token=token,
+                                         shell=shell, excluded=claimed)
+                if not _verified(evidence):
+                    raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
+                shell, live, items = _observe(name, before_effect)
+                slot = switch._slot(shell, name)
+                if shell["enable_epoch"] != restored_epoch:
+                    raise CommandError("GNOME session changed during restoration")
+                targets_now = _targets(snapshot, name, shell)
+                target = next(value for row, _, value in targets_now if row["_lifecycle_id"] == item_id)
+                preferred = evidence[0].native_window_id
+                if key[0] == "chrome":
+                    preferred = _chrome_claim(snapshot, item, token, live)
+                if preferred is None:
+                    raise CommandError("Restore did not identify the exact new native window")
+                matches = _candidate(item, key, items, claimed, preferred)
+                if len(matches) != 1:
+                    raise CommandError("Provider receipt does not identify a matching local window")
+                current = matches[0]
+                if key[0] == "terminal":
+                    identity = _session_record(live, current).get("tmux_identity")
+                    if not isinstance(identity, dict) or (trusted_identity is not None and identity != trusted_identity):
+                        raise CommandError("The restored terminal has an unverified tmux session")
+                    trusted_identity = identity
+                _verify_item(snapshot, live, shell, item, key, target, current)
+            except (OSError, RuntimeError, ValueError) as error:
+                failure = _receipt("restore", "failed", restored_epoch, detail=str(error))
+                if isinstance(error, ProviderRestoreError):
+                    failure["evidence"] = [result.to_dict() for result in error.results]
+                record(item_id, failure)
+                raise
+        _verify_item(snapshot, live, shell, item, key, target, current)
+        wid = current["_native_id"]
+        claimed.add(wid)
+        witness = _window_witness(_by_id(shell, wid))
+        assignments[item_id] = witness
+        verified = _receipt("restore", "verified", shell["enable_epoch"], witness=witness)
+        if evidence is not None:
+            verified["evidence"] = evidence[0].to_dict()
+        if key[0] == "terminal":
+            if not isinstance(trusted_identity, dict) or _session_record(live, current).get("tmux_identity") != trusted_identity:
+                raise CommandError("The observed terminal has no verified tmux session")
+            trusted_sessions.setdefault(item["session"], []).append(trusted_identity)
+            verified.update(tmux_session=item["session"], tmux_identity=trusted_identity)
+        record(item_id, verified)
+        if key[0] == "chrome":
+            # Persist identity before releasing the browser's own claim.
+            profile = key[1]
+            _clear_browser_marker(profile, f"{token}:{profile}:{item['id']}", before_effect,
+                                  browser_id=current["_browser_window_id"])
+
+    shell, live, items = _observe(name, before_effect)
+    if shell["enable_epoch"] != restored_epoch or {item["_native_id"] for item, _, _ in items} != claimed:
+        raise CommandError("Workspace contains unmatched or missing windows")
+    for item, key, target in _targets(snapshot, name, shell):
+        witness = assignments[item["_lifecycle_id"]]
+        matches = _candidate(item, key, items, set(), witness["id"])
+        if len(matches) != 1:
+            raise CommandError("A previously verified window no longer matches its recipe")
+        current = matches[0]
+        if _window_witness(_by_id(shell, current["_native_id"])) != witness:
+            raise CommandError("A verified restored window changed identity")
+        _verify_item(snapshot, live, shell, item, key, target, current)

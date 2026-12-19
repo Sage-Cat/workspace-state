@@ -610,9 +610,8 @@ def _unverified_here(captured: dict, relevant: dict) -> list[str]:
             if any(scope_contains(recipe, entry["row"]) for recipe in owned)]
 
 
-def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool = True) -> dict:
+def _capture_categories(cli, windows: dict[int, dict]) -> set[str]:
     from .browser import _chrome_shell_windows
-    from .checkpoint import CaptureContext
     from .file_manager import matching_windows as nemo_windows
     from .vscode import matching_windows as code_windows
 
@@ -626,9 +625,21 @@ def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_clo
         categories.add("vscode")
     if any(cli.matching_social_windows(app, target) for app in cli.configured_apps()):
         categories.add("social-apps")
+    return categories
+
+
+def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool = True) -> dict:
+    from .checkpoint import CaptureContext
+
+    categories = _capture_categories(cli, windows)
     context = CaptureContext.begin(shell=shell)
     captured = cli._capture_all(only=categories, browsers="browsers" in categories,
                                 context=context, include_native_ids=True, native_window_ids=frozenset(windows))
+    return _project_capture(cli, captured, slot, windows, categories, for_close=for_close)
+
+
+def _project_capture(cli, captured: dict, slot: dict, windows: dict[int, dict], categories: set[str],
+                     *, for_close: bool, require_complete: bool = False) -> dict:
     relevant = _project(captured, lambda item, _: item.get("_native_id") in windows, include_detached=False)
     # Terminal details outside this workspace cannot authorize closing a
     # client in it. Errors in a visible provider conservatively stop Off.
@@ -639,7 +650,7 @@ def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_clo
     problems.extend(_unverified_here(captured, relevant))
     if problems:
         raise SwitchBlocked([f"{slot['name']}: {problem}" for problem in problems])
-    if for_close:
+    if for_close or require_complete:
         captured_ids = Counter(_native_ids(relevant))
         if captured_ids != Counter(windows.keys()):
             problems = [f"{slot['name']}: {_describe(window)} "
@@ -647,7 +658,8 @@ def _snapshot(cli, shell: dict, slot: dict, windows: dict[int, dict], *, for_clo
                            else "was captured more than once")
                         for wid, window in windows.items() if captured_ids[wid] != 1]
             raise SwitchBlocked(problems or [f"{slot['name']}: a window was captured ambiguously"])
-        _verify_close_recipes(cli, captured, relevant)
+        if for_close:
+            _verify_close_recipes(cli, captured, relevant)
     for key in ("capture_context", "capture_errors", "capture_warnings", "pending", "category_provenance"):
         relevant.pop(key, None)
     # Terminal records already hold GNOME's stable window ID in their
