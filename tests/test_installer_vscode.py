@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import stat
 from unittest.mock import patch
 import tempfile
 import unittest
@@ -51,6 +52,30 @@ class VscodeInstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = installer.make_vsix(Path(d) / 'companion.vsix')
             self.assertTrue(out.exists())
+
+    def test_vsix_from_read_only_source_has_owner_writable_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / 'vscode-extension'
+            source.mkdir()
+            files = {
+                'package.json': (json.dumps({'publisher': 'example', 'name': 'companion', 'version': '1.0.0'}), 0o444),
+                'extension.js': ('// fixture extension\n', 0o555),
+                'data.txt': ('fixture data\n', 0o640),
+            }
+            for name, (content, mode) in files.items():
+                path = source / name
+                path.write_text(content)
+                path.chmod(mode)
+            with patch.object(installer, 'EXT', source):
+                out = installer.make_vsix(Path(d) / 'fixture.vsix')
+            with zipfile.ZipFile(out) as archive:
+                for name, (content, mode) in files.items():
+                    info = archive.getinfo(f'extension/{name}')
+                    self.assertEqual(stat.S_IMODE(info.external_attr >> 16), mode | stat.S_IWUSR)
+                    self.assertTrue(stat.S_ISREG(info.external_attr >> 16))
+                    self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+                    self.assertEqual(archive.read(info), content.encode())
+                    self.assertEqual(stat.S_IMODE((source / name).stat().st_mode), mode)
 
     def test_install_passes_isolated_directories(self):
         with tempfile.TemporaryDirectory() as d, patch.object(installer.subprocess, 'run') as run:
