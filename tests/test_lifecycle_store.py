@@ -99,13 +99,89 @@ class LifecycleStoreTests(TestCase):
         self.assertEqual(self.store.recipe(self.one, state, last_good=True)["generation"], 10)
         self.assertLessEqual(len(list((self.root / "lifecycle/writing/checkpoints").glob("*.json"))), 8)
 
+    def test_pinned_recovery_generations_survive_pruning_and_explicit_recovery(self):
+        state = self.store.publish(self.one, initial_state(self.one), snapshot(generation="original"))
+        first = state["checkpoint"]
+        state.update(recovery_checkpoints=[first], checkpoint_attention=["Earlier recipe retained"])
+        state = self.store.publish(self.one, state, snapshot(generation="departure"))
+        second = state["checkpoint"]
+        state["recovery_checkpoints"].append(second)
+        for n in range(12):
+            state = self.store.publish(self.one, state, snapshot(generation=n))
+        self.assertEqual(state["recovery_checkpoints"], [first, second])
+        self.assertEqual(state["checkpoint_attention"], ["Earlier recipe retained"])
+        history = {row["digest"]: row for row in self.store.history(self.one)}
+        self.assertEqual({digest for digest, row in history.items() if row["pinned"]}, {first, second})
+        self.assertTrue(history[first]["valid"])
+        self.assertTrue(history[second]["valid"])
+        self.assertEqual(len(history), 10)
+
+        recovered = self.store.recover(self.one, first)
+        self.assertEqual(recovered["desired"], "parked")
+        self.assertEqual(recovered["phase"], "idle")
+        self.assertEqual(recovered["checkpoint"], first)
+        self.assertEqual(recovered["last_good"], state["checkpoint"])
+        self.assertEqual(recovered["recovery_checkpoints"], [first, second])
+        self.assertEqual(recovered["checkpoint_attention"], ["Earlier recipe retained"])
+        self.assertEqual(self.store.recipe(self.one, recovered)["generation"], "original")
+
+        # A later adoption publishes fresh content from the recovered state.
+        recovered.update(desired="active", observed="active", attention=[])
+        adopted = self.store.publish(self.one, recovered, snapshot(generation="adopted"))
+        self.assertEqual(adopted["recovery_checkpoints"], [first, second])
+        self.assertTrue(self.store._checkpoint_path(self.one, first).is_file())
+        self.assertTrue(self.store._checkpoint_path(self.one, second).is_file())
+
+    def test_missing_recovery_generation_is_visible_but_does_not_fence_current_recipe(self):
+        state = self.store.publish(self.one, initial_state(self.one), snapshot(generation="old"))
+        missing = state["checkpoint"]
+        state["recovery_checkpoints"] = [missing]
+        current = self.store.publish(self.one, state, snapshot(generation="actual"))
+        self.store._checkpoint_path(self.one, missing).unlink()
+        self.assertEqual(self.store.read(self.one), current)
+        self.assertEqual(self.store.recipe(self.one, current)["generation"], "actual")
+        entry = next(row for row in self.store.history(self.one) if row["digest"] == missing)
+        self.assertEqual(entry, {"digest": missing, "pinned": True, "valid": False})
+        with self.assertRaises(StateError):
+            self.store.recover(self.one, missing)
+        self.assertEqual(self.store.read(self.one), current)
+        newer = self.store.publish(self.one, current, snapshot(generation="newer"))
+        self.assertEqual(newer["recovery_checkpoints"], [missing])
+        self.assertEqual(self.store.recipe(self.one, newer)["generation"], "newer")
+
+    def test_invalid_recovery_metadata_fails_closed_and_old_state_is_readable(self):
+        original = self.store.publish(self.one, initial_state(self.one), snapshot())
+        self.assertNotIn("checkpoint_attention", original)
+        self.assertNotIn("recovery_checkpoints", original)
+        digest = original["checkpoint"]
+        bad_fields = ({"checkpoint_attention": "warning"}, {"checkpoint_attention": [None]},
+                      {"recovery_checkpoints": digest}, {"recovery_checkpoints": ["bad"]},
+                      {"recovery_checkpoints": [digest, digest]}, {"recovery_checkpoints": [[digest]]},
+                      {"recovery_checkpoints": [digest.upper()]})
+        path = self.store._state_path(self.one)
+        for fields in bad_fields:
+            with self.subTest(fields=fields):
+                invalid = {**original, **fields}
+                with self.assertRaises(StateError):
+                    self.store.write(self.one, invalid)
+                path.write_text(json.dumps(invalid))
+                with self.assertRaises(StateError):
+                    self.store.read(self.one)
+                # Historical snapshots can still be inspected while the intent is fenced.
+                self.assertTrue(self.store.history(self.one)[0]["valid"])
+                path.write_text(json.dumps(original))
+        self.assertEqual(self.store.read(self.one), original)
+
     def test_explicit_recovery_of_corrupt_intent_remains_fenced(self):
         old = self.store.publish(self.one, initial_state(self.one), snapshot())
+        current = self.store.publish(self.one, {**old, "recovery_checkpoints": [old["checkpoint"]]},
+                                     snapshot(generation="current"))
         path = self.store._state_path(self.one)
         path.write_text("{damaged")
         recovered = self.store.recover(self.one, old["checkpoint"])
         self.assertEqual(recovered["desired"], "parked")
         self.assertTrue(recovered["migration_blocked"])
+        self.assertEqual(set(recovered["recovery_checkpoints"]), {old["checkpoint"], current["checkpoint"]})
         self.assertEqual(self.store.read(self.one), recovered)
         self.assertEqual(len(list(path.parent.glob("damaged-*.json"))), 1)
         self.assertTrue(self.store.history(self.one)[0]["valid"])

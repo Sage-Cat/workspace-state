@@ -111,6 +111,22 @@ def bridge_systemd() -> None:
             os._exit(78)
         lifecycle_session._restore_item = interrupt_restore
 
+    if expected_pin := os.environ.get('WSCTL_FIXTURE_EXPECT_PIN'):
+        from workspace_state import desktop
+        original_remove = desktop.remove_workspace
+
+        def verify_pin_before_remove(index, name, epoch):
+            if name == TARGET:
+                directory = root / 'data/workspace-state/lifecycle/two'
+                state = json.loads((directory / 'state.json').read_text())
+                assert state['desired'] == state['observed'] == 'parked' and state['phase'] == 'idle', state
+                assert expected_pin in state['recovery_checkpoints'], state
+                assert (directory / 'checkpoints' / f'{expected_pin}.json').is_file()
+                assert state['checkpoint'] != expected_pin
+                (root / 'pin-before-remove').write_text(expected_pin)
+            return original_remove(index, name, epoch)
+        desktop.remove_workspace = verify_pin_before_remove
+
 
 def run(root: Path, output: Path, wsctl_source: Path, results: list[dict]) -> None:
     _require_private(root)
@@ -153,10 +169,12 @@ DBusActivatable=false
             raise RuntimeError(f'{arguments} exited {process.returncode}: {process.stdout}{process.stderr}')
         return process.stdout
 
-    def wsctl(*arguments, timeout=20, startup_context=None, code=0, interrupt=None):
+    def wsctl(*arguments, timeout=20, startup_context=None, code=0, interrupt=None, expected_pin=None):
         env = wsctl_env if startup_context is None else {**wsctl_env, 'WSCTL_OPERATION_CONTEXT': startup_context}
         if interrupt is not None:
             env = {**env, 'WSCTL_FIXTURE_INTERRUPT': interrupt}
+        if expected_pin is not None:
+            env = {**env, 'WSCTL_FIXTURE_EXPECT_PIN': expected_pin}
         return command([str(wsctl_source / 'bin/wsctl'), *arguments], env=env, timeout=timeout, code=code)
 
     def winctl(*arguments, code=0):
@@ -441,3 +459,58 @@ three="background"
     record('lifecycle-compact-slot-park-and-reactivate', parked_names=compact_names, restored_names=names,
            restored=compact_restored, neighboring_windows_preserved=True, parked_fence_verified=True,
            duplicate_retry_avoided=True)
+
+    # A deliberately closed application in a common active workspace must not
+    # be resurrected by a profile switch or lose its prior recoverable recipe.
+    lifecycle_config.write_text(lifecycle_config.read_text() + '''[profiles.retain]
+one="active"
+two="active"
+three="background"
+''')
+    capture = json.loads(wsctl('lifecycle', 'checkpoint', '--workspace', 'two'))
+    assert capture['two']['state'] == 'verified', capture
+    previous = json.loads(state_file.read_text())['checkpoint']
+    old_checkpoint = state_file.parent / 'checkpoints' / f'{previous}.json'
+    old_bytes = old_checkpoint.read_bytes()
+    counts = (root / 'launches').read_text().splitlines()
+    assert winctl('close', str(compact_restored['id']), '--workspace', '1',
+                  '--pid', str(compact_restored['pid']), '--epoch', winctl('state')['enable_epoch'],
+                  '--workspace-name', TARGET)['status'] == 'requested'
+    deadline = time.monotonic() + 8
+    while calculator() is not None and time.monotonic() < deadline:
+        time.sleep(.1)
+    assert calculator() is None
+    autosave = json.loads(wsctl('lifecycle', 'checkpoint', '--auto', '--workspace', 'two', code=3))
+    assert autosave['two']['state'] == 'failed', autosave
+    retained_state = json.loads(state_file.read_text())
+    assert retained_state['checkpoint'] == previous and retained_state['observed'] == 'active'
+    assert retained_state['checkpoint_attention'] and old_checkpoint.read_bytes() == old_bytes
+    # The other two scopes are intentionally uninitialized. Their independent
+    # failures must not prevent the initialized target's profile transition.
+    retain = json.loads(wsctl('lifecycle', 'profile', 'retain', code=3))
+    assert retain['two']['state'] == 'verified' and retain['two']['desired'] == 'active', retain
+    row = next(item for item in json.loads(wsctl('lifecycle', 'list', '--json'))['workspaces'] if item['id'] == 'two')
+    assert row['desired'] == row['observed'] == 'active' and row['windows'] == 0 and row['detail'], row
+    assert json.loads(state_file.read_text())['checkpoint'] == previous
+    assert [item['name'] for item in winctl('state')['workspaces']] == names and calculator() is None
+    assert (root / 'launches').read_text().splitlines() == counts
+    departing = json.loads(wsctl('lifecycle', 'profile', 'focus', expected_pin=previous, code=3))
+    assert departing['two']['state'] == 'verified' and departing['two']['desired'] == 'parked', departing
+    assert (root / 'pin-before-remove').read_text() == previous
+    parked_state = json.loads(state_file.read_text())
+    assert previous in parked_state['recovery_checkpoints'] and parked_state['checkpoint'] != previous
+    assert old_checkpoint.read_bytes() == old_bytes
+    assert [item['name'] for item in winctl('state')['workspaces']] == compact_names and calculator() is None
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == {**after, 'workspace': 1}
+    assert command(panes) == process_identity
+    reopened = json.loads(wsctl('lifecycle', 'profile', 'retain', code=3, timeout=60))
+    assert reopened['two']['state'] == 'verified' and reopened['two']['desired'] == 'active', reopened
+    wsctl('lifecycle', 'set', 'two', 'active')
+    assert [item['name'] for item in winctl('state')['workspaces']] == names and calculator() is None
+    assert (root / 'launches').read_text().splitlines() == counts
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert command(panes) == process_identity and old_checkpoint.read_bytes() == old_bytes
+    assert previous in json.loads(state_file.read_text())['recovery_checkpoints']
+    record('lifecycle-profile-retains-and-departs-after-native-close', retained_active=True,
+           prior_checkpoint_pinned_before_slot_removal=True, prior_checkpoint_bytes_preserved=True,
+           parked_names=compact_names, restored_names=names, no_relaunch=True, neighboring_windows_preserved=True)

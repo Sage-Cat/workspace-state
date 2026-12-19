@@ -8,7 +8,7 @@ import io
 import json
 
 from workspace_state import cli, lifecycle, lifecycle_store, storage, workspace_switch
-from workspace_state.lifecycle_store import Workspace, Configuration, StateError, Store, initial_state
+from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
 from test_lifecycle_session import shell, recipe, native
 
 
@@ -138,6 +138,178 @@ class LifecycleControllerTests(TestCase):
         self.session.restore_workspace.assert_not_called()
         self.controller.reconcile("alpha")
         self.session.restore_workspace.assert_called_once()
+
+    def _publish_window_checkpoint(self, workspace, *windows):
+        state = self.store.read(workspace)
+        state.update(checkpoint_observation=state["observation"],
+                     checkpoint_windows={str(wid): {"pid": wid * 100, "workspace": index}
+                                         for wid, index, _ in windows})
+        return self.store.publish(workspace, state, recipe(*windows))
+
+    def test_profile_retains_common_live_workspace_despite_additional_windows(self):
+        for desired in ("active", "background"):
+            with self.subTest(desired=desired):
+                app = Application("worker", self.alpha.id, ("/usr/bin/sleep", "10"), stateless=True)
+                self.config = Configuration(self.config.workspaces,
+                                            {"focus": {"alpha": desired, "beta": "parked"}},
+                                            {app.id: app}, True)
+                self.controller.config = self.config
+                state = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+                state.update(desired=desired, observed=desired,
+                             runtime={app.id: {"workspace": self.alpha.id, "application": app.id}})
+                before = self.store.write(self.alpha, state)
+                self.desktop.return_value = shell(native(11), native(12))
+                self.session.reset_mock()
+                current = {"state": "running", "measured": {"populated": True}}
+                with patch.object(lifecycle.state_store, "load_config", return_value=self.config), \
+                        patch.object(lifecycle.runtime, "verify_headless", return_value=current) as verify, \
+                        patch.object(lifecycle.runtime, "observe", return_value=current) as observe, \
+                        patch.object(lifecycle.runtime, "priorities") as priorities:
+                    outcome = self.controller.profile("focus")["alpha"]
+                    self.assertEqual(outcome["state"], "verified")
+                    self.assertTrue(verify.called or observe.called)
+                    priorities.assert_not_called()
+                    row = self.controller.list()["workspaces"][0]
+                self.assertEqual(row["desired"], desired)
+                self.assertEqual(row["observed"], desired)
+                self.assertEqual(row["windows"], 2)
+                self.assertIn("checkpoint", row["detail"])
+                self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+                self.assertEqual(self.desktop.return_value["windows"], [native(11), native(12)])
+                self.session.capture_workspaces.assert_not_called()
+                self.session.restore_workspace.assert_not_called()
+                self.assertNotIn("Alpha", [call.args[0] for call in self.session.prepare_park.call_args_list])
+
+    def test_missing_window_checkpoint_keeps_common_workspace_live_and_old_recipe(self):
+        before = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        result = self.controller.checkpoint(workspace_id="alpha")["alpha"]
+        self.assertEqual(result["state"], "failed")
+        state = self.store.read(self.alpha)
+        self.assertEqual(state["checkpoint"], before["checkpoint"])
+        self.assertEqual(state["observed"], "active")
+        self.assertTrue(state["checkpoint_attention"])
+        self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.alpha, state)), [11])
+        self.session.capture_workspaces.reset_mock()
+        self.assertEqual(self.controller.profile("focus")["alpha"]["state"], "verified")
+        row = self.controller.list()["workspaces"][0]
+        self.assertEqual(row["observed"], "active")
+        self.assertTrue(row["detail"])
+        self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+        self.session.capture_workspaces.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_profile_repairs_only_legacy_missing_window_checkpoint_partial(self):
+        before = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        before.update(observed="partial", attention=[
+            "previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)"])
+        self.store.write(self.alpha, before)
+        self.assertEqual(self.controller.profile("focus")["alpha"]["state"], "verified")
+        after = self.store.read(self.alpha)
+        self.assertEqual(after["checkpoint"], before["checkpoint"])
+        self.assertEqual(after["observed"], "active")
+        self.assertTrue(self.controller.list()["workspaces"][0]["detail"])
+        self.session.capture_workspaces.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_profile_does_not_repair_unrelated_idle_partial(self):
+        before = self.store.read(self.alpha)
+        before.update(observed="partial", attention=["missing managed process"])
+        before = self.store.write(self.alpha, before)
+        self.assertEqual(self.controller.profile("focus")["alpha"]["state"], "failed")
+        self.assertEqual(self.store.read(self.alpha), before)
+        self.session.restore_workspace.assert_not_called()
+
+    def test_profile_common_workspace_refuses_unexpected_stopped_runtime(self):
+        app = Application("worker", self.alpha.id, ("/usr/bin/sleep", "10"), stateless=True)
+        config = Configuration(self.config.workspaces, self.config.profiles, {app.id: app}, True)
+        self.controller.config = config
+        state = self.store.read(self.alpha)
+        state["runtime"] = {app.id: {"workspace": self.alpha.id, "application": app.id}}
+        before = self.store.write(self.alpha, state)
+        with patch.object(lifecycle.state_store, "load_config", return_value=config), \
+                patch.object(lifecycle.runtime, "verify_headless", return_value={"state": "stopped"}), \
+                patch.object(lifecycle.runtime, "priorities") as priorities:
+            result = self.controller.profile("focus")["alpha"]
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("worker", result["detail"])
+        self.assertEqual(self.store.read(self.alpha), before)
+        priorities.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_profile_departure_accepts_empty_live_recipe_and_pins_previous_checkpoint(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        previous = before["checkpoint"]
+        self.assertEqual(self.controller.profile("focus")["beta"]["state"], "verified")
+        parked = self.store.read(self.beta)
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(parked["phase"], "idle")
+        self.assertNotEqual(parked["checkpoint"], previous)
+        self.assertIn(previous, parked["recovery_checkpoints"])
+        self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.beta, parked)), [])
+        entry = self.session.close_workspace.call_args.args[0]
+        self.assertEqual(entry["originals"], {})
+        self.assertEqual(workspace_switch._native_ids(entry["snapshot"]), [])
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(workspace_switch._native_ids(self.session.restore_workspace.call_args.args[1]), [])
+        self.controller.set("beta", "active")
+        self.session.restore_workspace.assert_called_once()
+        # Ordinary later generations may rotate last_good, but must not prune
+        # the deliberately superseded recipe that the profile pinned.
+        for index in range(lifecycle_store.HISTORY_LIMIT + 2):
+            current = recipe()
+            current["created_at"] = f"fixture-{index}"
+            self.store.publish(self.beta, self.store.read(self.beta), current)
+        self.assertIn(previous, self.store.read(self.beta)["recovery_checkpoints"])
+        historical = self.store.recipe(self.beta, {**self.store.read(self.beta), "checkpoint": previous})
+        self.assertEqual(workspace_switch._native_ids(historical), [22])
+
+    def test_direct_park_remains_strict_about_missing_previous_window(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        with self.assertRaisesRegex(StateError, "previous recipe is missing"):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.beta), before)
+        self.session.close_workspace.assert_not_called()
+
+    def test_profile_departure_closes_only_verified_surviving_window(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"),
+                                                 (23, 1, "file:///example/23"))
+        self.desktop.return_value = shell(native(23, 1))
+        live_recipe = recipe((23, 1, "file:///example/23"))
+        self.session.prepare_park.side_effect = lambda name, token, **kwargs: {
+            "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot",
+            "originals": {"23": {"pid": 2300, "workspace": 1}}, "snapshot": live_recipe, "close_safe_apps": []}
+
+        def close(entry, *, before_effect, record, **kwargs):
+            state = self.store.read(self.beta)
+            self.assertEqual(state["phase"], "parking")
+            self.assertIn(before["checkpoint"], state["recovery_checkpoints"])
+            self.assertEqual(workspace_switch._native_ids(entry["snapshot"]), [23])
+            self.assertEqual(set(entry["originals"]), {"23"})
+            before_effect()
+            self.desktop.return_value = shell()
+            record("23", {"action": "close", "state": "verified"})
+
+        self.session.close_workspace.side_effect = close
+        self.assertEqual(self.controller.profile("focus")["beta"]["state"], "verified")
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(workspace_switch._native_ids(self.session.restore_workspace.call_args.args[1]), [23])
+
+    def test_profile_departure_never_accepts_dirty_or_unverified_prior_session(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        self.session.prepare_park.side_effect = StateError("dirty document")
+        outcome = self.controller.profile("focus")["beta"]
+        self.assertEqual(outcome["state"], "failed")
+        self.assertIn("dirty document", outcome["detail"])
+        self.assertEqual(self.store.read(self.beta), before)
+        self.session.close_workspace.assert_not_called()
+        self.session.prepare_park.side_effect = lambda name, token, **kwargs: {
+            "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot", "originals": {},
+            "snapshot": recipe(), "close_safe_apps": []}
+        before["observation"] = {"boot_id": "old-boot", "epoch": "old-epoch"}
+        before = self.store.write(self.beta, before)
+        self.assertEqual(self.controller.profile("focus")["beta"]["state"], "failed")
+        self.assertEqual(self.store.read(self.beta), before)
+        self.session.close_workspace.assert_not_called()
 
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
         state = shell()
