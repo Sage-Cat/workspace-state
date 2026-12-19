@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 
-from . import browser, cli, desktop, lifecycle_kitty, lifecycle_viber, operations, storage, workspace_switch as switch
+from . import browser, cli, desktop, lifecycle_force, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
 from .provider_results import EvidenceState, ProviderEffectNotStarted, ProviderRestoreError, placement_frame_matches
 from .util import CommandError
@@ -255,7 +255,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     browser_windows = switch._browser_windows(cli, {**entry, "snapshot": snapshot})
     approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
     receipts = receipts or {}
-    verified_scopes = []
+    pending_scopes = []
     # Manual-only dashboards block the entire close sequence until their
     # original windows are absent. Avoid closing other windows first.
     shell, slot, windows = _remaining(entry)
@@ -273,14 +273,17 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     for wid, saved in records.items():
         shell, slot, windows = _remaining(entry, slot_index=slot_index)
         key = saved["_lifecycle_id"]
-        prior_scope = lifecycle_viber.receipt_scope(receipts.get(key, {}))
-        force_fields = {"method": "viber-sigkill", "viber_scope": prior_scope} if prior_scope is not None else {}
+        prior = receipts.get(key, {})
+        prior_scope = lifecycle_force.receipt_scope(prior)
+        force_fields = ({"method": prior["method"],
+                         "viber_scope" if prior["method"] == "viber-sigkill" else "force_scope": prior_scope}
+                        if prior_scope is not None else {})
 
         def verified(epoch: str) -> None:
             if force_fields:
-                lifecycle_viber.require_empty(force_fields["viber_scope"])
-                verified_scopes.append(force_fields["viber_scope"])
-            record(key, _receipt("close", "verified", epoch, **force_fields))
+                pending_scopes.append((key, epoch, force_fields.copy()))
+            else:
+                record(key, _receipt("close", "verified", epoch))
 
         if wid not in windows:
             verified(shell["enable_epoch"])
@@ -316,6 +319,21 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                       f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
             record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=detail))
             raise CommandError(detail)
+
+        def inventory() -> dict:
+            latest, target, _ = _remaining(entry, slot_index=slot_index)
+            _verify_safe_apps(snapshot, latest, target, approved)
+            return latest
+
+        if not force_fields:
+            try:
+                prepared = lifecycle_force.prepare_scope(witness, inventory=inventory)
+            except (CommandError, OSError, ValueError):
+                # A shared or otherwise unverified scope can still close a
+                # specific native window normally.
+                pass
+            else:
+                force_fields.update(method="scope-close", force_scope=prepared)
         record(key, _receipt("close", "requested", entry["epoch"], witness=witness, **force_fields))
         try:
             if wid in browser_windows:
@@ -346,23 +364,21 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                     verified(shell["enable_epoch"])
                     break
                 if time.monotonic() >= deadline:
-                    if saved_key != ("desktop app", "viber") or "viber" not in approved or escalated:
+                    if escalated:
                         raise CommandError("An archived window is still open; resolve its save prompt")
 
-                    def inventory() -> dict:
-                        latest, target, _ = _remaining(entry, slot_index=slot_index)
-                        _verify_safe_apps(snapshot, latest, target, approved)
-                        return latest
-
                     def record_scope(scope: dict) -> None:
-                        if force_fields and force_fields["viber_scope"] != scope:
-                            lifecycle_viber.require_empty(force_fields["viber_scope"])
-                        force_fields.update(method="viber-sigkill", viber_scope=scope)
+                        previous_scope = lifecycle_force.receipt_scope({"action": "close", **force_fields})
+                        if previous_scope and any(previous_scope.get(field) != scope.get(field) for field in ("group", "boot_id")):
+                            lifecycle_force.require_empty(previous_scope)
+                        force_fields.clear()
+                        force_fields.update(method="scope-sigkill", force_scope=scope)
                         record(key, _receipt("close", "requested", entry["epoch"], witness=witness,
                                              **force_fields))
 
-                    lifecycle_viber.force_close(witness, inventory=inventory, before_effect=before_effect,
-                                                record_scope=record_scope)
+                    lifecycle_force.force_close(witness, inventory=inventory, before_effect=before_effect,
+                                                record_scope=record_scope,
+                                                prepared_scope=lifecycle_force.receipt_scope({"action": "close", **force_fields}))
                     escalated = True
                     deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
                 time.sleep(.1)
@@ -380,12 +396,13 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             raise
     if _remaining(entry, slot_index=slot_index)[2]:
         raise CommandError("Workspace still contains windows")
-    for scope in verified_scopes:
-        lifecycle_viber.require_empty(scope)
+    for key, epoch, fields in pending_scopes:
+        lifecycle_force.require_empty(lifecycle_force.receipt_scope({"action": "close", **fields}))
+        record(key, _receipt("close", "verified", epoch, **fields))
 
 
-def _verify_viber_replay(name: str, receipt: dict, shell: dict) -> None:
-    scope = lifecycle_viber.receipt_scope(receipt)
+def _verify_force_replay(name: str, receipt: dict, shell: dict) -> None:
+    scope = lifecycle_force.receipt_scope(receipt)
     if scope is None:
         return
     witness = receipt.get("witness")
@@ -399,14 +416,14 @@ def _verify_viber_replay(name: str, receipt: dict, shell: dict) -> None:
                 and any(slot.get("name") == name and slot.get("index") == window.get("workspace")
                         for slot in shell["workspaces"])):
             return
-    lifecycle_viber.require_empty(scope)
+    lifecycle_force.require_empty(scope)
 
 
-def verify_viber_activation(name: str, receipts: dict) -> None:
+def verify_force_activation(name: str, receipts: dict) -> None:
     """Keep a refused activation in parking so its exact close can be retried."""
     shell = desktop.capture_shell()
     for receipt in receipts.values():
-        _verify_viber_replay(name, receipt, shell)
+        _verify_force_replay(name, receipt, shell)
 
 
 def _category(key: tuple) -> str:
@@ -634,7 +651,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
             provider=key[0], shell=shell, saved_monitors=snapshot.get("desktop", {}).get("monitors", []))
         receipt = receipts.get(item_id, {})
-        _verify_viber_replay(name, receipt, shell)
+        _verify_force_replay(name, receipt, shell)
         original = originals.get(str(item["_native_id"]))
         close_proof = _original_close(receipt, epoch, original_boot_id) if original is not None else {}
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None

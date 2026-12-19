@@ -18,8 +18,9 @@ import uuid
 from . import checkpoint, desktop, operations, storage, workspace_switch
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
-from . import lifecycle_slots
+from . import lifecycle_slots, lifecycle_force_park
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
+from .util import CommandError
 
 MISSING_CHECKPOINT_WINDOWS = (
     "previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)"
@@ -547,32 +548,54 @@ class Controller:
         if state["phase"] not in {"idle", "parking", "prioritizing"}:
             raise StateError("workspace has an unsupported incomplete operation")
         if state["phase"] != "parking":
-            # Do not start closing windows when an exclusively owned but unsafe
-            # service is known to block successful parking.
+            # Check headless ownership before any GUI effect. Parking may stop
+            # a proven owned invocation even when it cannot be replayed safely.
             for app, receipt in self._runtime_rows(workspace, state):
-                observed = runtime.verify_headless(workspace, app, receipt, desktop.capture_shell())
-                if observed["state"] == "running" and not app.stateless:
-                    raise StateError(f"owned application {app.id} is not verified safe to stop")
+                runtime.verify_headless(workspace, app, receipt, desktop.capture_shell())
             token = uuid.uuid4().hex
-            entry = self._session().prepare_park(workspace.name, token, close_safe_apps=workspace.close_safe_apps)
-            snapshot = entry.pop("snapshot")
+            try:
+                entry = self._session().prepare_park(workspace.name, token, close_safe_apps=workspace.close_safe_apps)
+                snapshot = entry.pop("snapshot")
+                capture_attention = []
+            except (CommandError, OSError, ValueError) as error:
+                if isinstance(error, StateError):
+                    raise
+                # Explicit parking prioritizes closing the workspace. Prefer a
+                # complete read-only capture if the safe-close check refused it.
+                try:
+                    snapshot = self._session().capture_workspace(workspace.name)
+                except (CommandError, OSError, ValueError):
+                    snapshot = None
+                entry = lifecycle_force_park.prepare(workspace.name, token)
+                capture_attention = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
             shell = desktop.capture_shell()
-            if state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
+            if snapshot is not None and state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
                                                             state=state, shell=shell):
                 if not (accept_live_departure and _same_observation(state, shell)
                         and state.get("checkpoint_observation") == _observed(shell)
                         and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == _current_boot_id()):
-                    raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
-                # Explicit departure saves only the fully verified live
-                # windows. The older generation is pinned for manual recovery:
-                # absence alone cannot distinguish deliberate close from crash.
-                pins = state.setdefault("recovery_checkpoints", [])
-                if state["checkpoint"] not in pins:
-                    pins.append(state["checkpoint"])
+                    entry = lifecycle_force_park.prepare(workspace.name, token)
+                    snapshot = None
+                    capture_attention.append("Previous checkpoint retained because earlier windows are missing")
+                else:
+                    # Preserve the prior recipe alongside the verified live
+                    # capture so earlier windows remain recoverable.
+                    pins = state.setdefault("recovery_checkpoints", [])
+                    if state["checkpoint"] not in pins:
+                        pins.append(state["checkpoint"])
             state.update(desired="parked", observed="partial", phase="parking", transition=entry,
-                         receipts={}, attention=[], checkpoint_attention=[], observation=_observed(shell),
-                         checkpoint_observation=_observed(shell), checkpoint_windows=_checkpoint_witnesses(snapshot, shell))
-            state = self.store.publish(workspace, state, snapshot)
+                         receipts={}, attention=[], checkpoint_attention=capture_attention, observation=_observed(shell))
+            if snapshot is not None:
+                state.update(checkpoint_observation=_observed(shell), checkpoint_windows=_checkpoint_witnesses(snapshot, shell))
+                state = self.store.publish(workspace, state, snapshot)
+            elif state["checkpoint"]:
+                # Preserve and validate the previous recipe before closing
+                # windows that could not be captured.
+                self.store.recipe(workspace, state)
+                state = self.store.write(workspace, state)
+            else:
+                snapshot = self._session()._empty_recipe(shell)
+                state = self.store.publish(workspace, state, snapshot)
         def record(key: str, value: dict) -> None:
             nonlocal state
             state["receipts"][key] = value
@@ -581,14 +604,30 @@ class Controller:
             self._before_effect(workspace, state)
         try:
             entry = {**state["transition"], "snapshot": self.store.recipe(workspace, state)}
-            self._session().close_workspace(entry, before_effect=before, record=record,
-                                            close_safe_apps=workspace.close_safe_apps, receipts=state["receipts"])
+            if not entry.get("forced"):
+                try:
+                    self._session().close_workspace(entry, before_effect=before, record=record,
+                                                    close_safe_apps=workspace.close_safe_apps, receipts=state["receipts"])
+                except (CommandError, OSError, ValueError) as error:
+                    if isinstance(error, StateError):
+                        raise
+                    before()
+                    forced = lifecycle_force_park.prepare(workspace.name, entry["token"])
+                    if (forced["boot_id"] != entry["boot_id"] or forced["epoch"] != entry["epoch"]):
+                        raise StateError("workspace session changed during parking") from error
+                    state["transition"] = forced
+                    state["checkpoint_attention"] = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
+                    state = self.store.write(workspace, state)
+                    entry = forced
+            if entry.get("forced"):
+                lifecycle_force_park.close(entry, before_effect=before, record=record, receipts=state["receipts"])
             for app, receipt in self._runtime_rows(workspace, state):
                 current = runtime.observe(workspace, app, receipt)
                 observation = _observed(desktop.capture_shell())
                 if current["state"] == "running":
                     record(f"runtime:{app.id}", {"action": "stop", "state": "requested", **observation})
-                    current = runtime.stop(workspace, app, receipt, shell_supplier=desktop.capture_shell, before_effect=before)
+                    current = runtime.stop(workspace, app, receipt, shell_supplier=desktop.capture_shell,
+                                           before_effect=before, allow_nonstateless=True)
                 state["runtime"][app.id] = current
                 record(f"runtime:{app.id}", {"action": "stop", "state": "verified", "measured": current["measured"],
                                              **observation})
@@ -596,6 +635,10 @@ class Controller:
             slot = workspace_switch._slot(shell, workspace.name)
             if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
                 raise StateError("new windows appeared during parking; archived recipe preserved")
+            if entry.get("forced"):
+                # These native witnesses may describe uncaptured windows.
+                # Once parking is verified, no original remains to adopt.
+                state["transition"]["originals"] = {}
             state.update(observed="parked", phase="idle", observation=_observed(shell), attention=[],
                          priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
                          resource_release={"verified_owned_units": len(state["runtime"]),
@@ -612,9 +655,12 @@ class Controller:
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
-        if any(receipt.get("method") == "viber-sigkill" or "viber_scope" in receipt
+        if state["phase"] == "parking" and (state.get("transition") or {}).get("forced"):
+            raise StateError("finish the interrupted forced parking operation before activation")
+        if any(receipt.get("method") in {"scope-close", "scope-sigkill", "viber-sigkill"}
+               or "force_scope" in receipt or "viber_scope" in receipt
                for receipt in state["receipts"].values()):
-            self._session().verify_viber_activation(workspace.name, state["receipts"])
+            self._session().verify_force_activation(workspace.name, state["receipts"])
         previous = state.get("transition") or {}
         if state["phase"] != "opening" and state["desired"] != "parked" and state["phase"] != "parking":
             # A normal active checkpoint has no original closing transaction.

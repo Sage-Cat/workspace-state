@@ -250,24 +250,49 @@ def verify_absent(workspace: Workspace, app_id: str, receipt: dict) -> None:
             raise StateError("the absent unit still has a populated cgroup")
 
 
-def stop(workspace: Workspace, app: Application, receipt: dict, *, shell_supplier: Callable[[], dict],
-         before_effect: Callable[[], None]) -> dict:
-    if not app.stateless:
-        raise StateError(f"application {app.id} is not declared safe to stop")
-    before = observe(workspace, app, receipt)
-    if before["state"] == "stopped":
-        return before
-    group = receipt["control_group"]
-    if _window_in_group(shell_supplier(), group):
+def _authorize_stop(receipt: dict, shell_supplier: Callable[[], dict], before_effect: Callable[[], None]) -> None:
+    if _window_in_group(shell_supplier(), receipt["control_group"]):
         raise StateError("owned service still has a window; leave it running")
     # Recheck ownership after the inventory; unit names are never reused.
     before_effect()
     if not _matches(receipt, _show(receipt["unit"])):
         raise StateError("runtime ownership changed before stop")
-    _command([SYSTEMCTL, "--user", "stop", receipt["unit"]], timeout=12)
+
+
+def stop(workspace: Workspace, app: Application, receipt: dict, *, shell_supplier: Callable[[], dict],
+         before_effect: Callable[[], None], allow_nonstateless: bool = False) -> dict:
+    if not app.headless or app.restart_on_failure:
+        raise StateError(f"application {app.id} is not an approved headless service")
+    if not app.stateless and not allow_nonstateless:
+        raise StateError(f"application {app.id} is not declared safe to stop")
+    before = observe(workspace, app, receipt)
+    if before["state"] == "stopped":
+        return before
+    _authorize_stop(receipt, shell_supplier, before_effect)
+    stop_command = [SYSTEMCTL, "--user", "stop", receipt["unit"]]
+    try:
+        _command(stop_command, timeout=12)
+    except StateError:
+        if not allow_nonstateless:
+            raise
     after = observe(workspace, app, receipt)
+    if allow_nonstateless and after["state"] == "running":
+        # Managed units disable systemd's automatic SIGKILL during normal
+        # operation. Parking uniquely authorizes this explicit escalation.
+        _authorize_stop(receipt, shell_supplier, before_effect)
+        try:
+            _command([SYSTEMCTL, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", receipt["unit"]], timeout=5)
+        except StateError:
+            if _show(receipt["unit"]).get("LoadState") != "not-found":
+                raise
+        # A synchronous stop lets the manager finish collecting the invocation
+        # after its processes have received the signal.
+        if _show(receipt["unit"]).get("LoadState") != "not-found":
+            _authorize_stop(receipt, shell_supplier, before_effect)
+            _command(stop_command, timeout=12)
+        after = observe(workspace, app, receipt)
     if after["state"] != "stopped" or after["measured"].get("populated") is not False:
-        raise StateError("owned service remains populated after stop; it was left running")
+        raise StateError("owned service remains populated after stop")
     return {**after, "before_stop": before["measured"]}
 
 
