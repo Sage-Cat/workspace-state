@@ -12,7 +12,7 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import cli, login_status, social_apps as social, storage, util
+from workspace_state import cli, login_status, providers, social_apps as social, storage, util
 from workspace_state.util import CommandError
 
 REAL_RUNNING_APPS = social.running_apps
@@ -219,6 +219,49 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual(selected, [20])
         moved.assert_called_once()
 
+    def test_scoped_discord_waits_for_nonzero_wayland_frame_before_placement(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        zero = {"x": 0, "y": 0, "width": 0, "height": 0}
+        main = dict(visible("discord", 43), workspace=0, monitor=0, client_type="wayland",
+                    geometry=zero, geometry_relative=zero)
+        self.launch.side_effect = lambda *_a, **_k: self.shell["windows"].append(main)
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= 1 and main["workspace"] == 0:
+                main.update(geometry=placement()["geometry"], geometry_relative=placement()["geometry_relative"])
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 43)
+            self.assertGreaterEqual(self.clock, 1)
+            self.assertTrue(social._window_frame_ready(main))
+            main.update(target)
+            return {"status": "verified", "handoff_owned": True}
+
+        with patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            result = social.restore_social_apps(saved, timeout=8, workspace="Work", workspace_switch=True)
+        self.assertEqual([item.native_window_id for item in result.results], [43])
+        self.assertEqual((main["workspace"], main["monitor"], main["state"]), (1, 2, "maximized"))
+        self.launch.assert_called_once()
+        moved.assert_called_once()
+
+    def test_invalid_frame_is_never_selected_even_when_placement_disabled(self):
+        zero = {"x": 0, "y": 0, "width": 0, "height": 0}
+        self.shell["windows"] = [dict(visible("discord", 43), geometry=zero, geometry_relative=zero)]
+        selected = []
+        with patch.object(social, "move_window_result") as moved:
+            with self.assertRaisesRegex(CommandError, "no valid frame yet"):
+                social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(), deadline=2,
+                                       no_place=True, settle_seconds=1, notify=lambda _: None,
+                                       on_selected=selected.append, scoped=True, reusable=frozenset({43}))
+            self.assertFalse(social._place_social_window(social.APP_BY_ID["discord"], 43, placement(), 0,
+                                                        deadline=6, scoped=True))
+        self.assertEqual(selected, [])
+        moved.assert_not_called()
+
     def test_capture_distinguishes_windows_background_minimized_and_stopped(self):
         self.shell["windows"] = [visible(), dict(visible("discord", 2), state="minimized")]
         with patch.object(social, "running_apps", return_value={"telegram"}):
@@ -228,6 +271,23 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual(saved["discord"], {"running": True, "mode": "background", "windows": []})
         self.assertEqual(saved["telegram"]["mode"], "background")
         self.assertEqual(saved["viber"]["mode"], "stopped")
+
+    def test_scoped_social_capture_ignores_foreign_invalid_frame_but_keeps_full_native_count(self):
+        zero = {"x": 0, "y": 0, "width": 0, "height": 0}
+        self.shell["workspaces"].append({"index": 4, "name": "Neighbor"})
+        self.shell["windows"] = [visible("slack", 11), dict(visible("slack", 12), workspace=4),
+                                 dict(visible("discord", 13), workspace=4, geometry=zero, geometry_relative=zero)]
+        provider = providers.BY_NAME["social-apps"]
+        captured = provider.capture(self.shell, {"include_native_ids": True}, {"native_window_ids": frozenset({11})})
+        self.assertEqual([item["_native_id"] for item in captured["slack"]["windows"]], [11])
+        self.assertEqual(captured["slack"]["_native_window_count"], 2)
+        self.assertEqual(captured["discord"]["_native_window_count"], 1)
+        self.assertEqual(captured["discord"]["windows"], [])
+        self.assertEqual(captured["discord"]["mode"], "stopped")
+        with self.assertRaisesRegex(ValueError, "Invalid social app window geometry: discord"):
+            provider.capture(self.shell, {"include_native_ids": True}, {})
+        with self.assertRaisesRegex(ValueError, "Invalid social app window geometry: discord"):
+            provider.capture(self.shell, {"include_native_ids": True}, {"native_window_ids": frozenset({13})})
 
     def test_process_probe_uses_executable_not_bot_name_or_arguments(self):
         with tempfile.TemporaryDirectory() as directory:

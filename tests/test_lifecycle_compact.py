@@ -151,6 +151,74 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.controller.set("beta", "background")["observed"], "background")
         self.session.restore_workspace.assert_called_once()
 
+    def test_all_individual_state_pairs_preserve_neighbors_and_slot_order(self):
+        states = ("active", "background", "parked")
+        gamma = deepcopy(self.windows("Gamma"))
+        for source in states:
+            for target in states:
+                with self.subTest(source=source, target=target):
+                    self.assertEqual(self.controller.set("beta", source)["observed"], source)
+                    self.session.reset_mock()
+                    result = self.controller.set("beta", target)
+                    self.assertEqual((result["desired"], result["observed"], result["phase"]),
+                                     (target, target, "idle"))
+                    self.assertEqual(self.names(), ["Alpha", "Gamma"] if target == "parked"
+                                     else ["Alpha", "Beta", "Gamma"])
+                    self.assertEqual([(w["id"], w["pid"]) for w in self.windows("Gamma")],
+                                     [(w["id"], w["pid"]) for w in gamma])
+                    self.assertEqual(self.session.close_workspace.call_count,
+                                     int(source != "parked" and target == "parked"))
+                    self.assertEqual(self.session.restore_workspace.call_count,
+                                     int(source == "parked" and target != "parked"))
+
+    def test_all_directed_pairs_of_five_compact_profiles(self):
+        # Fictional workspaces exercise a shared base, shared service slots,
+        # one- and two-workspace activities, and a minimal gaming-style profile.
+        for index, name in enumerate(("Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota"), 3):
+            workspace = Workspace(name.lower(), name)
+            self.workspaces[workspace.id] = workspace
+            self.topology["workspaces"].append({"index": index, "name": name, "named": True,
+                                                "blocking_windows": 0})
+            self.topology["windows"].append(native(10 * (index + 1), index))
+            state = initial_state(workspace)
+            state.update(observed="active", observation={"boot_id": "fixture-boot", "epoch": "current"})
+            self.store.publish(workspace, state, self.workspace_recipe(name))
+        self.config.profiles.clear()
+        members = (("alpha", "beta", "eta", "theta"),
+                   ("alpha", "gamma", "delta", "eta", "theta"),
+                   ("alpha", "epsilon", "eta", "theta"),
+                   ("alpha", "zeta", "eta", "theta"),
+                   ("alpha", "iota"))
+        for index, active in enumerate(members):
+            self.config.profiles[f"profile-{index}"] = {
+                key: "active" if key in active else "parked" for key in self.workspaces}
+
+        def identities(keys):
+            return {key: [(window["id"], window["pid"]) for window in self.windows(self.workspaces[key].name)]
+                    for key in keys}
+
+        for source, original in self.config.profiles.items():
+            for target, desired in self.config.profiles.items():
+                with self.subTest(source=source, target=target):
+                    self.assertTrue(all(item["state"] == "verified"
+                                        for item in self.controller.profile(source).values()))
+                    common = [key for key in original if original[key] == desired[key] == "active"]
+                    retained = identities(common)
+                    self.session.reset_mock()
+                    results = self.controller.profile(target)
+                    self.assertTrue(all(item["state"] == "verified" for item in results.values()), results)
+                    self.assertEqual(self.names(), [w.name for w in self.workspaces.values()
+                                                   if desired[w.id] == "active"])
+                    self.assertEqual(identities(common), retained)
+                    self.assertEqual(self.session.close_workspace.call_count,
+                                     sum(original[key] == "active" and desired[key] == "parked" for key in original))
+                    self.assertEqual(self.session.restore_workspace.call_count,
+                                     sum(original[key] == "parked" and desired[key] == "active" for key in original))
+                    for key, workspace in self.workspaces.items():
+                        state = self.store.read(workspace)
+                        self.assertEqual((state["desired"], state["observed"], state["phase"]),
+                                         (desired[key], desired[key], "idle"))
+
     def test_absent_parked_workspace_list_checkpoint_and_login_do_not_resurrect_it(self):
         parked = self.controller.set("beta", "parked")
         row = next(row for row in self.controller.list()["workspaces"] if row["id"] == "beta")

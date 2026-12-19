@@ -112,6 +112,59 @@ class LifecycleSessionTests(unittest.TestCase):
         self.assertEqual(set(recipes), {"Beta"})
         self.assertIn("Alpha", errors)
 
+    def test_combined_provider_error_retries_each_affected_workspace_independently(self):
+        self.window(11)
+        self.window(22, 1)
+
+        def capture(**kwargs):
+            result = self.capture_live(**kwargs)
+            if 11 in kwargs["native_window_ids"]:
+                result["capture_errors"] = {"file_manager": ["unverified window geometry"]}
+            return result
+
+        self.capture.side_effect = capture
+        recipes, errors = session.capture_workspaces(NAMES)
+        self.assertEqual(set(recipes), {"Beta"})
+        self.assertEqual(switch._native_ids(recipes["Beta"]), [22])
+        self.assertIn("unverified window geometry", errors["Alpha"])
+        self.assertEqual([call.kwargs["native_window_ids"] for call in self.capture.call_args_list],
+                         [frozenset({11, 22}), frozenset({11}), frozenset({22})])
+
+    def test_independent_retry_rechecks_native_witnesses(self):
+        self.window(11)
+        self.window(22, 1)
+
+        def capture(**kwargs):
+            result = self.capture_live(**kwargs)
+            if kwargs["native_window_ids"] == frozenset({11, 22}):
+                result["capture_errors"] = {"file_manager": ["capture failed"]}
+            if kwargs["native_window_ids"] == frozenset({22}):
+                self.state["windows"][1]["pid"] = 999
+            return result
+
+        self.capture.side_effect = capture
+        recipes, errors = session.capture_workspaces(NAMES)
+        self.assertEqual(set(recipes), {"Alpha"})
+        self.assertIn("windows or topology changed", errors["Beta"])
+
+    def test_independent_retry_rechecks_previously_accepted_workspaces(self):
+        self.window(11)
+        self.window(22, 1)
+
+        def capture(**kwargs):
+            result = self.capture_live(**kwargs)
+            ids = kwargs["native_window_ids"]
+            if ids == frozenset({11, 22}):
+                result["capture_errors"] = {"file_manager": ["capture failed"]}
+            elif ids == frozenset({22}):
+                self.state["windows"][0]["pid"] = 999
+            return result
+
+        self.capture.side_effect = capture
+        recipes, errors = session.capture_workspaces(NAMES)
+        self.assertEqual(set(recipes), {"Beta"})
+        self.assertIn("windows or topology changed", errors["Alpha"])
+
     def test_close_preserves_slots_and_unrelated_window_of_same_process(self):
         self.window(11)
         self.window(22, 1, pid=1100)

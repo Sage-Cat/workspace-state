@@ -283,6 +283,13 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
                    for row in state['workspaceManage']['rows'] if row['id'] == identifier
                    for choice in row['choices'])
 
+    def slider(state, identifier):
+        return next(row['slider'] for row in state['workspaceManage']['rows'] if row['id'] == identifier)
+
+    def at_stop(state, identifier, value, target):
+        return (slider(state, identifier)['value'] == value and selected(state, identifier, target)
+                and not slider(state, identifier)['dragging'])
+
     control('dismiss')
     until(lambda state: not state['visible'] and state['modalCount'] == 0)
     initial = control()
@@ -304,13 +311,54 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert not view['apply']['reactive'] and commands() == [['lifecycle', 'list', '--json']], view
     record('native-lifecycle-manage-renders-three-states-and-verified-observation', ready)
 
+    assert all(row['slider']['mapped'] and row['slider']['allocated'] and row['slider']['reactive']
+               for row in view['rows']), view
+    assert [row['slider']['value'] for row in view['rows']] == [0, .5, 1], view
+    control('workspace-slider-pointer', id='alpha', phase='click', fraction=.48)
+    until(lambda state: at_stop(state, 'alpha', .5, 'background') and state['workspaceManage']['apply']['reactive'])
+    control('workspace-slider-pointer', id='alpha', phase='click', fraction=.08)
+    until(lambda state: at_stop(state, 'alpha', 0, 'active') and not state['workspaceManage']['apply']['reactive'])
+    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
+    until(lambda state: slider(state, 'alpha')['dragging'])
+    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.48)
+    middle = until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == .5)
+    assert selected(middle, 'alpha', 'active') and not middle['workspaceManage']['apply']['reactive'], middle
+    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
+    dragging = until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == 1)
+    assert selected(dragging, 'alpha', 'active') and not dragging['workspaceManage']['apply']['reactive'], dragging
+    control('workspace-slider-pointer', id='alpha', phase='end', fraction=.92)
+    dragged = until(lambda state: at_stop(state, 'alpha', 1, 'parked') and state['workspaceManage']['apply']['reactive'])
+    assert commands() == [['lifecycle', 'list', '--json']], dragged
+    record('native-workspace-slider-pointer-snaps-and-stages-without-applying', dragged, drag_preview=dragging)
+
+    for key, value, target in [('Home', 0, 'active'), ('Right', .5, 'background'), ('End', 1, 'parked'),
+                               ('Left', .5, 'background'), ('Up', 1, 'parked'), ('Down', .5, 'background'),
+                               ('Home', 0, 'active')]:
+        control('workspace-slider-key', id='alpha', key=key)
+        keyboard = until(lambda state: at_stop(state, 'alpha', value, target) and slider(state, 'alpha')['focused'])
+        assert keyboard['workspaceManage']['apply']['reactive'] == (target != 'active'), keyboard
+        assert target.capitalize() in slider(keyboard, 'alpha')['accessibleName'], keyboard
+    control('workspace-slider-key', id='charlie', key='Space')
+    retry = until(lambda state: state['workspaceManage']['apply']['reactive']
+                  and 'retry queued' in slider(state, 'charlie')['accessibleName'])
+    control('workspace-slider-key', id='charlie', key='Return')
+    keyboard = until(lambda state: not state['workspaceManage']['apply']['reactive']
+                     and 'retry queued' not in slider(state, 'charlie')['accessibleName'])
+    assert commands() == [['lifecycle', 'list', '--json']], keyboard
+    record('native-workspace-slider-keyboard-and-explicit-retry-stay-local', keyboard, pending_retry=retry)
+
     control('workspace-click', control='choice', id='alpha', target='background')
     chosen = until(lambda state: selected(state, 'alpha', 'background') and state['workspaceManage']['apply']['reactive'])
     assert commands() == [['lifecycle', 'list', '--json']], chosen
     control('workspace-click', control='profile', id='gaming')
     profile = until(lambda state: (state['workspaceManage']['apply']['reactive']
-                    and any(item['id'] == 'gaming' and item['selected'] for item in state['workspaceManage']['profileControls'])))
+                    and any(item['id'] == 'gaming' and item['selected'] for item in state['workspaceManage']['profileControls'])
+                    and all(not row['slider']['mapped'] for row in state['workspaceManage']['rows'])))
     assert all(not choice['reactive'] for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
+    assert all(not row['slider']['visible'] and not row['slider']['reactive'] and not choice['mapped']
+               for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
+    assert commands() == [['lifecycle', 'list', '--json']], profile
+    record('native-workspace-profile-hides-slider-and-label-controls', profile)
     control('workspace-click', control='apply')
     busy = until(lambda state: state['workspaceManage']['job'] and ['lifecycle', 'profile', 'gaming'] in commands())
     assert busy['workspaceManage']['progressMapped'] and 'Applying desktop profile gaming' in busy['workspaceManage']['progress'], busy

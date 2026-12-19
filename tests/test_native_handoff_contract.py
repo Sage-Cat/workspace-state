@@ -13,7 +13,9 @@ from workspace_state.provider_results import PlacementPending
 class NativeHandoffContractTests(unittest.TestCase):
     def test_missing_required_capability_never_falls_back_to_temporary_moves(self):
         target = {"workspace": 2, "monitor": 1, "state": "maximized", "geometry": {}}
-        window = {"id": 42, "pid": 123, "app_ids": ["alacritty"]}
+        frame = {"x": 0, "y": 0, "width": 800, "height": 600}
+        window = {"id": 42, "pid": 123, "app_ids": ["alacritty"],
+                  "geometry": dict(frame), "geometry_relative": dict(frame)}
         shell = {"available": True, "windows": [window], "capabilities": []}
         calls = [
             (browser, lambda: browser._place_browser_window(profile="Default", chrome_window_id=1,
@@ -54,7 +56,9 @@ class NativeHandoffContractTests(unittest.TestCase):
 
     def test_blocked_browser_identification_does_not_starve_other_native_submissions(self):
         target = {"workspace": 2, "monitor": 1, "state": "normal", "geometry": {}}
-        window = {"id": 42, "pid": 123, "app_ids": ["alacritty"], "workspace": 0}
+        frame = {"x": 0, "y": 0, "width": 800, "height": 600}
+        window = {"id": 42, "pid": 123, "app_ids": ["alacritty"], "workspace": 0,
+                  "geometry": dict(frame), "geometry_relative": dict(frame)}
         shell = {"available": True, "windows": [window], "capabilities": ["staged_placement_handoff"]}
         identified = threading.Event()
         release_browser = threading.Event()

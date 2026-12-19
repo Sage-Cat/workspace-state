@@ -46,6 +46,10 @@ function manageSnapshot(instance) {
             ({id, ...actorState(button)})) ?? [],
         rows: manage.controls.map((control, index) => ({id: control.workspace.id ?? null,
             name: control.workspace.name, labels: labels(manage.rows.get_child_at_index(index)),
+            slider: control.slider ? {...actorState(control.slider), value: control.slider.value,
+                visible: Boolean(control.choices.visible), dragging: control.dragging,
+                focused: global.stage.get_key_focus() === control.slider,
+                accessibleName: control.slider.accessible_name} : null,
             choices: control.buttons?.map(({target, button}) => ({target, ...actorState(button)})) ?? []})),
     };
 }
@@ -75,6 +79,46 @@ function clickManage(instance, fixture, request) {
     fixture.pointer.notify_absolute_motion(now, x + width / 2, y + height / 2);
     fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
     fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+}
+
+function workspaceSlider(instance, request) {
+    const slider = instance._workspaceSwitches?._manage?.controls.find(row => row.workspace.id === request.id)?.slider;
+    if (!slider?.mapped || !slider.has_allocation() || !slider.reactive)
+        throw new Error('Requested native slider is not mapped, allocated and reactive');
+    return slider;
+}
+
+function pointerSlider(instance, fixture, request) {
+    const slider = workspaceSlider(instance, request);
+    const [x, y] = slider.get_transformed_position();
+    const [width, height] = slider.get_transformed_size();
+    if (width <= 0 || height <= 0 || !Number.isFinite(request.fraction) || request.fraction <= 0 || request.fraction >= 1)
+        throw new Error('Invalid native slider pointer target');
+    fixture.pointer ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
+        Clutter.InputDeviceType.POINTER_DEVICE);
+    const now = GLib.get_monotonic_time();
+    fixture.pointer.notify_absolute_motion(now, x + width * request.fraction, y + height / 2);
+    if (request.phase === 'begin' || request.phase === 'click')
+        fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
+    if (request.phase === 'end' || request.phase === 'click')
+        fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+}
+
+function keySlider(instance, fixture, request) {
+    const slider = workspaceSlider(instance, request);
+    slider.grab_key_focus();
+    if (global.stage.get_key_focus() !== slider)
+        throw new Error('Native slider did not acquire keyboard focus');
+    const symbol = {Left: Clutter.KEY_Left, Right: Clutter.KEY_Right, Up: Clutter.KEY_Up,
+        Down: Clutter.KEY_Down, Home: Clutter.KEY_Home, End: Clutter.KEY_End,
+        Space: Clutter.KEY_space, Return: Clutter.KEY_Return}[request.key];
+    if (symbol === undefined)
+        throw new Error('Unsupported native slider key');
+    fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
+        Clutter.InputDeviceType.KEYBOARD_DEVICE);
+    const now = GLib.get_monotonic_time();
+    fixture.keyboard.notify_keyval(now, symbol, Clutter.KeyState.PRESSED);
+    fixture.keyboard.notify_keyval(now, symbol, Clutter.KeyState.RELEASED);
 }
 
 function snapshot(instance, fixture) {
@@ -203,6 +247,10 @@ export function hudControl(requestJson) {
         item.activate(null);
     } else if (request.action === 'workspace-click') {
         clickManage(instance, fixture, request);
+    } else if (request.action === 'workspace-slider-pointer') {
+        pointerSlider(instance, fixture, request);
+    } else if (request.action === 'workspace-slider-key') {
+        keySlider(instance, fixture, request);
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);
