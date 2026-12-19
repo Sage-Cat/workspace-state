@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 
-from . import browser, cli, desktop, operations, storage, workspace_switch as switch
+from . import browser, cli, desktop, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
 from .provider_results import EvidenceState, ProviderRestoreError, placement_frame_matches
 from .util import CommandError
@@ -21,12 +21,12 @@ Record = Callable[[str, dict], None]
 
 def _inventory(shell: dict, name: str) -> tuple[dict, dict[int, dict]]:
     slot = switch._slot(shell, name)
-    known, unknown, problems = switch._classify(cli, shell, slot)
+    known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True)
     # Older WinCtl releases classify every closable window as known. Only
     # an actual supported provider can authorize parking it.
     apps = cli.configured_apps()
     for wid, window in known.items():
-        if not switch._known_identity(cli, apps, window):
+        if not switch._known_identity(cli, apps, window, lifecycle=True):
             unknown[wid] = window
     problems.extend(f"{name}: {switch._describe(window)} has no verified recovery provider"
                     for window in unknown.values())
@@ -64,7 +64,12 @@ def _identify(snapshot: dict) -> dict:
 
 
 def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
-    recipe = switch._project_capture(cli, captured, slot, windows, switch._capture_categories(cli, windows),
+    problems = [detail for wid, detail in captured.get("capture_errors", {}).get("kitty_dashboards", {}).items()
+                if wid in windows]
+    if problems:
+        raise switch.SwitchBlocked(problems)
+    others = {wid: window for wid, window in windows.items() if not lifecycle_kitty.matches(window)}
+    recipe = switch._project_capture(cli, captured, slot, windows, switch._capture_categories(cli, others),
                                      for_close=for_close, require_complete=True)
     # A tray/background record has no window ownership in this slot.
     for item in (recipe.get("social_apps") or {}).values():
@@ -74,11 +79,19 @@ def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, fo
 
 
 def _capture(shell: dict, windows: dict[int, dict], *, for_close: bool = False) -> dict:
-    categories = switch._capture_categories(cli, windows)
-    return cli._capture_all(only=categories, browsers="browsers" in categories,
-                            context=CaptureContext.begin(shell=shell), include_native_ids=True,
-                            native_window_ids=frozenset(windows),
-                            **({"strict_close": True} if for_close and "vscode" in categories else {}))
+    others = {wid: window for wid, window in windows.items() if not lifecycle_kitty.matches(window)}
+    categories = switch._capture_categories(cli, others)
+    captured = (cli._capture_all(only=categories, browsers="browsers" in categories,
+                                 context=CaptureContext.begin(shell=shell), include_native_ids=True,
+                                 native_window_ids=frozenset(others),
+                                 **({"strict_close": True} if for_close and "vscode" in categories else {}))
+                if others else _empty_recipe(shell))
+    if len(others) != len(windows):
+        dashboards, errors = lifecycle_kitty.capture(shell, windows)
+        captured["kitty_dashboards"] = dashboards
+        if errors:
+            captured.setdefault("capture_errors", {})["kitty_dashboards"] = errors
+    return captured
 
 
 def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
@@ -239,6 +252,16 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             record(key, _receipt("close", "verified", shell["enable_epoch"]))
             continue
         witness = _window_witness(candidates[wid])
+        if saved_key[0] == "kitty-dashboard":
+            # We know the exact dashboard recipe but cannot prove the lossless
+            # close of every Kitty pane using the available native interface.
+            # Keep the prepared archive; re-observation after manual closure
+            # will verify the absent original without touching agent tasks.
+            scope = saved["dashboard"]
+            detail = (f"Close the archived Kitty dashboard ({switch._text(scope['profile'])}/"
+                      f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
+            record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=detail))
+            raise CommandError(detail)
         record(key, _receipt("close", "requested", entry["epoch"], witness=witness))
         try:
             if wid in browser_windows:
@@ -335,7 +358,9 @@ def _native_receipt_window(receipt: dict, shell: dict, slot: dict) -> int | None
 
 
 def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: str,
-                  shell: dict, excluded: set[int]) -> list:
+                  shell: dict, excluded: set[int], before_effect: Callable[[], None]) -> list:
+    if key[0] == "kitty-dashboard":
+        return [lifecycle_kitty.restore(item, shell, before_effect=before_effect)]
     scoped = switch._project(snapshot, lambda row, _: row.get("_native_id") == item["_native_id"],
                             include_detached=False)
     args = argparse.Namespace(category=_category(key), workspace=name, session=None, select=False,
@@ -518,7 +543,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             try:
                 before_effect()
                 evidence = _restore_item(snapshot, name, item, key, token=token,
-                                         shell=shell, excluded=claimed)
+                                         shell=shell, excluded=claimed, before_effect=before_effect)
                 if not _verified(evidence):
                     raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
                 shell, live, items = _observe(name, before_effect)
