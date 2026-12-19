@@ -132,12 +132,12 @@ def inside(root: Path, output: Path, companions: bool = False,
                     processes.append(tmux)
                     results.extend(run(root, output, wsctl_source, call))
                 (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
-                return int(any(item.get('passed') is False for item in results))
+                return int(any(item.get('passed') is not True for item in results))
             if lifecycle_adapters:
                 from lifecycle_adapter_fixture import run
                 results.extend(run(root, output, wsctl_source, kitty_executable, call))
                 (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
-                return int(any(item.get('passed') is False for item in results))
+                return int(any(item.get('passed') is not True for item in results))
             if workspace_switch:
                 from workspace_switch_fixture import run
                 with (output / 'tmux.log').open('w') as tmux_log:

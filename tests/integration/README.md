@@ -79,3 +79,7 @@ Do not run the VM setup or shutdown phases on a working desktop. They require
 the harness's named KVM guest and explicit fixture consent. Keep runtime logs,
 profiles and per-run identities outside Git. Missing dependencies are recorded
 as skips, never as passing integration tests.
+
+Explicit native lifecycle adapter and Chrome modes require their actual application
+fixtures to execute. Missing prerequisites are recorded as skipped and produce a
+nonzero exit; inspect the case results before treating a run as accepted.
