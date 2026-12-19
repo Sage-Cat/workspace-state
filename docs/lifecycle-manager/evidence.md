@@ -109,9 +109,9 @@ There is no automatic process-termination fallback for this app.
 An isolated Discord 1.0.175 process could start without mapping its main
 window while the network was unavailable. The registered native Discord
 tray item's Open Discord action mapped the main window without creating
-another process. The scoped provider can request this action once after
-validating the unique same-user process, exact menu and fresh complete
-window inventory. An ambiguous or uncertain action remains incomplete.
+another process. The scoped provider can request this action once for a single
+saved window after validating the unique same-user process, exact menu and
+fresh complete window inventory. An ambiguous or uncertain action remains incomplete.
 
 The real five-profile fixture matrix verified all 25 directed transitions
 after any explicitly recorded recovery. Twenty transitions succeeded
@@ -121,3 +121,10 @@ performed only on verified signed-out guest fixtures after durable
 checkpointing. All nine individual state transitions passed with actual
 applications and two dedicated runtime units; CPU priorities and empty
 parked cgroups were verified, while I/O priority was unsupported.
+
+A subsequent installation with the Discord adapter restored the entire Research
+profile automatically, including six incoming windows and nine unchanged
+common windows. The return through Personal, Development, Gaming and Work preserved
+all 24 recipes. The Research departure still required a manual Viber test-fixture
+exit. Gaming exposed just two native workspace slots and Work restored all
+14 expected windows.
