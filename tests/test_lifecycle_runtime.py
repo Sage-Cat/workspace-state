@@ -1,0 +1,99 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch, Mock
+
+from workspace_state import lifecycle_runtime as runtime
+from workspace_state.lifecycle_store import Application, Workspace, StateError
+
+
+class RuntimeTests(TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.root_patch = patch.object(runtime, "CGROUP_ROOT", self.root)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+        self.boot_patch = patch.object(runtime, "boot_id", return_value="boot")
+        self.boot_patch.start()
+        self.addCleanup(self.boot_patch.stop)
+        self.ws = Workspace("writing", "Writing")
+        self.app = Application("worker", self.ws.id, ("/usr/bin/sleep", "10"), stateless=True)
+        self.plan = runtime.prepare_launch(self.ws, self.app)
+        self.group = f"/user.slice/user@1000.service/{self.plan['slice']}/{self.plan['unit']}"
+        self.directory = self.root / self.group.lstrip("/")
+        self.directory.mkdir(parents=True)
+        (self.directory / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (self.directory / "memory.current").write_text("16384\n")
+        self.properties = {"LoadState": "loaded", "ActiveState": "active", "InvocationID": "a" * 32,
+                           "ControlGroup": self.group, "Slice": self.plan["slice"], "Transient": "yes",
+                           "SendSIGKILL": "no", "KillMode": "control-group"}
+        self.receipt = {**self.plan, "state": "running", "invocation_id": "a" * 32, "control_group": self.group}
+
+    def test_launch_is_exact_unit_with_no_forced_kill(self):
+        before = Mock()
+        with patch.object(runtime, "_show", side_effect=[{"LoadState": "not-found"}, self.properties]), \
+                patch.object(runtime, "_command") as command:
+            actual = runtime.launch(self.ws, self.app, self.plan, before_effect=before)
+        self.assertEqual(actual["invocation_id"], "a" * 32)
+        self.assertTrue(actual["measured"]["populated"])
+        argv = command.call_args.args[0]
+        self.assertIn("--property=SendSIGKILL=no", argv)
+        self.assertEqual(argv[-2:], list(self.app.argv))
+        before.assert_called_once()
+
+    def test_unconfirmed_launch_refuses_repeat_or_stop(self):
+        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command") as command:
+            with self.assertRaises(StateError):
+                runtime.launch(self.ws, self.app, self.plan, before_effect=lambda: None)
+            with self.assertRaises(StateError):
+                runtime.stop(self.ws, self.app, self.plan, shell_supplier=lambda: {}, before_effect=lambda: None)
+        command.assert_not_called()
+
+    def test_stop_rejects_changed_invocation_or_policy_or_window(self):
+        no_effect = Mock()
+        with patch.object(runtime, "_show", return_value={**self.properties, "InvocationID": "b" * 32}), \
+                patch.object(runtime, "_command") as command:
+            with self.assertRaises(StateError):
+                runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
+            command.assert_not_called()
+        with patch.object(runtime, "_show", return_value=self.properties), \
+                patch.object(runtime, "_window_in_group", return_value=True), patch.object(runtime, "_command") as command:
+            with self.assertRaises(StateError):
+                runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
+            command.assert_not_called()
+        manual = Application(self.app.id, self.ws.id, self.app.argv, stateless=False)
+        with self.assertRaises(StateError):
+            runtime.stop(self.ws, manual, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
+        no_effect.assert_not_called()
+
+    def test_stop_measures_population_before_and_after(self):
+        def command(*args, **kwargs):
+            (self.directory / "cgroup.events").write_text("populated 0\n")
+            (self.directory / "memory.current").write_text("0\n")
+            return ""
+        with patch.object(runtime, "_show", return_value=self.properties), \
+                patch.object(runtime, "_window_in_group", return_value=False), patch.object(runtime, "_command", side_effect=command) as run:
+            result = runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=lambda: None)
+        self.assertEqual(result["state"], "stopped")
+        self.assertFalse(result["measured"]["populated"])
+        self.assertEqual(result["before_stop"]["memory_bytes"], 16384)
+        self.assertEqual(run.call_args.args[0][-2:], ["stop", self.receipt["unit"]])
+
+    def test_weights_verify_kernel_and_shared_slice_refused(self):
+        parent = self.directory.parent
+        (parent / "cpu.weight").write_text("100\n")
+        def command(*args, **kwargs):
+            self.assertIn("CPUWeight=20", args[0])
+            (parent / "cpu.weight").write_text("20\n")
+            return ""
+        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command", side_effect=command):
+            result = runtime.priorities(self.ws, [(self.app, self.receipt)], "background", before_effect=lambda: None)
+        self.assertEqual(result["cpu"], "verified")
+        self.assertEqual(result["io"], "unsupported")
+        (parent / "unknown.scope").mkdir()
+        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command") as run:
+            with self.assertRaises(StateError):
+                runtime.priorities(self.ws, [(self.app, self.receipt)], "background", before_effect=lambda: None)
+            run.assert_not_called()

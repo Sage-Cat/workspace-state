@@ -1,0 +1,57 @@
+# Workspace Lifecycle Manager architecture
+
+## Current-system audit
+
+The existing wsctl has mature application-specific recipes, `workspace_switch.py` verified capture/close/restore with a durable per-name archive, browser markers and provider evidence, `desktop.py` stable monitor and placement checks, `checkpoint.py` versioned recipes, `operations.py` owner identities, and systemd login/shutdown coordination. Its ordinary restore and checkpoint still depend on a global recipe. Workspace Off currently removes slots, may close unsupported windows without recipes, and may terminate inferred app scopes. These are unsuitable defaults for the new lifecycle. A dangling VS Code pending reference has previously blocked final save. An enabled Activity Workspaces UI already uses nine static workspaces and independent activity IDs; competing dynamic slot removal is the wrong abstraction. On the examined installation AWSM 51 owns login GUI restoration, Kitty has native logout snapshots and scripts that open Agent Deck groups/position windows, VSCodium and Chrome have native restoration, Continuum/Resurrect owns tmux structural restore (latest observed disk snapshot is stale). wsctl startup/checkpoint inactive, final save only still active. This configuration is migration input, never modified during implementation tests.
+
+## Target ownership and interfaces
+
+| Layer | Owner | Contract |
+|---|---|---|
+| Workspace | Activity Workspaces and GNOME WinCtl | Stable configured ID → unique slot name mapping, slots never deleted by lifecycle; GNOME indices/epochs are runtime witnesses. WinCtl owns placement and observes exact window identity, physical monitor intent, and deferred results. |
+| Session | wsctl lifecycle coordinator | One desired state and one set of recipes per ID, one coordinated checkpoint/restore mechanism; native providers own content when possible. Serialize shared desktop/provider mutations while isolating failures in per-workspace state. |
+| Runtime | systemd user manager + wsctl controller | Launch expressly configured programs in dedicated transient units under a per-workspace slice. Store invocation/boot/unit/control-group receipt. Default all existing/unverified programs to shared. Report measured state, no heuristic kill or arbitrary saved command execution. |
+
+One restoration owner per category: wsctl coordinates Chrome companion (Chrome owns content, native per-window reopen first; constrain Chrome whole-session auto-replay); wsctl coordinates editor companion and editor Hot Exit (editor owns content, suppress whole-session auto-replay when it would revive parked projects); wsctl coordinates Nemo state and known desktop applications; Kitty native snapshot is retained only when it can be filtered/reconciled and cannot race the wsctl owner, otherwise explicitly manage dashboards via Agent Deck's own APIs and predictable launcher; tmux structural recipe is owned by one checkpoint provider with command replay disabled, never by both Resurrect and wsctl; Agent Deck owns session/conversation catalog, automatic agent execution prohibited by default. AWSM may remain useful for audit or manual unrelated use, but its startup restore must be disabled when lifecycle mode is active; no generic unfiltered startup restore. Unsupported/unverified apps stay visible and block parking; do not close by fallback command. Login migration must validate this ownership agreement before enabling lifecycle startup.
+
+## State and transitions
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active
+    Active --> Background: set priority
+    Background --> Active: restore priority
+    Active --> Parking: persist intent + verified checkpoint
+    Background --> Parking: persist intent + verified checkpoint
+    Parking --> Parked: verify close and owned resources stopped
+    Parking --> Partial: error / interrupted / still live
+    Parked --> Opening: explicit activation or profile
+    Opening --> Active: verify restored recipes + placement
+    Opening --> Background: verify restored recipes + priority
+    Opening --> Partial: error / interrupted / still missing
+    Partial --> Parking: retry same intent
+    Partial --> Opening: retry activation / recover closed windows
+```
+
+Separate desired state (`active`, `background`, `parked`) from observed state (`active`, `background`, `parked`, `partial`, `unknown`) and phase (`idle`, `parking`, `opening`, etc.). Record desired intent durably before any action. A workspace checkpoint and transition journal are private atomic JSON with schema, stable ID, generation, operation token, recipe, content integrity and runtime evidence. Keep last verified checkpoint separately; on failure keep the authoritative recipe. A parked intent or incomplete transition fences ordinary restoration from the time durable intent is recorded; a corrupted state is unknown/fail-closed for that workspace. An incomplete live capture may not silently turn missing recipes into successful absence. Startup reconciles only active/background workspace recipes, without resetting intentional parked state. Avoid global checkpoint dependency. Use existing scoped capture/verification and provider contracts, split legacy `_off`/`_on` orchestration into reusable safe functions rather than duplicate application logic. Existing `wsctl workspace` compatibility must not bypass a lifecycle fence; explicit migration can retain legacy data read-only. A crash after an external effect and before persistence requires observing identity/content/placement before deciding whether to retry. Do not automatically close an unexpected new window. An abandoned `parking` intent remains fenced and partial until retry or explicit activation; rollback restores only the validated missing recipes.
+
+Profiles use config ID → desired state mappings. Apply one operation at a time with per-workspace journal receipts; record partial outcome. Capture and transition use a shared desktop mutation lock (browser native restore and compositor state are shared) with bounded acquisition, plus independently persisted workspace records. No per-workspace daemon or high-frequency polling; bounded state checks during operations. Use a timer/checkpoint on a bounded interval and a final bounded GNOME/logind save, checkpoint independently, skip writes while ending or transitioning; preserve last-good when a provider fails. Release a lock on process death; reconcile the durable journal before any external mutation.
+
+## Runtime and safety
+
+Cgroups are hierarchical; use `systemd-run --user` with an explicit unit and separate workspace slice for launched commands. Never place shared applications in a workspace-owned slice merely because their window is there. Explicit configuration plus observed invocation ID, cgroup path, boot/session witness and window/app mapping are required for ownership. For an owned application, require safe provider close, no unresolved documents/tasks, observed absence of other workspace windows, and verified dedicated unit before stopping. Unmanaged/unknown or active critical tasks block/are reported. A process may fork outside its unit or forward its request to an existing singleton; never infer ownership from launcher success. Stop only the verified private unit, never the entire user slice; recheck the exact receipt immediately before requesting stop. Prefer graceful window/application close; no forced kill fallback for unverified work. Background priority uses relative CPUWeight and IOWeight only when supported, no memory caps or GPU guarantees; restoring active priorities removes throttling. Measure cgroup memory/CPU/I/O counters and population where available, GPU/VRAM external metrics only with safe proven attribution. No cgroup freezing as a substitute for releasing memory. Dedicated units can be used for explicitly configured stateless tools or future adapters with fully verified ownership. Agent Deck/tmux may retain running tasks; never kill shared server or active agent process automatically. Report parked with residual shared resources explicitly or partial when exclusively owned work cannot be safely stopped.
+
+## Migration
+
+Validate legacy snapshots and archives without touching them. Import each unambiguous workspace projection with stable configured ID/name mapping, verify identity and checksums; preserve unassigned or ambiguous pending records for manual recovery. Legacy parked archives override stale global recipes for that workspace. Keep sources and a migration manifest; dry-run reports unsupported/ambiguous entries, never expands parked intent. Do not make old and new login restoration active together. Stage new release in isolation, validate configuration and disabled competing startup routes, explicitly schedule next-login activation only when authorized. Rollback disables new services, restores saved config/previous owner and retains new and old data separately. Test migration and rollback using disposable XDG directory and disposable GNOME sessions.
+
+## Technical evidence and constraints
+
+- `systemd.resource-control(5)` CPUWeight/IOWeight are relative within a slice and require cgroup controllers. `systemd-run(1)` transient units can target the user manager and slice. Unit lifetimes and PID identity are separate. Sources: https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html and https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html .
+- Kernel cgroup v2 documents hierarchical controllers, `cgroup.events` populated state and memory/CPU/I/O accounting. Source: https://docs.kernel.org/admin-guide/cgroup-v2.html .
+- GLib app launching can report success even though application startup fails; verify actual compositor window and app identity. Source: https://docs.gtk.org/gio/method.AppInfo.launch.html .
+- On observed Ubuntu 24.04 systemd 255, cgroup2fs is available; cpu, memory, io controllers present at root. User-slice delegation and actual priority support need isolated tests. GNOME Shell 46, Wayland, three monitors.
+
+## Review criteria and accepted refinements
+
+Independent architecture review selected adapting the verified workspace-switch providers, with an independent state store and allowlisted restoration. The following refinements are mandatory before enabling login restoration: immutable checkpoint generations, fail-closed missing/corrupt intent, exact item receipts, exclusive login ownership, no inferred process termination, no unknown-window closing, and no slot removal. An incomplete capture preserves a prior generation. A deferred or uncertain launch stays partial and is reconciled before retry. Old global pending records and detached/ambiguous data are retained in a private migration manifest; they cannot enter the automatic restore queue. Generic desktop apps require an explicit stateless close approval. User-manager CPU control was verified in a disposable unit; its I/O controller was unavailable despite a reported property, so actual kernel capability must be checked. Activation is a separate migration operation after integration validation.
