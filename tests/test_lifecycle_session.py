@@ -28,15 +28,15 @@ def shell(*windows, epoch="current"):
                            for index, name in enumerate(NAMES)], "windows": list(windows)}
 
 
-def recipe(*windows):
+def recipe(*windows, names=NAMES):
     result = []
     for wid, index, uri in windows:
         result.append({"_native_id": wid, "locations": [uri], "active_tab": 0,
-                       "placement": {"workspace": index, "workspace_name": NAMES[index],
+                       "placement": {"workspace": index, "workspace_name": names[index],
                                      "monitor": 0, "monitor_identity": MONITOR["identity"],
                                      "state": "normal", "geometry": FRAME, "geometry_relative": FRAME}})
     return {"version": 7, "name": "current", "created_at": "fictional",
-            "desktop": {"workspace_names": NAMES, "shell_companion": True},
+            "desktop": {"workspace_names": names, "shell_companion": True},
             "sessions": [], "terminals": [],
             "file_manager": {"provider": "nemo", "desktop_id": "nemo.desktop", "windows": result}}
 
@@ -63,7 +63,8 @@ class LifecycleSessionTests(unittest.TestCase):
     def capture_live(self, **kwargs):
         wanted = kwargs["native_window_ids"]
         return recipe(*[(w["id"], w["workspace"], self.content[w["id"]])
-                        for w in self.state["windows"] if w["id"] in wanted and w["id"] in self.content])
+                        for w in self.state["windows"] if w["id"] in wanted and w["id"] in self.content],
+                      names=[slot["name"] for slot in self.state["workspaces"]])
 
     def close_live(self, wid, **kwargs):
         self.state["windows"] = [w for w in self.state["windows"] if w["id"] != wid]
@@ -148,6 +149,47 @@ class LifecycleSessionTests(unittest.TestCase):
         self.close.assert_called_once()
         self.assertEqual(self.close.call_args.args, (12,))
 
+    def test_close_retry_accepts_named_slot_after_preceding_slot_removed(self):
+        self.window(11, 1)
+        entry = session.prepare_park("Beta", "token")
+        self.assertEqual(entry["originals"]["11"]["workspace"], 1)
+        self.state["workspaces"].pop(0)
+        self.state["workspaces"][0]["index"] = 0
+        self.state["windows"][0].update(workspace=0, pid=9999)
+        with self.assertRaisesRegex(CommandError, "changed or newly"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+        self.state["windows"][0]["pid"] = 1100
+        session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_called_once_with(11, workspace=0, name="Beta", pid=1100, epoch="current")
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_close_retry_refuses_original_at_old_index_in_another_workspace(self):
+        self.window(11, 1)
+        entry = session.prepare_park("Beta", "token")
+        self.state["workspaces"][0]["name"] = "Beta"
+        self.state["workspaces"][1]["name"] = "Alpha"
+        with self.assertRaisesRegex(CommandError, "moved elsewhere"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+
+    def test_close_rechecks_current_slot_during_attempt(self):
+        self.window(11, 1)
+        entry = session.prepare_park("Beta", "token")
+
+        def shift_slot(_item, **_kwargs):
+            self.state["workspaces"].pop(0)
+            self.state["workspaces"][0]["index"] = 0
+            self.state["windows"][0]["workspace"] = 0
+
+        with patch("workspace_state.file_manager.verify_switch_close", side_effect=shift_slot):
+            with self.assertRaisesRegex(CommandError, "index changed during close"):
+                session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+        # A new attempt observes the new index and re-verifies the native window.
+        session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_called_once_with(11, workspace=0, name="Beta", pid=1100, epoch="current")
+
     def test_new_window_or_new_epoch_never_authorizes_close(self):
         self.window(11)
         entry = session.prepare_park("Alpha", "token")
@@ -214,6 +256,26 @@ class LifecycleSessionTests(unittest.TestCase):
             self.content[12] = self.content[13] = "file:///example/unrelated"
             with self.assertRaisesRegex(CommandError, "not accounted"):
                 self.restore(snapshot)
+            restore.assert_not_called()
+
+    def test_receipt_survives_slot_insertion_without_relaunching(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        receipt = {"window-1": {"action": "restore", "state": "verified", "epoch": "current",
+                                "witness": {"id": 21, "pid": 2100, "workspace": 0}}}
+        before = {"index": 0, "name": "Before", "named": True, "blocking_windows": 0}
+        self.state["workspaces"].insert(0, before)
+        for index, slot in enumerate(self.state["workspaces"]):
+            slot["index"] = index
+        self.window(21, 1, uri="file:///example/11")
+        with patch.object(cli, "_restore") as restore:
+            self.restore(snapshot, receipts=receipt)
+            self.assertEqual(self.receipts["window-1"]["witness"], {"id": 21, "pid": 2100, "workspace": 1})
+            self.state["windows"][0]["pid"] = 9999
+            with self.assertRaisesRegex(CommandError, "changed identity"):
+                self.restore(snapshot, receipts=receipt)
+            self.state["windows"][0].update(pid=2100, workspace=0)
+            with self.assertRaisesRegex(CommandError, "moved elsewhere"):
+                self.restore(snapshot, receipts=receipt)
             restore.assert_not_called()
 
     def test_receipt_window_moved_elsewhere_is_not_recreated(self):

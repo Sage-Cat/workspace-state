@@ -404,3 +404,40 @@ three="background"
     assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
     assert [item['name'] for item in winctl('state')['workspaces']] == names
     record('lifecycle-process-interruption-after-restore-reconciles-without-duplicate')
+
+    # Compact mode keeps the logical ID and recipe, but removes its native
+    # GNOME workspace. The terminal on the following slot must retain its
+    # window and pane identities while only its physical index changes.
+    lifecycle_config.write_text(policy.replace('enabled=false', 'enabled=true\ncompact_workspaces=true'))
+    counts = (root / 'launches').read_text().splitlines()
+    parked = json.loads(wsctl('lifecycle', 'set', 'two', 'parked'))
+    assert parked['observed'] == 'parked' and calculator() is None, parked
+    compact_names = [item['name'] for item in winctl('state')['workspaces']]
+    assert compact_names == [names[0], names[2]], compact_names
+    assert live_projection(neighbor()) == untouched
+    assert live_projection(terminal()) == {**after, 'workspace': 1}
+    assert command(panes) == process_identity
+    row = next(item for item in json.loads(wsctl('lifecycle', 'list', '--json'))['workspaces'] if item['id'] == 'two')
+    assert row['desired'] == row['observed'] == 'parked' and row['windows'] == 0 and row['checkpoint'], row
+    checkpoint = json.loads(state_file.read_text())['checkpoint']
+    autosave = json.loads(wsctl('lifecycle', 'checkpoint', '--auto', '--workspace', 'two'))
+    assert autosave['two']['state'] == 'skipped', autosave
+    login = json.loads(wsctl('lifecycle', 'login', code=3))
+    assert login['two']['state'] == 'skipped' and calculator() is None, login
+    assert json.loads(state_file.read_text())['checkpoint'] == checkpoint
+    assert [item['name'] for item in winctl('state')['workspaces']] == compact_names
+    assert (root / 'launches').read_text().splitlines() == counts
+    activated = json.loads(wsctl('lifecycle', 'set', 'two', 'active', timeout=60))
+    assert activated['observed'] == 'active', activated
+    compact_restored = live_projection(calculator())
+    assert compact_restored['id'] != opened['id']
+    assert all(compact_restored[key] == opened[key] for key in ('workspace', 'monitor', 'state'))
+    assert [item['name'] for item in winctl('state')['workspaces']] == names
+    wsctl('lifecycle', 'set', 'two', 'active')
+    assert live_projection(calculator()) == compact_restored
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert command(panes) == process_identity
+    assert (root / 'launches').read_text().splitlines() == counts + [CALCULATOR]
+    record('lifecycle-compact-slot-park-and-reactivate', parked_names=compact_names, restored_names=names,
+           restored=compact_restored, neighboring_windows_preserved=True, parked_fence_verified=True,
+           duplicate_retry_avoided=True)

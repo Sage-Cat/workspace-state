@@ -1,0 +1,311 @@
+"""Compact GNOME topology through the actual lifecycle controller.
+
+Only native compositor effects and application providers are simulated; the
+configuration, parking journal, checkpoint store and slot orchestration are real.
+"""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from workspace_state import lifecycle, workspace_switch
+from workspace_state.lifecycle_store import Configuration, Store, Workspace, initial_state
+from workspace_state.util import CommandError
+from test_lifecycle_session import native, recipe, shell
+
+
+class CompactLifecycleTests(TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.workspaces = {name.lower(): Workspace(name.lower(), name) for name in ("Alpha", "Beta", "Gamma")}
+        self.config = Configuration(self.workspaces, {"focus": {"alpha": "active", "beta": "parked", "gamma": "active"}},
+                                    {}, enabled=True, compact_workspaces=True)
+        self.store = Store(Path(directory) / "lifecycle")
+        self.controller = lifecycle.Controller(self.config, self.store)
+        self.topology = shell(native(20, 1), native(30, 2))
+        self.topology["capabilities"].append(workspace_switch.EDIT_CAPABILITY)
+        self.topology["workspaces"].append({"index": 2, "name": "Gamma", "named": True, "blocking_windows": 0})
+        self.enterContext(patch.object(lifecycle.desktop, "capture_shell", side_effect=self.capture_shell))
+        self.remove = self.enterContext(patch.object(lifecycle.desktop, "remove_workspace", side_effect=self.remove_slot))
+        self.insert = self.enterContext(patch.object(lifecycle.desktop, "insert_workspace", side_effect=self.insert_slot))
+        self.enterContext(patch.object(lifecycle, "_ending", return_value=None))
+        self.enterContext(patch.object(lifecycle.state_store, "load_config", return_value=self.config))
+        self.enterContext(patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"))
+        self.session = Mock()
+        self.enterContext(patch.object(self.controller, "_session", return_value=self.session))
+        self.session.capture_workspaces.side_effect = self.capture_workspaces
+        self.session.prepare_park.side_effect = self.prepare_park
+        self.session.close_workspace.side_effect = self.close_workspace
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        for workspace in self.workspaces.values():
+            state = initial_state(workspace)
+            state.update(observed="active", observation={"boot_id": "fixture-boot", "epoch": "current"})
+            self.store.publish(workspace, state, self.workspace_recipe(workspace.name))
+        # The actual checkpoint records native witnesses under the original
+        # indices, including Gamma at index 2 before Beta is removed.
+        result = self.controller.checkpoint()
+        self.assertTrue(all(outcome["state"] == "verified" for outcome in result.values()), result)
+        self.session.reset_mock()
+
+    def capture_shell(self):
+        return deepcopy(self.topology)
+
+    def names(self):
+        return [slot["name"] for slot in self.topology["workspaces"]]
+
+    def windows(self, name):
+        index = self.names().index(name)
+        return [window for window in self.topology["windows"] if window["workspace"] == index]
+
+    def workspace_recipe(self, name):
+        windows = self.windows(name)
+        result = recipe(*[(window["id"], 0, f"file:///example/{window['id']}") for window in windows])
+        result["desktop"]["workspace_names"] = self.names()
+        for item, window in zip(result["file_manager"]["windows"], windows):
+            item["placement"].update(workspace=window["workspace"], workspace_name=name)
+        return result
+
+    def capture_workspaces(self, names):
+        return ({name: self.workspace_recipe(name) for name in names}, {})
+
+    def prepare_park(self, name, token, **kwargs):
+        return {"name": name, "token": token, "epoch": self.topology["enable_epoch"], "boot_id": "fixture-boot",
+                "originals": {str(window["id"]): {"pid": window["pid"], "workspace": window["workspace"]}
+                              for window in self.windows(name)},
+                "snapshot": self.workspace_recipe(name), "close_safe_apps": []}
+
+    def close_workspace(self, entry, *, before_effect, record, **kwargs):
+        state = self.store.read(self.workspaces[entry["name"].lower()])
+        self.assertEqual(state["phase"], "parking")
+        self.assertEqual(state["desired"], "parked")
+        before_effect()
+        for window in self.windows(entry["name"]):
+            self.topology["windows"].remove(window)
+            record(f"window-{window['id']}", {"action": "close", "state": "verified"})
+
+    def remove_slot(self, index, name, epoch):
+        # Model WinCtl's refusal to remove a nonempty, stale, or last slot.
+        self.assertEqual(epoch, self.topology["enable_epoch"])
+        self.assertEqual(self.names()[index], name)
+        self.assertFalse(self.windows(name))
+        self.assertGreater(len(self.names()), 1)
+        state = self.store.read(self.workspaces[name.lower()])
+        self.assertEqual(state["desired"], "parked")
+        self.assertEqual(state["phase"], "idle", "parking must be durable before removing the slot")
+        self.store.recipe(self.workspaces[name.lower()], state)
+        self.topology["workspaces"].pop(index)
+        for slot in self.topology["workspaces"]:
+            if slot["index"] > index:
+                slot["index"] -= 1
+        for window in self.topology["windows"]:
+            if window["workspace"] > index:
+                window["workspace"] -= 1
+        return [{key: slot[key] for key in ("index", "name")} for slot in self.topology["workspaces"]]
+
+    def insert_slot(self, index, name, epoch):
+        self.assertEqual(epoch, self.topology["enable_epoch"])
+        self.assertNotIn(name, self.names())
+        intent = self.store.read(self.workspaces[name.lower()])
+        self.assertEqual(intent["phase"], "opening")
+        self.assertIn(intent["desired"], {"active", "background"})
+        for slot in self.topology["workspaces"]:
+            if slot["index"] >= index:
+                slot["index"] += 1
+        for window in self.topology["windows"]:
+            if window["workspace"] >= index:
+                window["workspace"] += 1
+        self.topology["workspaces"].insert(index, {"index": index, "name": name, "named": True, "blocking_windows": 0})
+        return [{key: slot[key] for key in ("index", "name")} for slot in self.topology["workspaces"]]
+
+    def restore_workspace(self, name, snapshot, token, *, before_effect, record, **kwargs):
+        self.assertEqual(self.store.read(self.workspaces[name.lower()])["phase"], "opening")
+        before_effect()
+        index = self.names().index(name)
+        for item in snapshot["file_manager"]["windows"]:
+            wid = item["_native_id"]
+            window = next((window for window in self.windows(name) if window["id"] == wid), None)
+            if window is None:
+                window = native(wid, index)
+                self.topology["windows"].append(window)
+            record(f"window-{wid}", {"action": "restore", "state": "verified",
+                                     "witness": {key: window[key] for key in ("id", "pid", "workspace")}})
+
+    def test_durable_parking_removes_only_target_then_activation_restores_canonical_order(self):
+        gamma_before = self.store.read(self.workspaces["gamma"])
+        parked = self.controller.set("beta", "parked")
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(self.names(), ["Alpha", "Gamma"])
+        self.assertEqual([(window["id"], window["workspace"]) for window in self.topology["windows"]], [(30, 1)])
+        self.remove.assert_called_once_with(1, "Beta", "current")
+        self.assertEqual(self.store.read(self.workspaces["gamma"]), gamma_before)
+        self.assertEqual(self.controller.set("beta", "parked")["observed"], "parked")
+        self.remove.assert_called_once()
+        self.session.close_workspace.assert_called_once()
+        self.assertEqual(self.controller.set("beta", "background")["observed"], "background")
+        self.insert.assert_called_once_with(1, "Beta", "current")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([(window["id"], window["workspace"]) for window in self.windows("Beta")], [(20, 1)])
+        self.assertEqual([(window["id"], window["workspace"]) for window in self.windows("Gamma")], [(30, 2)])
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], parked["transition"]["token"])
+        self.assertEqual(self.controller.set("beta", "background")["observed"], "background")
+        self.session.restore_workspace.assert_called_once()
+
+    def test_absent_parked_workspace_list_checkpoint_and_login_do_not_resurrect_it(self):
+        parked = self.controller.set("beta", "parked")
+        row = next(row for row in self.controller.list()["workspaces"] if row["id"] == "beta")
+        self.assertEqual((row["desired"], row["observed"], row["windows"]), ("parked", "parked", 0))
+        self.assertTrue(row["checkpoint"])
+        self.assertEqual(self.controller.checkpoint()["beta"]["state"], "skipped")
+        self.assertNotIn("Beta", self.session.capture_workspaces.call_args.args[0])
+        self.topology["enable_epoch"] = "next-login"
+        self.topology["windows"].clear()
+        outcomes = self.controller.login()
+        self.assertEqual(outcomes["beta"]["state"], "skipped")
+        self.assertEqual(outcomes["alpha"]["state"], "verified")
+        self.assertEqual(outcomes["gamma"]["state"], "verified")
+        self.assertNotIn("Beta", self.names())
+        self.assertNotIn("Beta", [call.args[0] for call in self.session.restore_workspace.call_args_list])
+        self.assertEqual(self.store.read(self.workspaces["beta"])["checkpoint"], parked["checkpoint"])
+        self.insert.assert_not_called()
+
+    def test_checkpoint_retains_neighbor_native_witnesses_when_earlier_slot_is_removed(self):
+        before = self.store.read(self.workspaces["gamma"])
+        self.assertIn("30", before["checkpoint_windows"])
+        self.controller.set("beta", "parked")
+        result = self.controller.checkpoint(workspace_id="gamma")
+        self.assertEqual(result["gamma"]["state"], "verified", result)
+        after = self.store.read(self.workspaces["gamma"])
+        current = self.store.recipe(self.workspaces["gamma"], after)["file_manager"]["windows"][0]
+        self.assertEqual(current["_native_id"], 30)
+        self.assertEqual(current["placement"]["workspace_name"], "Gamma")
+        self.assertEqual(current["placement"]["workspace"], 1)
+        self.assertEqual(after["observed"], "active")
+        self.assertEqual(before["checkpoint_windows"]["30"]["pid"], after["checkpoint_windows"]["30"]["pid"])
+
+    def test_failed_removal_keeps_durable_recipe_and_retries_without_closing_again(self):
+        self.remove.side_effect = CommandError("synthetic compositor refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic compositor refusal"):
+            self.controller.set("beta", "parked")
+        failed = self.store.read(self.workspaces["beta"])
+        self.assertEqual(failed["desired"], "parked")
+        self.assertEqual(failed["phase"], "idle")
+        self.assertEqual(failed["observed"], "partial")
+        self.assertEqual(len(self.store.recipe(self.workspaces["beta"], failed)["file_manager"]["windows"]), 1)
+        self.assertIn("Beta", self.names())
+        self.assertEqual(self.windows("Beta"), [])
+        self.remove.side_effect = self.remove_slot
+        retried = self.controller.set("beta", "parked")
+        self.assertEqual(retried["observed"], "parked")
+        self.assertEqual(retried["checkpoint"], failed["checkpoint"])
+        self.assertNotIn("Beta", self.names())
+        self.session.prepare_park.assert_called_once()
+        self.session.close_workspace.assert_called_once()
+
+    def test_failed_insertion_does_not_restore_until_retry(self):
+        parked = self.controller.set("beta", "parked")
+        self.insert.side_effect = CommandError("synthetic insertion refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic insertion refusal"):
+            self.controller.set("beta", "active")
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.assert_not_called()
+        failed = self.store.read(self.workspaces["beta"])
+        self.assertEqual(failed["checkpoint"], parked["checkpoint"])
+        self.assertEqual((failed["desired"], failed["phase"], failed["observed"]), ("active", "opening", "partial"))
+        self.insert.side_effect = self.insert_slot
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.session.restore_workspace.assert_called_once()
+
+    def test_last_slot_refused_before_closing_windows(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("beta", "parked")
+        self.session.prepare_park.reset_mock()
+        self.session.close_workspace.reset_mock()
+        before = self.store.read(self.workspaces["gamma"])
+        with self.assertRaises(CommandError):
+            self.controller.set("gamma", "parked")
+        self.assertEqual(self.names(), ["Gamma"])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+        self.assertEqual(self.store.read(self.workspaces["gamma"]), before)
+        self.session.prepare_park.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+
+    def test_unavailable_compositor_does_not_prove_parked_slot_absence(self):
+        self.controller.set("beta", "parked")
+        self.topology.update(available=False, workspaces=[], windows=[])
+        row = next(row for row in self.controller.list()["workspaces"] if row["id"] == "beta")
+        self.assertNotEqual(row["observed"], "parked")
+        self.insert.assert_not_called()
+
+    def test_disjoint_profile_creates_targets_before_removing_the_only_visible_workspace(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+        self.assertEqual(self.names(), ["Beta"])
+        events = []
+
+        def insert(index, name, epoch):
+            events.append(("insert", name))
+            return self.insert_slot(index, name, epoch)
+
+        def remove(index, name, epoch):
+            events.append(("remove", name))
+            return self.remove_slot(index, name, epoch)
+
+        self.insert.side_effect = insert
+        self.remove.side_effect = remove
+        outcomes = self.controller.profile("focus")
+        self.assertTrue(all(outcome["state"] == "verified" for outcome in outcomes.values()), outcomes)
+        self.assertEqual(events, [("insert", "Alpha"), ("insert", "Gamma"), ("remove", "Beta")])
+        self.assertEqual(self.names(), ["Alpha", "Gamma"])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+
+    def test_failed_window_close_keeps_the_native_slot_and_does_not_remove_it(self):
+        self.session.close_workspace.side_effect = CommandError("synthetic unsaved document")
+        with self.assertRaises(CommandError):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([window["id"] for window in self.windows("Beta")], [20])
+        failed = self.store.read(self.workspaces["beta"])
+        self.assertEqual(failed["phase"], "parking")
+        self.assertEqual(failed["observed"], "partial")
+        self.assertTrue(failed["checkpoint"])
+        self.remove.assert_not_called()
+
+    def test_login_restores_missing_active_slots_before_pruning_the_only_parked_slot(self):
+        parked = self.controller.set("alpha", "parked")
+        # A fresh compositor has retained only an old empty, parked GNOME slot.
+        # The logical configuration still has two recoverable active workspaces.
+        self.topology.update(enable_epoch="next-login", windows=[],
+                             workspaces=[{"index": 0, "name": "Alpha", "named": True, "blocking_windows": 0}])
+        self.insert.reset_mock()
+        self.remove.reset_mock()
+        self.session.reset_mock()
+        results = self.controller.login()
+        self.assertEqual(results["alpha"]["state"], "skipped", results)
+        self.assertEqual(results["beta"]["state"], "verified", results)
+        self.assertEqual(results["gamma"]["state"], "verified", results)
+        self.assertEqual(self.names(), ["Beta", "Gamma"])
+        self.remove.assert_called_once_with(0, "Alpha", "next-login")
+        self.assertEqual([call.args[0] for call in self.session.restore_workspace.call_args_list], ["Beta", "Gamma"])
+        self.session.close_workspace.assert_not_called()
+        self.assertEqual(self.store.read(self.workspaces["alpha"])["checkpoint"], parked["checkpoint"])
+        self.assertEqual([window["id"] for window in self.windows("Beta")], [20])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+
+    def test_same_epoch_external_slot_deletion_refuses_reconcile_with_moved_native_window(self):
+        gamma = self.workspaces["gamma"]
+        before = self.store.read(gamma)
+        self.assertIn("30", before["checkpoint_windows"])
+        # An external compositor edit moved the surviving Gamma window to Alpha.
+        # It is still live in this epoch, so an empty replacement Gamma would
+        # falsely suggest that this saved application needs launching again.
+        self.topology["workspaces"].pop(2)
+        next(window for window in self.topology["windows"] if window["id"] == 30)["workspace"] = 0
+        with self.assertRaises(CommandError):
+            self.controller.reconcile("gamma")
+        self.assertEqual(self.names(), ["Alpha", "Beta"])
+        self.assertEqual([window["id"] for window in self.windows("Alpha")], [30])
+        self.assertEqual(self.store.read(gamma), before)
+        self.insert.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
