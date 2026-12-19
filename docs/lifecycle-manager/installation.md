@@ -22,7 +22,7 @@ route.
 | Previous wsctl | Disable the old GNOME restore, checkpoint timer, login finalizer, tmux shutdown and any separately configured shutdown-save service. Preserve legacy snapshots and archives. |
 | Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. Scoped cold launches use the companion and a no-startup-window launch. |
 | VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` for a verified scoped cold launch. Preserve native Hot Exit data. Save unsaved work before parking. |
-| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Close those dashboard windows manually after checking panes and active tasks, then retry parking. Other Kitty windows block automatic parking. |
+| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Parking attempts native closure; verified exclusive scopes can escalate if necessary. Uncapturable windows retain the previous recovery recipe. |
 | tmux | Disable automatic Resurrect/Continuum restore and save hooks that own the same structure. Preserve their snapshots and existing server/panes. One provider owns structural restoration, with arbitrary command replay disabled. |
 | Agent Deck | Retain the registry and conversation identities. Existing native conversations can be resumed manually by exact identity, without startup replay or a new agent turn. |
 | Other launchers | Disable any application or desktop autostart that would recreate parked windows. Services and applications outside lifecycle ownership remain independent. |
@@ -152,10 +152,10 @@ Use unique stable configured IDs and the exact existing name of every managed
 slot. A profile must specify a desired state for every configured ID.
 A GNOME index is a runtime observation. The default configuration manages no
 arbitrary commands and has no approved generic stateless close operations.
-Only opt in to a specific configured application ID in `close_safe_apps` after
-verifying that it has no unsaved or active task state and its window can be
-recovered. The approved `viber` provider also allows a verified dedicated Snap
-scope to be forcibly terminated if a normal window close times out.
+`close_safe_apps` selects the normal provider-specific checkpoint and close path.
+Explicit parking can close exact windows even with incomplete recovery evidence.
+A verified dedicated application scope is eligible for SIGKILL when normal
+closure fails; unsaved changes may be lost.
 Runtime-owned applications need explicit arguments and a known
 ownership contract. Shared apps remain shared even when their windows are on
 one workspace.
