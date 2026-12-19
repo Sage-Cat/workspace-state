@@ -415,6 +415,12 @@ def _matches_steam_frame(window: dict[str, Any], target: dict[str, Any]) -> bool
                for key in ("width", "height"))
 
 
+def _discord_updater(app: App, window: dict[str, Any]) -> bool:
+    # The updater is a real, sometimes long-lived NORMAL window. It is not
+    # evidence that the Discord main window has appeared.
+    return app.id == "discord" and window.get("title") == "Discord Updater"
+
+
 def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                     deadline: float, no_place: bool, settle_seconds: float,
                     notify: Callable[[str], None],
@@ -422,6 +428,7 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                     scoped: bool = False, reusable: frozenset[int] = frozenset(),
                     launch_token: str | tuple[str, ...] | None = None,
                     unmarked_ok: bool = False,
+                    excluded_windows: frozenset[int] = frozenset(),
                     accept: Callable[[dict[str, Any]], bool] | None = None) -> int:
     """Follow a launcher's window replacement without extending its deadline.
 
@@ -439,18 +446,23 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
     detail = "no matching window appeared"
     steam = app.id == "steam"
     candidate_since = 0.0
+
+    def eligible_windows(shell: dict[str, Any]) -> list[dict[str, Any]]:
+        return [item for item in matching_windows(app, shell)
+                if item["id"] not in claimed and item["id"] not in excluded_windows and
+                (not scoped or (item["id"] in reusable and item["workspace"] == target["workspace"]
+                 and not item.get("sticky"))
+                 or _launched_by(item["pid"], launch_token)
+                 or (unmarked_ok and workspace_launch_unmarked(item["pid"])))
+                and (accept is None or accept(item))]
+
     while time.monotonic() < deadline:
         shell = capture_shell()
         if not shell.get("available"):
             raise CommandError(f"{app.label}: GNOME window state became unavailable")
         if time.monotonic() >= deadline:
             break
-        candidates = [item for item in matching_windows(app, shell) if item["id"] not in claimed and
-                      (not scoped or (item["id"] in reusable and item["workspace"] == target["workspace"]
-                       and not item.get("sticky"))
-                       or _launched_by(item["pid"], launch_token)
-                       or (unmarked_ok and workspace_launch_unmarked(item["pid"])))
-                      and (accept is None or accept(item))]
+        candidates = eligible_windows(shell)
         if steam and (not pending or all(item["id"] != window_id for item in candidates)):
             matches = [item for item in candidates if _matches_steam_frame(item, target)
                        or (item["id"] == window_id and _is_saved_steam_window(item, target)
@@ -460,11 +472,13 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
             elif len(matches) > 1:
                 detail = "more than one Steam window matches the saved frame"
             candidates = matches if len(matches) == 1 else []
-        elif scoped and not steam and not app.independent_windows and len(candidates) > 1:
+        elif (scoped and not steam and not app.independent_windows and
+              (len(candidates) > 1 or (len(candidates) == 1 and _discord_updater(app, candidates[0])))):
             # An updater and its main window can briefly coexist after the
             # same launch. Wait within the original deadline without choosing
             # either; ambiguity interrupts the continuous verification period.
-            detail = "more than one window matches the scoped launch"
+            detail = ("more than one window matches the scoped launch" if len(candidates) > 1 else
+                      "only the Discord Updater window has appeared")
             stable_since = None
             if window_id is not None and all(item["id"] != window_id for item in candidates):
                 window_id = None
@@ -529,7 +543,9 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                 )
                 active = shell.get("active_workspace")
                 pending = _place_social_window(app, window_id, target, active, deadline=deadline,
-                                               **({"require_local": window_id in reusable, "scoped": True} if scoped else {}))
+                                               **({"require_local": window_id in reusable, "scoped": True,
+                                                   "eligible_windows": eligible_windows,
+                                                   "expected_pid": window["pid"]} if scoped else {}))
                 last_move = time.monotonic()
         time.sleep(.2)
     if pending:
@@ -539,17 +555,30 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
 
 
 def _place_social_window(app: App, window_id: int, target: dict[str, Any], active: Any,
-                         *, deadline: float, require_local: bool = False, scoped: bool = False) -> str | bool:
+                         *, deadline: float, require_local: bool = False, scoped: bool = False,
+                         eligible_windows: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+                         expected_pid: int | None = None) -> str | bool:
     # The native owner serializes configure work after this exact submission.
     shell = capture_shell()
     if not shell.get("available"):
         raise CommandError(f"{app.label}: GNOME window state became unavailable")
     window = next((item for item in matching_windows(app, shell) if item["id"] == window_id), None)
-    if (window is None or not _window_frame_ready(window) or _placement_matches(window, target)
+    if (window is None or (scoped and _discord_updater(app, window))
+            or not _window_frame_ready(window) or _placement_matches(window, target)
             or (app.id == "steam" and not _matches_steam_frame(window, target))):
         return False
     if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):
         raise CommandError(f"{app.label}: the window moved before scoped placement")
+    if scoped and app.id != "steam" and not app.independent_windows:
+        # A sibling from the same scoped launch may have appeared after the
+        # outer selection. Reapply the same identity and ownership policy to
+        # this fresh observation before making any native move.
+        if eligible_windows is None:
+            return False
+        candidates = eligible_windows(shell)
+        if (len(candidates) != 1 or candidates[0]["id"] != window_id or
+                candidates[0]["pid"] != expected_pid or _discord_updater(app, candidates[0])):
+            return False
     if time.monotonic() >= deadline:
         raise CommandError(f"{app.label}: placement deadline elapsed before submission")
     if "staged_placement_handoff" not in shell.get("capabilities", []):
@@ -790,7 +819,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         notify=lambda message: report("running", message, completed),
                         on_selected=selected_ids.append,
                         scoped=workspace_switch, reusable=reusable, launch_token=launch_token,
-                        unmarked_ok=sole_launch,
+                        unmarked_ok=sole_launch, excluded_windows=excluded_windows if workspace_switch else frozenset(),
                     )
                     claimed.add(window_id)
                     evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",

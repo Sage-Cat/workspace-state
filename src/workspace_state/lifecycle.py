@@ -399,20 +399,71 @@ class Controller:
                         pass
         return results
 
+    def _rollback_opening(self, workspace: Workspace, state: dict) -> dict:
+        """Park an empty interrupted opening without repeating uncertain effects."""
+        self.store.recipe(workspace, state)
+        for app, receipt in self._runtime_rows(workspace, state):
+            if runtime.observe(workspace, app, receipt)["state"] != "stopped":
+                raise StateError(f"owned application {app.id} remains running")
+        shell = desktop.capture_shell()
+        slot = self._slot(workspace, shell)
+        if slot is not None and not workspace_switch._empty(shell, slot):
+            raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
+        receipts = state["receipts"]
+        if any(receipt.get("action") not in {"close", "restore", "stop"} or receipt.get("state") != "verified"
+               for receipt in receipts.values()):
+            raise StateError("opening has unresolved effect receipts; retry activation to reconcile existing windows or explicitly recover a reviewed checkpoint")
+
+        # An empty slot alone does not prove that a previously restored window
+        # disappeared. In the same epoch it might have moved to another slot.
+        # A verified restore receipt can be retired only with native absence
+        # across the complete inventory. Requested/failed receipts stay fenced.
+        completed = [receipt for receipt in receipts.values() if receipt["action"] == "restore"]
+        transition = state["transition"]
+        observation = _observed(shell)
+        originals = (transition.get("originals", {}) if transition.get("boot_id") == observation["boot_id"]
+                     and transition.get("epoch") == observation["epoch"] else {})
+        if originals or completed:
+            if not isinstance(shell.get("windows"), list) or not isinstance(shell.get("other_windows"), list):
+                raise StateError("full native inventory is unavailable; restore window absence cannot be verified")
+            windows = [*shell["windows"], *shell["other_windows"]]
+            if any(not isinstance(window, dict) or type(window.get("id")) is not int or window["id"] <= 0
+                   for window in windows):
+                raise StateError("full native inventory is invalid; restore window absence cannot be verified")
+            native = workspace_switch._everything(shell)
+            if len(native) != len(windows):
+                raise StateError("full native inventory is ambiguous; restore window absence cannot be verified")
+            if any(str(wid) in originals for wid in native):
+                raise StateError("an original window is still present; review its location before rolling back")
+            for receipt in completed:
+                witness = receipt.get("witness")
+                if (receipt.get("boot_id") != observation["boot_id"] or receipt.get("epoch") != observation["epoch"]
+                        or not isinstance(witness, dict) or type(witness.get("id")) is not int or witness["id"] <= 0
+                        or type(witness.get("pid")) is not int or witness["pid"] <= 0):
+                    raise StateError("restore receipt cannot prove native window absence in this session; review recovery before parking")
+                if witness["id"] in native:
+                    raise StateError("a restored window is still present; review its location before rolling back")
+
+        if completed:
+            # Completed provider claims may have consumed the old recovery
+            # marker. Use a new token for the next explicit activation, and
+            # retain verified tmux identities for any still-running sessions.
+            trusted = state.setdefault("trusted_tmux", {})
+            for receipt in completed:
+                if isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict):
+                    trusted[receipt["tmux_session"]] = receipt["tmux_identity"]
+            state["transition"] = {**transition, "token": uuid.uuid4().hex}
+            state["receipts"] = {key: receipt for key, receipt in receipts.items() if receipt["action"] != "restore"}
+        self._before_effect(workspace, state)
+        state.update(desired="parked", observed="parked", phase="idle", attention=[], observation=observation,
+                     priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
+                     resource_release={"verified_owned_units": len(state["runtime"]),
+                                       "unmanaged_resources": "not attributed or stopped"})
+        return self.store.write(workspace, state)
+
     def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
         if state["phase"] == "opening":
-            self.store.recipe(workspace, state)
-            # Roll back an opening only when it is demonstrably empty. No
-            # unknown window is closed and the original recipe remains intact.
-            shell = desktop.capture_shell()
-            slot = workspace_switch._slot(shell, workspace.name)
-            if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
-                raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
-            for app, receipt in self._runtime_rows(workspace, state):
-                if runtime.observe(workspace, app, receipt)["state"] != "stopped":
-                    raise StateError(f"owned application {app.id} remains running")
-            state.update(desired="parked", observed="parked", phase="idle", attention=[], observation=_observed(shell))
-            return self.store.write(workspace, state)
+            return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
             self.store.recipe(workspace, state)
             shell = desktop.capture_shell()
@@ -443,7 +494,7 @@ class Controller:
                         and state.get("checkpoint_observation") == _observed(shell)
                         and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == operations.boot_id()):
                     raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
-                # Explicit profile departure saves only the fully verified live
+                # Explicit departure saves only the fully verified live
                 # windows. The older generation is pinned for manual recovery:
                 # absence alone cannot distinguish deliberate close from crash.
                 pins = state.setdefault("recovery_checkpoints", [])
@@ -595,9 +646,10 @@ class Controller:
             if self.config.compact_workspaces:
                 if slot is not None and len(shell["workspaces"]) <= 1:
                     raise StateError("cannot park the last GNOME workspace")
-                if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
+                if slot is None and not (state["phase"] == "opening"
+                                         or state["desired"] == "parked" and state["phase"] == "idle"):
                     raise StateError("workspace slot is missing before parking")
-            accept_departure = (profile_switch and state["desired"] in {"active", "background"}
+            accept_departure = (state["desired"] in {"active", "background"}
                                 and state["observed"] == state["desired"] and state["phase"] == "idle"
                                 and _same_observation(state, shell))
             return self._finish_park(workspace, state, accept_live_departure=accept_departure)
