@@ -102,9 +102,14 @@ fails, affected workspaces get a bounded scoped retry and the accepted
 inventories are revalidated before their checkpoints are returned.
 
 In an isolated signed-out Viber 29.7.0.15 fixture, both compositor close
-and the application's tray Exit action left the window open. Parking keeps
-the durable recipe and reports partial until that exact window is closed.
-There is no automatic process-termination fallback for this app.
+and the application's tray Exit action left the window open. This originally
+required a manual exit after the durable checkpoint. The Viber-only fallback
+now requires a normal close timeout, sole archived Viber window, exact
+same-user Snap scope and verified executable identity of every member. It pins
+these processes before rechecking ownership, sends SIGKILL to those exact
+processes and waits for scope population and window absence to be verified.
+Unverified or additional processes or windows leave the durable recipe and
+partial state intact. Other applications retain normal close behavior.
 
 An isolated Discord 1.0.175 process could start without mapping its main
 window while the network was unavailable. The registered native Discord

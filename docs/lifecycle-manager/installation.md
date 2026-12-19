@@ -154,7 +154,9 @@ A GNOME index is a runtime observation. The default configuration manages no
 arbitrary commands and has no approved generic stateless close operations.
 Only opt in to a specific configured application ID in `close_safe_apps` after
 verifying that it has no unsaved or active task state and its window can be
-recovered. Runtime-owned applications need explicit arguments and a known
+recovered. The approved `viber` provider also allows a verified dedicated Snap
+scope to be forcibly terminated if a normal window close times out.
+Runtime-owned applications need explicit arguments and a known
 ownership contract. Shared apps remain shared even when their windows are on
 one workspace.
 
