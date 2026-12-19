@@ -609,6 +609,19 @@ class MonitorIdentityTests(unittest.TestCase):
         self.assertEqual(result["monitor"], 1)
         self.assertEqual(result["monitor_intent"]["connector"], "missing")
 
+    def test_lifecycle_requires_saved_connector_when_fingerprint_was_shared(self):
+        a = {"index": 0, "identity": {"connector": "DP-1", "edid_hash": "same"}}
+        b = {"index": 1, "identity": {"connector": "DP-2", "edid_hash": "same"}}
+        placement = {"monitor_identity": b["identity"], "monitor": 1}
+        with self.assertRaisesRegex(RuntimeError, "not connected"):
+            remap_monitor(placement, require_identity=True, shell={"monitors": [a]}, saved_monitors=[a, b])
+        with self.assertRaisesRegex(RuntimeError, "not connected"):
+            remap_monitor(placement, require_identity=True, shell={"monitors": [a]}, saved_monitors=[])
+        self.assertEqual(remap_monitor(placement, require_identity=True, shell={"monitors": [a, b]},
+                                       saved_monitors=[a, b])["monitor"], 1)
+        self.assertEqual(remap_monitor(placement, require_identity=True, shell={"monitors": [a]},
+                                       saved_monitors=[b])["monitor"], 0)
+
     def test_edid_hash_is_preferred_over_connector(self):
         placement = {"monitor": 0, "monitor_identity": {"connector": "DP-1", "edid_hash": "same"}}
         current = {"monitors": [

@@ -1130,3 +1130,10 @@ the code currently running in an existing desktop session are separate checks.
 No working host desktop was restarted, powered off, or rearranged to run these
 tests. No claim about an unrelated screenshot-loop symptom is made without a
 reproduction; screenshots here were bounded diagnostic observations.
+
+## Workspace Lifecycle Manager
+
+See [lifecycle validation evidence](lifecycle-manager/evidence.md) for the
+independent checkpoint, permanent-slot, owned runtime and native adapter tests.
+Use disposable GNOME sessions and a copy-on-write guest for any power-off or
+owner-handover acceptance test. Never use the production desktop for these tests.

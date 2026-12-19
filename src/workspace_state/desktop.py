@@ -286,6 +286,7 @@ def remap_monitor(
     *,
     require_identity: bool = False,
     shell: dict[str, Any] | None = None,
+    saved_monitors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     identity = placement.get("monitor_intent") or placement.get("monitor_identity")
     saved_identity = dict(identity or {})
@@ -298,7 +299,17 @@ def remap_monitor(
     if not candidates:
         return updated
 
-    monitor = _monitor_for_identity(saved_identity, candidates) if saved_identity else None
+    # A fingerprint shared by multiple outputs at capture time cannot become
+    # unique merely because one of those outputs was disconnected. Retain the
+    # captured connector as an additional discriminator in strict lifecycle
+    # restoration. A genuinely unique fingerprint can still move connectors.
+    connector = saved_identity.get("connector")
+    fingerprint = {key: value for key, value in saved_identity.items() if key != "connector"}
+    eligible = candidates
+    if (require_identity and saved_monitors is not None and connector
+            and _monitor_for_identity(fingerprint, saved_monitors) is None):
+        eligible = [item for item in candidates if (item.get("identity") or {}).get("connector") == connector]
+    monitor = _monitor_for_identity(saved_identity, eligible) if saved_identity else None
     matched_identity = monitor is not None
     if require_identity and not saved_identity:
         raise CommandError("saved window has no physical display identity")
@@ -365,6 +376,7 @@ def remap_workspace(
 
 def resolve_placement_target(
     placement: dict[str, Any], *, provider: str, shell: dict[str, Any],
+    saved_monitors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Resolve one saved target against one coherent topology observation.
 
@@ -377,7 +389,8 @@ def resolve_placement_target(
     names = [item.get("name") for item in shell.get("workspaces", [])]
     if names.count(name) != 1:
         raise CommandError(f"Saved {provider} workspace is unavailable or ambiguous: {name}")
-    return remap_monitor(remap_workspace(placement, shell=shell), require_identity=True, shell=shell)
+    return remap_monitor(remap_workspace(placement, shell=shell), require_identity=True, shell=shell,
+                         **({"saved_monitors": saved_monitors} if saved_monitors is not None else {}))
 
 
 def _place_result(selector: dict[str, Any], placement: dict[str, Any],

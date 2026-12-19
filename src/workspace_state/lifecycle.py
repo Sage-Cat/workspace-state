@@ -218,6 +218,9 @@ class Controller:
                         if state["desired"] == "parked" and current["state"] != "stopped":
                             observed = "partial"
                             detail.append(f"owned unit {identifier} is still populated")
+                        elif state["desired"] != "parked" and current["state"] != "running":
+                            observed = "partial"
+                            detail.append(f"owned unit {identifier} stopped; explicit reconciliation is needed")
                     except (OSError, ValueError, RuntimeError) as error:
                         unit_states.append({"id": identifier, "state": "unknown", "detail": _message(error)})
                         observed = "partial"
@@ -383,6 +386,7 @@ class Controller:
             if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
                 raise StateError("new windows appeared during parking; archived recipe preserved")
             state.update(observed="parked", phase="idle", observation=_observed(shell), attention=[],
+                         priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
                          resource_release={"verified_owned_units": len(state["runtime"]),
                                            "unmanaged_resources": "not attributed or stopped"})
             # Keep the original transition token for native recently-closed recovery.
@@ -453,6 +457,10 @@ class Controller:
                      transition={"token": uuid.uuid4().hex}, attention=[])
         state = self.store.write(workspace, state)
         try:
+            shell = desktop.capture_shell()
+            for app, receipt in self._runtime_rows(workspace, state):
+                if runtime.verify_headless(workspace, app, receipt, shell)["state"] != "running":
+                    raise StateError(f"managed application {app.id} stopped; reconcile or launch it explicitly")
             priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired,
                                           before_effect=lambda: self._before_effect(workspace, state))
             state.update(observed=desired, phase="idle", transition=None, priority=priority,
@@ -481,6 +489,9 @@ class Controller:
             return self._priority_transition(workspace, state, desired)
         if (not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
                 and state["phase"] == "idle" and _same_observation(state, shell)):
+            self.store.recipe(workspace, state)
+            if state["runtime"]:
+                return self._priority_transition(workspace, state, desired)
             return state  # A repeated profile must not replay deliberately closed windows.
         return self._activate(workspace, state, desired)
 
@@ -583,7 +594,7 @@ class Controller:
             if self.store.exists(workspace):
                 try:
                     existing = self.store.read(workspace)
-                    if existing.get("migration") is not True:
+                    if existing.get("migration") is not True or existing["revision"] != 1:
                         conflicts.append(identifier)
                 except (OSError, ValueError, RuntimeError):
                     conflicts.append(identifier)
@@ -601,7 +612,7 @@ class Controller:
                 workspace = self.config.workspace(identifier)
                 if self.store.exists(workspace):
                     existing = self.store.read(workspace)
-                    if existing.get("migration") is not True:
+                    if existing.get("migration") is not True or existing["revision"] != 1:
                         raise StateError(f"workspace {identifier} already has independent state")
                     continue
                 state = state_store.initial_state(workspace, desired=entry["desired"])
@@ -657,6 +668,7 @@ def _operation(function, *args, **kwargs):
 def cmd_lifecycle(args: argparse.Namespace) -> int:
     path = state_store.config_path()
     if args.lifecycle_command == "list" and not path.exists() and not path.is_symlink():
+        state_store.configured()  # A missing config with retained intent must remain fenced.
         _print({"version": 1, "workspaces": [], "profiles": [], "enabled": False, "busy": False})
         return 0
     config = state_store.load_config()

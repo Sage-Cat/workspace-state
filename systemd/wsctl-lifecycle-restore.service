@@ -2,9 +2,10 @@
 Description=Restore configured active workspaces for this GNOME session
 DefaultDependencies=no
 Requisite=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target
-After=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target
+After=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target wsctl-lifecycle-shutdown.service
 PartOf=graphical-session.target
-Wants=wsctl-lifecycle-checkpoint.timer wsctl-lifecycle-shutdown.service
+Wants=wsctl-lifecycle-checkpoint.timer
+Requires=wsctl-lifecycle-shutdown.service
 Conflicts=shutdown.target
 Before=shutdown.target
 

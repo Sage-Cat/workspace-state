@@ -6,6 +6,24 @@ Lifecycle mode is opt-in and uses `~/.config/workspace-state/lifecycle.toml` (or
 - `active_cpu_weight` defaults to 100 and `background_cpu_weight` to 20. Optional I/O weights have effect only when the kernel exposes them in the dedicated workspace slice. Existing/shared/unmanaged processes are left untouched. An explicitly configured `applications` entry has an absolute executable and argv, one workspace ID, an explicit `headless=true` declaration and a `stateless` flag (false by default). A running service with `stateless=false` must be stopped safely by its owner, and explicitly launched again when needed. `restart_on_failure` must be false because a new invocation requires a new ownership receipt. `stateless=true` is an explicit assertion of no critical or unsaved work; only a confirmed dedicated invocation with no live GUI window may be stopped. Avoid shell wrappers, singleton applications, services that dispatch to another unit, or tasks that escape the cgroup for managed launches. No saved command line is executed.
 - `close_safe_apps` is an optional list of exact stateless desktop-app provider IDs for that workspace. It does not apply to unknown windows or authorize process signals. Browser/terminal/editor/file manager providers perform their own stricter safety checks.
 
+### Kitty and Agent Deck
+
+Use the optional private `workspace-state/kitty-dashboard.toml` when the real
+native executables are outside PATH, or Kitty needs a specific config directory:
+
+```toml
+version = 1
+kitty_executable = "/opt/kitty/bin/kitty"
+agent_deck_executable = "/opt/agent-deck/bin/agent-deck"
+kitty_config_directory = "/example/kitty-config"
+```
+
+Configure only verified installed binaries. The adapter saves a dashboard's
+Agent Deck profile/group, exact native identity and physical placement. It does
+not serialize arbitrary Kitty panes or replay agent commands. Parking waits for
+manual dashboard closure and a retry, before closing other windows in that
+workspace. A non-dashboard Kitty window or uncertain process tree blocks capture.
+
 ## CLI
 
 ```sh
@@ -28,7 +46,7 @@ wsctl lifecycle checkpoint --workspace professional --accept-closed
 
 `list` reports desired and observed lifecycle states, phase, window count, attention and managed-unit observations. A missing/corrupt state cannot authorize a restore. `history` verifies available immutable generations. Explicit `recover` always preserves a parked intent; damaged records are copied to private recovery evidence, and a damaged intent remains migration-fenced until review. `adopt` is an explicit replacement with complete live state after review, with the old migration manifest retained. `--accept-closed` is appropriate only for a verified intentional close on an enabled non-transitioning workspace. Automatic checkpoints preserve a prior recipe when a window is missing, because an application crash and deliberate close cannot always be distinguished. `set active` reconciles a complete saved recipe on a new login or state transition. A repeated verified state is idempotent; `reconcile` explicitly restores missing windows. A transition from a verified background state only changes resource priorities. `profile` records partial outcomes and continues independent operations.
 
-A request that encounters an unmatched window, an ambiguous recipe, a lost display, changed edited content or an unresolved same-boot launch is partial. Fix the specific identity/state condition before retrying. An interrupted parking can be recovered by activating its stored recipe. An interrupted opening with no windows or live managed resources can be rolled back to Parked, preserving its recipe. Other partial openings retain all evidence and require finishing or safely closing the affected windows before rollback. After a damaged checkpoint, explicit `recover` can select a verified generation and retain the interrupted journal, with a parked migration fence until review. `retire-runtime` removes a recorded unit only when its absence and any known same-boot cgroup are verified; it sends no signal. Retry an interrupted profile by reapplying that profile after reviewing independent outcomes.
+A request that encounters an unmatched window, an ambiguous recipe, a lost display, changed edited content or an unresolved same-boot launch is partial. A stopped managed unit is reported as partial in an unparked workspace. Use explicit `reconcile` or the safe `launch` command after reviewing ownership. Fix the specific identity/state condition before retrying. An interrupted parking can be recovered by activating its stored recipe. An interrupted opening with no windows or live managed resources can be rolled back to Parked, preserving its recipe. Other partial openings retain all evidence and require finishing or safely closing the affected windows before rollback. After a damaged checkpoint, explicit `recover` can select a verified generation and retain the interrupted journal, with a parked migration fence until review. `retire-runtime` removes a recorded unit only when its absence and any known same-boot cgroup are verified; it sends no signal. Retry an interrupted profile by reapplying that profile after reviewing independent outcomes.
 
 JSON output is a single structured document; provider diagnostics go to stderr. Exit status 3 represents a partially fulfilled multi-workspace operation. Single-workspace errors have nonzero status and a durable partial journal if effects began. Check the current status rather than assuming a zero exit proved all resource controls are supported.
 

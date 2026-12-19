@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import socket
 import sys
 
 from . import gnome_session as session, lifecycle_store
@@ -66,6 +67,16 @@ class LifecycleShutdownClient(session.GnomeSessionClient):
         return [str(self.bin_dir / "wsctl"), "lifecycle", "checkpoint", "--auto", "--final"]
 
 
+def _notify_ready() -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+        notifier.sendto(b"READY=1", address)
+
+
 def _run_client() -> int:
     loop = GLib.MainLoop()
     connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -77,6 +88,9 @@ def _run_client() -> int:
     )
     try:
         client.register()
+        # Login reconciliation must wait until the previous session marker has
+        # been cleared and final-checkpoint ownership has been registered.
+        _notify_ready()
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, client.stop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, client.stop)
         loop.run()

@@ -22,7 +22,7 @@ route.
 | Previous wsctl | Disable the old GNOME restore, checkpoint timer, login finalizer, tmux shutdown and any separately configured shutdown-save service. Preserve legacy snapshots and archives. |
 | Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. Scoped cold launches use the companion and a no-startup-window launch. |
 | VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` for a verified scoped cold launch. Preserve native Hot Exit data. Save unsaved work before parking. |
-| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. Kitty windows require a supported lifecycle adapter before they can be parked. |
+| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Close those dashboard windows manually after checking panes and active tasks, then retry parking. Other Kitty windows block automatic parking. |
 | tmux | Disable automatic Resurrect/Continuum restore and save hooks that own the same structure. Preserve their snapshots and existing server/panes. One provider owns structural restoration, with arbitrary command replay disabled. |
 | Agent Deck | Retain the registry and conversation identities. Existing native conversations can be resumed manually by exact identity, without startup replay or a new agent turn. |
 | Other launchers | Disable any application or desktop autostart that would recreate parked windows. Services and applications outside lifecycle ownership remain independent. |
@@ -202,6 +202,21 @@ procedure is for a later authorized change.
    present, and the AWSM routes above. Leave live old coordinators and tmux
    processes intact until their session ends. Follow each application's
    procedure for disabling independent native replay.
+
+   For immutable Desktop Workspace installs, keep every canonical package-owned
+   unit symlink recorded in `desktop-releases/installation.json`. On systemd 255,
+   `systemctl --user disable` can remove both the enablement link and the linked
+   unit file itself. Future installation verifies the canonical binding and will
+   refuse a missing file. Remove only enablement symlinks under
+   `*.target.wants/` or `*.target.requires/` that match the old restore units,
+   then reload the user manager. If a prior disable removed a canonical link,
+   restore its exact target using the verified installation receipt before
+   scheduling another release. A canonical link with `UnitFileState=linked`
+   and `ActiveState=inactive` is compatible with the ownership check.
+
+   This was verified on a disposable real Ubuntu guest: a removed linked unit
+   caused activation to fail closed, restoring the exact recorded links and
+   repeating the scheduled login installed the candidate successfully.
 3. Inspect `wsctl lifecycle doctor`, the GNOME WinCtl slot inventory, saved
    recipes, exact owner configuration and installed unit fragments. Confirm
    that previous restore routes will remain inactive at the new login.
@@ -228,7 +243,7 @@ procedure is for a later authorized change.
 | `wsctl-lifecycle-restore.service` | One reconciliation after the graphical Wayland session has started. Only this unit has an enablement target. |
 | `wsctl-lifecycle-checkpoint.timer` | First checkpoint after two minutes, then every five minutes after the preceding run completes. |
 | `wsctl-lifecycle-checkpoint.service` | Bounded `wsctl lifecycle checkpoint --auto`, private file modes and reduced CPU priority. |
-| `wsctl-lifecycle-shutdown.service` | GNOME/logind client, one bounded `wsctl lifecycle checkpoint --auto --final` at session end. |
+| `wsctl-lifecycle-shutdown.service` | GNOME/logind client registers before startup reconciliation and signals readiness, one bounded `wsctl lifecycle checkpoint --auto --final` at session end. |
 
 The services have a read-only execution condition. Disabled or conflicted
 mode prevents their work. The timer ends with the graphical session. If the

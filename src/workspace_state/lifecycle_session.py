@@ -41,7 +41,8 @@ def _empty_recipe(shell: dict) -> dict:
     from .capture import snapshot_time
 
     return {"version": CURRENT_VERSION, "name": "current", "created_at": snapshot_time(),
-            "desktop": {"workspace_names": desktop.workspace_names(shell=shell), "shell_companion": True},
+            "desktop": {"workspace_names": desktop.workspace_names(shell=shell), "shell_companion": True,
+                        "monitors": copy.deepcopy(shell.get("monitors", []))},
             "sessions": [], "terminals": []}
 
 
@@ -225,6 +226,17 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         raise CommandError("Park recipe does not match its original window witnesses")
     browser_windows = switch._browser_windows(cli, {**entry, "snapshot": snapshot})
     approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
+    # Manual-only dashboards block the entire close sequence until their
+    # original windows are absent. Avoid closing other windows first.
+    shell, _, windows = _remaining(entry)
+    for wid, saved in records.items():
+        if wid in windows and "dashboard" in saved and lifecycle_kitty.matches(windows[wid]):
+            scope = saved["dashboard"]
+            detail = (f"Close the archived Kitty dashboard ({switch._text(scope['profile'])}/"
+                      f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
+            record(saved["_lifecycle_id"], _receipt("close", "failed", entry["epoch"],
+                                                  witness=_window_witness(windows[wid]), detail=detail))
+            raise CommandError(detail)
     for wid, saved in records.items():
         shell, slot, windows = _remaining(entry)
         key = saved["_lifecycle_id"]
@@ -329,7 +341,8 @@ def _targets(snapshot: dict, name: str, shell: dict) -> list[tuple[dict, tuple, 
     for item, key, placement in switch._window_recipes(snapshot):
         if not placement or placement.get("workspace_name") != name:
             raise CommandError("Saved window is not unambiguously assigned to this workspace")
-        result.append((item, key, desktop.resolve_placement_target(placement, provider=key[0], shell=shell)))
+        result.append((item, key, desktop.resolve_placement_target(placement, provider=key[0], shell=shell,
+                                                    saved_monitors=snapshot.get("desktop", {}).get("monitors", []))))
     return result
 
 
@@ -503,7 +516,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         item_id = item["_lifecycle_id"]
         target = desktop.resolve_placement_target(
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
-            provider=key[0], shell=shell)
+            provider=key[0], shell=shell, saved_monitors=snapshot.get("desktop", {}).get("monitors", []))
         receipt = receipts.get(item_id, {})
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
         if preferred is None and epoch == shell["enable_epoch"] and str(item["_native_id"]) in originals:

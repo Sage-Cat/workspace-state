@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,15 @@ class ShutdownClientTests(unittest.TestCase):
             restore.assert_not_called()
             self.client.unregister()
         self.assertFalse(self.inhibitor.active)
+
+    def test_readiness_notification_after_successful_registration(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+            address = str(Path(directory) / "notify.sock")
+            listener.bind(address)
+            listener.settimeout(1)
+            with patch.dict(os.environ, {"NOTIFY_SOCKET": address}):
+                lifecycle_shutdown._notify_ready()
+            self.assertEqual(listener.recv(64), b"READY=1")
 
     def test_legacy_and_new_final_commands_are_distinct(self):
         legacy = gnome_session.GnomeSessionClient(self.connection, self.loop, Path("/tools"))
@@ -174,6 +184,9 @@ class UnitTests(unittest.TestCase):
         self.assertIn("OnActiveSec=2min", units[SERVICE_NAMES[2]])
         self.assertIn("OnUnitInactiveSec=5min", units[SERVICE_NAMES[2]])
         self.assertIn("KillMode=mixed", units[SERVICE_NAMES[3]])
+        self.assertIn("Type=notify", units[SERVICE_NAMES[3]])
+        self.assertIn("Requires=wsctl-lifecycle-shutdown.service", units[SERVICE_NAMES[0]])
+        self.assertTrue(any(line.startswith("After=") and "wsctl-lifecycle-shutdown.service" in line for line in units[SERVICE_NAMES[0]].splitlines()))
         self.assertIn("TimeoutStopSec=30s", units[SERVICE_NAMES[3]])
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze unavailable")
