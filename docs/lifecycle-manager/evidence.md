@@ -128,3 +128,8 @@ common windows. The return through Personal, Development, Gaming and Work preser
 all 24 recipes. The Research departure still required a manual Viber test-fixture
 exit. Gaming exposed just two native workspace slots and Work restored all
 14 expected windows.
+
+After a same-boot compositor restart, an interrupted activation can still
+require explicit activation retry before parking if its original witnesses
+belong to the previous epoch. This conservative recovery path preserves
+the archive and avoids authorizing rollback without current absence evidence.
