@@ -206,6 +206,45 @@ class SocialAppTests(unittest.TestCase):
         self.tray.assert_not_called()
         self.launch.assert_called_once()
 
+    def test_lifecycle_projection_cannot_enable_tray_for_multiple_saved_windows(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        with self.assertRaisesRegex(social.ProviderRestoreError, "no matching window"):
+            social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True,
+                                       lifecycle=True, allow_discord_tray=False)
+        self.tray.assert_not_called()
+        self.launch.assert_called_once()
+
+    def test_fresh_foreign_window_is_a_confirmed_pre_effect_refusal(self):
+        saved = records()
+        saved["slack"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        self.shell["windows"] = [dict(visible("slack"), workspace=3)]
+        with self.assertRaisesRegex(social.ProviderEffectNotStarted, "another window is open") as failure:
+            social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True, lifecycle=True)
+        self.assertEqual(failure.exception.results[0].placement.state, social.EvidenceState.FAILED)
+        self.launch.assert_not_called()
+
+    def test_pre_effect_refusal_is_retained_alongside_pending_placement(self):
+        saved = records()
+        saved["slack"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        self.shell["windows"] = [visible("discord", 22)]
+        self.desktop.side_effect = CommandError("no installed desktop launcher found")
+        progress = []
+
+        def pending(app, target, **kwargs):
+            kwargs["on_selected"](22)
+            raise social.PlacementPending("pending placement", "request")
+
+        with patch.object(social, "_restore_window", side_effect=pending):
+            with self.assertRaises(social.ProviderRestoreError) as failure:
+                social.restore_social_apps(saved, timeout=2, reporter=lambda *args: progress.append(args))
+        self.assertEqual({item.placement.state for item in failure.exception.results},
+                         {social.EvidenceState.WAITING, social.EvidenceState.FAILED})
+        self.assertFalse(social.waiting_only(failure.exception.results))
+        self.assertEqual(progress[-1][0], "failed")
+        self.launch.assert_not_called()
+
     def test_scoped_tray_action_rejects_changed_epoch_or_new_window(self):
         saved = records()
         saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}

@@ -464,6 +464,32 @@ class CompactLifecycleTests(TestCase):
                 self.controller.set("beta", "parked")
         self.assertEqual(self.store.read(self.workspaces["beta"]), before)
 
+    def test_empty_opening_cannot_retire_effects_without_current_boot_identity(self):
+        beta = self.workspaces["beta"]
+        self.controller.set("beta", "parked")
+
+        def interrupted(name, snapshot, token, *, before_effect, record, **kwargs):
+            record("window-20", {"action": "restore", "state": "requested",
+                                 "epoch": "current", "boot_id": "fixture-boot"})
+            raise CommandError("uncertain provider effect")
+
+        self.session.restore_workspace.side_effect = interrupted
+        with self.assertRaisesRegex(CommandError, "uncertain provider effect"):
+            self.controller.set("beta", "active")
+        before = self.store.read(beta)
+        self.remove.reset_mock()
+        self.session.restore_workspace.reset_mock()
+        for boot in ("", None, 123, " "):
+            with self.subTest(boot=boot), patch.object(lifecycle.operations, "boot_id", return_value=boot):
+                with self.assertRaisesRegex(StateError, "current boot identity is unavailable"):
+                    self.controller.set("beta", "parked")
+                with self.assertRaisesRegex(StateError, "current boot identity is unavailable"):
+                    self.controller.set("beta", "active")
+            self.assertEqual(self.store.read(beta), before)
+            self.assertIn("Beta", self.names())
+        self.remove.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
     def test_empty_opening_can_retire_definitively_old_boot_effects(self):
         self.topology["windows"].extend([native(21, 1), native(22, 1)])
         self.controller.checkpoint()
@@ -740,6 +766,30 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.controller.reconcile("gamma")["observed"], "active")
         self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
         self.assertEqual(self.session.restore_workspace.call_args.args[2], interrupted["transition"]["token"])
+
+    def test_missing_slot_reconcile_retains_guard_without_current_boot_identity(self):
+        gamma = self.workspaces["gamma"]
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        self.insert.side_effect = CommandError("synthetic insertion refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic insertion refusal"):
+            self.controller.reconcile("gamma")
+        before = self.store.read(gamma)
+        self.assertTrue(before["transition"]["missing_slot_reconcile"])
+        self.insert.side_effect = self.insert_slot
+        self.insert.reset_mock()
+        for boot in ("", None, 123, " "):
+            with self.subTest(boot=boot), patch.object(lifecycle.operations, "boot_id", return_value=boot):
+                with self.assertRaisesRegex(StateError, "current boot identity is unavailable"):
+                    self.controller.reconcile("gamma")
+                with self.assertRaisesRegex(StateError, "current boot identity is unavailable"):
+                    self.controller.set("gamma", "parked")
+            self.assertEqual(self.store.read(gamma), before)
+            self.assertNotIn("Gamma", self.names())
+        self.insert.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+        self.assertEqual(self.controller.reconcile("gamma")["observed"], "active")
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], before["transition"]["token"])
 
     def test_missing_slot_reconcile_rollback_clears_guard_before_same_boot_relogin(self):
         gamma = self.workspaces["gamma"]

@@ -330,6 +330,30 @@ class LifecycleSessionTests(unittest.TestCase):
             self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
             effect.assert_called_once()
 
+    def test_scoped_discord_tray_eligibility_uses_the_full_window_inventory(self):
+        snapshot = recipe()
+        records = {app.id: {"running": False, "mode": "stopped", "windows": []} for app in social_apps.APPS}
+        snapshot["social_apps"] = records
+        selected = {"_native_id": 11, "workspace": 0, "workspace_name": "Alpha", "monitor": 0,
+                    "monitor_identity": MONITOR["identity"], "state": "normal",
+                    "geometry": FRAME, "geometry_relative": FRAME}
+        records["discord"] = {"running": True, "mode": "windowed", "windows": [selected]}
+        with patch.object(cli, "_restore", return_value={"social-apps": good_evidence(21)}) as restore:
+            for count in (1, 2):
+                with self.subTest(count=count):
+                    if count == 2:
+                        records["discord"]["windows"].append({**selected, "_native_id": 12})
+                    session._restore_item(snapshot, "Alpha", selected, ("desktop app", "discord"),
+                                          token="token", shell=self.state, excluded=set(), before_effect=self.before)
+                    scoped, args = restore.call_args.args
+                    self.assertEqual(len(scoped["social_apps"]["discord"]["windows"]), 1)
+                    self.assertEqual(args.allow_discord_tray, count == 1)
+            slack = {**selected, "_native_id": 13}
+            records["slack"] = {"running": True, "mode": "windowed", "windows": [slack]}
+            session._restore_item(snapshot, "Alpha", slack, ("desktop app", "slack"),
+                                  token="token", shell=self.state, excluded=set(), before_effect=self.before)
+            self.assertTrue(restore.call_args.args[1].allow_discord_tray)
+
     def test_failed_provider_attempt_is_retained_and_not_relaunched_blindly(self):
         snapshot = recipe((11, 0, "file:///example/11"))
         with patch.object(cli, "_restore", side_effect=RuntimeError("failed provider")) as restore:
@@ -350,13 +374,17 @@ class LifecycleSessionTests(unittest.TestCase):
             return {"file-manager": good_evidence(21)}
 
         with patch.object(cli, "_restore", side_effect=effect) as restore:
-            for boot in (None, "", 123, "this-boot"):
+            for boot in (None, "", " ", " previous-boot", 123, "this-boot"):
                 with self.subTest(boot=boot):
                     prior = {"window-1": {**receipt, "boot_id": boot}}
                     with self.assertRaisesRegex(CommandError, "unresolved"):
                         self.restore(snapshot, receipts=prior)
             with self.assertRaisesRegex(CommandError, "unresolved"):
                 self.restore(snapshot, receipts={"window-1": receipt})
+            for current in ("", " ", " this-boot", 123):
+                with patch.object(session.operations, "boot_id", return_value=current):
+                    with self.assertRaisesRegex(CommandError, "unresolved"):
+                        self.restore(snapshot, receipts={"window-1": {**receipt, "boot_id": "previous-boot"}})
             restore.assert_not_called()
             self.assertEqual(self.receipts, {})
             self.restore(snapshot, receipts={"window-1": {**receipt, "boot_id": "previous-boot"}})
@@ -380,6 +408,10 @@ class LifecycleSessionTests(unittest.TestCase):
                             {**proof, "boot_id": "another"}):
                 with self.assertRaisesRegex(CommandError, "no verified close"):
                     self.restore(entry["snapshot"], receipts={"window-1": receipt}, **kwargs)
+            for malformed in ("", " ", 123):
+                with self.assertRaisesRegex(CommandError, "no verified close"):
+                    self.restore(entry["snapshot"], receipts={"window-1": {**proof, "boot_id": malformed}},
+                                 **{**kwargs, "original_boot_id": malformed})
             restore.assert_not_called()
             self.assertEqual(self.receipts, {})
             self.assertEqual([w["id"] for w in self.state["windows"]], [11])
@@ -651,24 +683,35 @@ class LifecycleSessionTests(unittest.TestCase):
 
     def test_confirmed_provider_no_effect_receipt_allows_retry_and_rollback(self):
         controller, store, alpha, parked = self.parked_social_app()
+        clock = 0.
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
         with patch.object(social_apps, "desktop_id", return_value="slack"), \
-                patch.object(cli, "_restore", side_effect=ProviderEffectNotStarted("Snap refresh in progress")) as restore:
-            with self.assertRaisesRegex(CommandError, "Snap refresh in progress"):
+                patch.object(social_apps, "_snap_name", return_value="slack"), \
+                patch.object(social_apps, "_snap_refresh_active", return_value=True), \
+                patch.object(social_apps, "capture_shell", side_effect=lambda **kwargs: copy.deepcopy(self.state)), \
+                patch.object(social_apps, "time", Mock(monotonic=lambda: clock, sleep=sleep)), \
+                patch.object(social_apps, "launch_graphical_service") as launch:
+            with self.assertRaisesRegex(ProviderEffectNotStarted, "snap refresh did not finish"):
                 controller.set("alpha", "active")
             failed = store.read(alpha)
             self.assertEqual(failed["checkpoint"], parked["checkpoint"])
             self.assertEqual(failed["receipts"]["window-1"]["state"], "not_started")
+            self.assertTrue(failed["receipts"]["window-1"]["evidence"])
             # A no-effect refusal cannot consume the saved checkpoint, and
             # activation can be retried without waiting for a new boot.
-            with self.assertRaisesRegex(CommandError, "Snap refresh in progress"):
+            with self.assertRaisesRegex(ProviderEffectNotStarted, "snap refresh did not finish"):
                 controller.set("alpha", "active")
-            self.assertEqual(restore.call_count, 2)
+            launch.assert_not_called()
             rolled_back = controller.set("alpha", "parked")
             self.assertEqual(rolled_back["observed"], "parked")
             self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
-            restore.side_effect = self.restore_social_window
-            restored = controller.set("alpha", "active")
-            self.assertEqual(restore.call_count, 3)
+            with patch.object(cli, "_restore", side_effect=self.restore_social_window) as restore:
+                restored = controller.set("alpha", "active")
+                restore.assert_called_once()
         self.assertEqual(restored["observed"], "active")
 
     def test_verified_first_item_survives_failure_and_retry_of_second(self):
