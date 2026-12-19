@@ -1,6 +1,8 @@
 // Loaded only by a temporary gnome-winctl copy in the private headless session.
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -22,6 +24,57 @@ function progressGeometry(track) {
         return null;
     return {trackWidth: track.width, fillWidth: fill.get_transformed_size()[0],
             leftOffset: fill.get_transformed_position()[0] - track.get_transformed_position()[0]};
+}
+
+function manageSnapshot(instance) {
+    const menu = instance._workspaceSwitches;
+    const manage = menu?._manage;
+    if (!manage)
+        return {open: false, mode: menu?._mode ?? null, job: Boolean(menu?._job)};
+    const actorState = actor => ({label: actor.get_label?.() ?? actor.text ?? '',
+        mapped: Boolean(actor.mapped), allocated: actor.has_allocation(), reactive: Boolean(actor.reactive),
+        selected: actor.has_style_class_name?.('workspace-manage-chosen') ?? false});
+    const labels = actor => {
+        const children = actor.get_children?.() ?? [];
+        return [...(actor instanceof St.Label ? [actorState(actor)] : []), ...children.flatMap(labels)];
+    };
+    return {
+        open: manage.open, mapped: Boolean(manage.dialog.mapped), mode: menu._mode,
+        loading: Boolean(menu._listPending), job: Boolean(menu._job), message: manage.message.text,
+        progress: manage.progressLabel.text, progressMapped: Boolean(manage.progressLabel.mapped),
+        apply: actorState(manage.applyButton), profileControls: manage.profileControls?.map(({id, button}) =>
+            ({id, ...actorState(button)})) ?? [],
+        rows: manage.controls.map((control, index) => ({id: control.workspace.id ?? null,
+            name: control.workspace.name, labels: labels(manage.rows.get_child_at_index(index)),
+            choices: control.buttons?.map(({target, button}) => ({target, ...actorState(button)})) ?? []})),
+    };
+}
+
+function clickManage(instance, fixture, request) {
+    const menu = instance._workspaceSwitches;
+    const manage = menu?._manage;
+    let actor;
+    if (request.control === 'apply')
+        actor = manage?.applyButton;
+    else if (request.control === 'close')
+        actor = manage?.closeButton;
+    else if (request.control === 'profile')
+        actor = manage?.profileControls?.find(row => row.id === request.id)?.button;
+    else if (request.control === 'choice')
+        actor = manage?.controls.find(row => row.workspace.id === request.id)?.buttons?.find(
+            row => row.target === request.target)?.button;
+    if (!actor?.mapped || !actor.has_allocation() || !actor.reactive)
+        throw new Error('Requested Manage control is not mapped, allocated and reactive');
+    const [x, y] = actor.get_transformed_position();
+    const [width, height] = actor.get_transformed_size();
+    if (width <= 0 || height <= 0)
+        throw new Error('Manage control has no usable allocation');
+    fixture.pointer ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
+        Clutter.InputDeviceType.POINTER_DEVICE);
+    const now = GLib.get_monotonic_time();
+    fixture.pointer.notify_absolute_motion(now, x + width / 2, y + height / 2);
+    fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
+    fixture.pointer.notify_button(now, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
 }
 
 function snapshot(instance, fixture) {
@@ -60,6 +113,10 @@ function snapshot(instance, fixture) {
         currentSessionId: instance._currentSessionId ?? null,
         currentEpochOwnsOld: fixture.oldEpoch ? instance._ownsEpoch(fixture.oldEpoch) : null,
         actorPresent: Boolean(instance._hud),
+        workspaceManage: manageSnapshot(instance),
+        workspaceSlots: global.workspace_manager.get_n_workspaces(),
+        workspaceNames: Array.from({length: global.workspace_manager.get_n_workspaces()},
+            (_unused, index) => Meta.prefs_get_workspace_name(index)),
         uuid: instance.uuid,
         version: instance.metadata.version,
     };
@@ -70,10 +127,19 @@ export function hudControl(requestJson) {
     const instance = hud();
     const fixture = this._hudFixture ??= {baseline: null};
     const directory = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace-state']);
-    if (!GLib.get_user_runtime_dir().startsWith('/tmp/wsctl-hud-headless-'))
-        throw new Error('HUD fixture refuses a non-private runtime');
+    if (!GLib.get_user_runtime_dir().startsWith('/tmp/wsctl-hud-headless-') ||
+        GLib.get_home_dir() !== GLib.build_filenamev([GLib.path_get_dirname(GLib.get_user_runtime_dir()), 'home']))
+        throw new Error('HUD fixture refuses a non-private runtime or home');
     if (request.action === 'setup') {
         Main.overview.hide();
+        if (request.workspaceLifecycle) {
+            new Gio.Settings({schema_id: 'org.gnome.mutter'}).set_boolean('dynamic-workspaces', false);
+            const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+            settings.set_int('num-workspaces', 3);
+            settings.set_strv('workspace-names', ['Alpha', 'Bravo', 'Charlie']);
+            while (global.workspace_manager.get_n_workspaces() < 3)
+                global.workspace_manager.append_new_workspace(false, global.get_current_time());
+        }
         fixture.baseline = Main.modalCount;
         GLib.mkdir_with_parents(directory, 0o700);
         // The HUD resolves its own session id from the private bus's
@@ -126,6 +192,17 @@ export function hudControl(requestJson) {
         } finally {
             instance._writeProtocolFile = original;
         }
+    } else if (request.action === 'workspace-manage') {
+        // Open the actual ModalDialog through its native menu item. The
+        // rendering and asynchronous request are owned by the candidate code.
+        const menu = instance._workspaceSwitches._button.menu;
+        menu.open();
+        const item = menu._getMenuItems().find(child => child.label?.text === 'Manage…');
+        if (!item)
+            throw new Error('Native Manage menu item not found');
+        item.activate(null);
+    } else if (request.action === 'workspace-click') {
+        clickManage(instance, fixture, request);
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);
