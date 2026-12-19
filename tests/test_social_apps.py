@@ -109,6 +109,116 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in move.call_args_list], [1, 2])
         self.assertEqual(pending.exception.request_id, 'native-handoff:2')
 
+    def test_scoped_ambiguity_waits_for_one_discord_window_without_relaunch(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        updater = dict(visible("discord", 19), workspace=4, state="normal")
+        main = dict(visible("discord", 20), workspace=4)
+        self.launch.side_effect = lambda *_a, **_k: self.shell["windows"].extend([updater, main])
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= .8:
+                self.shell["windows"] = [main]
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 20)
+            self.assertGreaterEqual(self.clock, .8)
+            main.update(target)
+            return {"status": "verified", "handoff_owned": True}
+
+        with patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            result = social.restore_social_apps(saved, timeout=8, workspace="Work", workspace_switch=True)
+        self.assertEqual([item.native_window_id for item in result.results], [20])
+        moved.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertEqual(updater["workspace"], 4)
+
+    def test_scoped_persistent_ambiguity_expires_without_selection_or_move(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        windows = [dict(visible("discord", wid), workspace=4) for wid in (19, 20)]
+        self.launch.side_effect = lambda *_a, **_k: self.shell["windows"].extend(windows)
+        with patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social, "move_window_result") as moved:
+            with self.assertRaisesRegex(social.ProviderRestoreError, "more than one window matches the scoped launch") as failed:
+                social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True)
+        self.assertGreaterEqual(self.clock, 2)
+        self.assertEqual([item.identity.state for item in failed.exception.results], [social.EvidenceState.FAILED])
+        moved.assert_not_called()
+        self.launch.assert_called_once()
+        self.assertTrue(all(item["workspace"] == 4 for item in windows))
+
+    def test_scoped_ambiguity_restarts_the_continuous_verification_timer(self):
+        main = visible("discord", 20)
+        updater = visible("discord", 19)
+        self.shell["windows"] = [main]
+        selected = []
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= 1.2:
+                self.shell["windows"] = [main]
+            elif self.clock >= .4:
+                self.shell["windows"] = [main, updater]
+
+        with patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "move_window_result") as moved:
+            restored = social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                                               deadline=4, no_place=False, settle_seconds=1,
+                                               notify=lambda _: None, on_selected=selected.append,
+                                               scoped=True, reusable=frozenset({19, 20}))
+        self.assertEqual(restored, 20)
+        self.assertEqual(selected, [20])
+        self.assertGreaterEqual(self.clock, 2.2)
+        moved.assert_not_called()
+
+    def test_scoped_ambiguity_keeps_pending_handoff_for_still_present_window(self):
+        main = dict(visible("discord", 20), monitor=0)
+        updater = dict(visible("discord", 19), monitor=0)
+        self.shell["windows"] = [main]
+        selected = []
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= .4:
+                self.shell["windows"] = [main, updater]
+
+        with patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "wait_for_scoped_handoff", return_value=False), \
+                patch.object(social, "move_window_result", return_value={"status": "deferred", "token": "existing",
+                                                                         "handoff_owned": True}) as moved:
+            with self.assertRaises(social.PlacementPending) as pending:
+                social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(), deadline=2,
+                                       no_place=False, settle_seconds=1, notify=lambda _: None,
+                                       on_selected=selected.append, scoped=True, reusable=frozenset({19, 20}))
+        self.assertEqual(pending.exception.request_id, "native-handoff:existing")
+        self.assertEqual(selected, [20])
+        moved.assert_called_once()
+
+    def test_scoped_ambiguity_drops_pending_handoff_only_when_its_window_disappears(self):
+        self.shell["windows"] = [dict(visible("discord", 20), monitor=0)]
+        selected = []
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= .4:
+                self.shell["windows"] = [dict(visible("discord", wid), monitor=0) for wid in (21, 22)]
+
+        with patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "wait_for_scoped_handoff", return_value=False), \
+                patch.object(social, "move_window_result", return_value={"status": "deferred", "token": "expired",
+                                                                         "handoff_owned": True}) as moved:
+            with self.assertRaisesRegex(CommandError, "more than one window matches the scoped launch") as failed:
+                social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(), deadline=2,
+                                       no_place=False, settle_seconds=1, notify=lambda _: None,
+                                       on_selected=selected.append, scoped=True, reusable=frozenset({20, 21, 22}))
+        self.assertNotIsInstance(failed.exception, social.PlacementPending)
+        self.assertEqual(selected, [20])
+        moved.assert_called_once()
+
     def test_capture_distinguishes_windows_background_minimized_and_stopped(self):
         self.shell["windows"] = [visible(), dict(visible("discord", 2), state="minimized")]
         with patch.object(social, "running_apps", return_value={"telegram"}):
