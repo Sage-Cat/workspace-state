@@ -135,7 +135,7 @@ def scoped_reusable_windows(app: App, existing: list[dict[str, Any]], workspace:
                          if window["workspace"] == workspace and window["id"] not in excluded
                          and not window.get("sticky"))
     if not reusable and existing:
-        raise CommandError(f"{app.label}: no independent launch is available while another window is open")
+        raise ProviderEffectNotStarted(f"{app.label}: no independent launch is available while another window is open")
     return reusable
 
 
@@ -651,7 +651,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         no_place: bool = False, workspace: str | None = None,
                         reporter: Reporter | None = None, timeout: float = 30,
                         workspace_switch: bool = False, excluded_windows: frozenset[int] = frozenset(),
-                        lifecycle: bool = False) -> int:
+                        lifecycle: bool = False, allow_discord_tray: bool = True) -> int:
     apps = configured_apps()
     app_by_id = {app.id: app for app in apps}
     progress_lock = threading.Lock()
@@ -878,7 +878,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         on_selected=selected_ids.append,
                         scoped=workspace_switch, reusable=reusable, launch_token=launch_token,
                         unmarked_ok=sole_launch, excluded_windows=excluded_windows if workspace_switch else frozenset(),
-                        allow_tray=len(targets) == 1,
+                        allow_tray=allow_discord_tray and len(targets) == 1,
                     )
                     claimed.add(window_id)
                     evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
@@ -902,7 +902,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             report("running", f"{app.label}: restored {len(targets)} window(s)" + (" (placement disabled)" if no_place else " on their saved workspace/display"), completed)
             return len(targets)
         except (CommandError, OSError, ValueError) as error:
-            if not isinstance(error, ProviderRestoreError):
+            if not isinstance(error, ProviderRestoreError) or isinstance(error, ProviderEffectNotStarted):
                 with progress_lock:
                     evidence_results.append(ProviderItemResult("social-apps", app.id,
                         PhaseEvidence(EvidenceState.UNKNOWN), PhaseEvidence(EvidenceState.SKIPPED),

@@ -404,9 +404,13 @@ def _native_receipt_window(receipt: dict, shell: dict, slot: dict) -> int | None
     return window["id"]
 
 
+def _known_boot_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def _other_boot(boot_id: str | None) -> bool:
     current = operations.boot_id()
-    return isinstance(boot_id, str) and bool(boot_id) and bool(current) and boot_id != current
+    return _known_boot_id(boot_id) and _known_boot_id(current) and boot_id != current
 
 
 def _original_close(receipt: dict, epoch: str | None, boot_id: str | None) -> dict:
@@ -414,8 +418,8 @@ def _original_close(receipt: dict, epoch: str | None, boot_id: str | None) -> di
     proof = receipt.get("original_close") if receipt.get("action") == "restore" else receipt
     if (isinstance(proof, dict) and proof.get("action") == "close" and proof.get("state") == "verified"
             and epoch and proof.get("epoch") == epoch
-            and isinstance(proof.get("boot_id"), str) and proof["boot_id"]
-            and (not boot_id or proof["boot_id"] == boot_id)):
+            and _known_boot_id(boot_id) and _known_boot_id(operations.boot_id())
+            and proof.get("boot_id") == boot_id):
         return {"original_close": {key: proof[key] for key in ("action", "state", "epoch", "boot_id")}}
     return {}
 
@@ -429,6 +433,8 @@ def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: s
     args = argparse.Namespace(category=_category(key), workspace=name, session=None, select=False,
                               dry_run=False, no_place=False, verify_codex=False, wait=45,
                               workspace_switch=True, lifecycle=True, switch_token=token,
+                              allow_discord_tray=(key != ("desktop app", "discord")
+                                                  or len(snapshot["social_apps"]["discord"]["windows"]) == 1),
                               excluded_windows=frozenset(excluded),
                               workspace_names=tuple(desktop.workspace_names(shell=shell)))
     counts = cli._restore(scoped, args)

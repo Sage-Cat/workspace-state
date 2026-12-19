@@ -130,8 +130,19 @@ def _require_owner(config: Configuration) -> None:
         raise StateError("restoration ownership is not exclusive: " + ", ".join(conflicts))
 
 
+def _known_boot_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _current_boot_id() -> str:
+    boot_id = operations.boot_id()
+    if not _known_boot_id(boot_id):
+        raise StateError("current boot identity is unavailable; lifecycle effects cannot be authorized")
+    return boot_id
+
+
 def _observed(shell: dict) -> dict:
-    return {"boot_id": operations.boot_id(), "epoch": shell.get("enable_epoch")}
+    return {"boot_id": _current_boot_id(), "epoch": shell.get("enable_epoch")}
 
 
 def _same_observation(state: dict, shell: dict) -> bool:
@@ -216,7 +227,7 @@ def _missing_slot_checkpoint_ids(state: dict, snapshot: dict, shell: dict) -> fr
 def _missing_slot_checkpoint_boot(state: dict) -> str:
     observation = state.get("checkpoint_observation")
     boot_id = observation.get("boot_id") if isinstance(observation, dict) else None
-    if not isinstance(boot_id, str) or not boot_id:
+    if not _known_boot_id(boot_id):
         raise StateError("missing-slot reconciliation has no verified original boot")
     return boot_id
 
@@ -452,7 +463,7 @@ class Controller:
         receipts = state["receipts"]
         observation = _observed(shell)
         old_effects = {key for key, receipt in receipts.items()
-                       if isinstance(receipt.get("boot_id"), str) and receipt["boot_id"]
+                       if _known_boot_id(receipt.get("boot_id"))
                        and receipt["boot_id"] != observation["boot_id"]}
         not_started = {key for key, receipt in receipts.items()
                        if receipt.get("action") == "restore" and receipt.get("state") == "not_started"}
@@ -474,7 +485,7 @@ class Controller:
             _missing_slot_checkpoint_ids(state, snapshot, shell)
         originals = transition.get("originals", {})
         if originals:
-            if not transition.get("boot_id"):
+            if not _known_boot_id(transition.get("boot_id")):
                 raise StateError("original window witnesses have no verified boot; review recovery before parking")
             if transition["boot_id"] != observation["boot_id"]:
                 originals = {}
@@ -550,7 +561,7 @@ class Controller:
                                                             state=state, shell=shell):
                 if not (accept_live_departure and _same_observation(state, shell)
                         and state.get("checkpoint_observation") == _observed(shell)
-                        and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == operations.boot_id()):
+                        and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == _current_boot_id()):
                     raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
                 # Explicit departure saves only the fully verified live
                 # windows. The older generation is pinned for manual recovery:
@@ -599,6 +610,7 @@ class Controller:
                   missing_slot_witnesses: frozenset[int] | None = None) -> dict:
         if state.get("migration_blocked"):
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
+        current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
         previous = state.get("transition") or {}
         if state["phase"] != "opening" and state["desired"] != "parked" and state["phase"] != "parking":
@@ -613,7 +625,7 @@ class Controller:
             # A failed reinsertion or restore must retain the same absence
             # proof for a later retry; an empty replacement slot alone is
             # not authority to duplicate windows moved to other workspaces.
-            if _missing_slot_checkpoint_boot(state) == operations.boot_id():
+            if _missing_slot_checkpoint_boot(state) == current_boot:
                 missing_slot_witnesses = _missing_slot_checkpoint_ids(state, snapshot, desktop.capture_shell())
             else:
                 previous = {key: value for key, value in previous.items() if key != "missing_slot_reconcile"}
