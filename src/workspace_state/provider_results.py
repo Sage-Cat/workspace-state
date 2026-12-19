@@ -109,6 +109,10 @@ class ProviderRestoreError(CommandError):
         self.results = tuple(results)
 
 
+class ProviderEffectNotStarted(ProviderRestoreError):
+    """A provider positively refused before making a desktop change."""
+
+
 class PlacementPending(CommandError):
     """An accepted compositor request still needs observation on a later retry."""
     def __init__(self, message: str, request_id: str | None = None):

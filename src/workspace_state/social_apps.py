@@ -19,7 +19,8 @@ from .desktop import (
 )
 from .concurrency import completed_jobs
 from .util import CommandError, launch_graphical_service, run, workspace_launch_matches, workspace_launch_unmarked
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount, ProviderRestoreError, placement_accepted, PlacementPending)
+from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
+                               ProviderRestoreError, ProviderEffectNotStarted, placement_accepted, PlacementPending)
 from .provider_results import waiting_only, placement_frame_matches as _placement_matches
 from .provider_results import native_handoff_token
 
@@ -373,7 +374,7 @@ def _wait_for_snap_refresh(snap: str, label: str, deadline: float, notify: Calla
         return False
     if already_started():
         return True
-    raise CommandError(f"{label}: snap refresh did not finish within the launch wait budget")
+    raise ProviderEffectNotStarted(f"{label}: snap refresh did not finish within the launch wait budget")
 
 
 def _refresh_interrupted_launch(snap: str, label: str, deadline: float, notify: Callable[[str], None],
@@ -441,6 +442,7 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                     launch_token: str | tuple[str, ...] | None = None,
                     unmarked_ok: bool = False,
                     excluded_windows: frozenset[int] = frozenset(),
+                    allow_tray: bool = True,
                     accept: Callable[[dict[str, Any]], bool] | None = None) -> int:
     """Follow a launcher's window replacement without extending its deadline.
 
@@ -488,7 +490,7 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
         if time.monotonic() >= deadline:
             break
         candidates = eligible_windows(shell)
-        if (scoped and app.id == "discord" and launch_token and not candidates
+        if (allow_tray and scoped and app.id == "discord" and launch_token and not candidates
                 and not tray_open_requested and time.monotonic() >= tray_check_at
                 and no_app_window(shell)):
             from . import discord_tray
@@ -648,7 +650,8 @@ def _place_social_window(app: App, window_id: int, target: dict[str, Any], activ
 def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False,
                         no_place: bool = False, workspace: str | None = None,
                         reporter: Reporter | None = None, timeout: float = 30,
-                        workspace_switch: bool = False, excluded_windows: frozenset[int] = frozenset()) -> int:
+                        workspace_switch: bool = False, excluded_windows: frozenset[int] = frozenset(),
+                        lifecycle: bool = False) -> int:
     apps = configured_apps()
     app_by_id = {app.id: app for app in apps}
     progress_lock = threading.Lock()
@@ -656,6 +659,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
     total = len(apps)
     evidence_results = []
     errors = {}
+    no_effect_errors = set()
 
     def report(state: str, message: str, current: int) -> None:
         with progress_lock:
@@ -706,11 +710,18 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             selected_ids: list[int] = []
             try:
                 if reuse is None and not notebook and same:
+                    if lifecycle and len(targets) == 1:
+                        raise ProviderEffectNotStarted(f"{app.label}: a Trilium without a saved notebook is already running")
                     report("running", f"{app.label}: window {index + 1}: a Trilium without a saved notebook is "
                            "already running; not launching another", completed)
                     continue
                 if reuse is None:
-                    command = [str(trilium_wrapper()), notebook] if notebook else ["/usr/bin/gtk-launch", desktop_id(app)]
+                    try:
+                        command = [str(trilium_wrapper()), notebook] if notebook else ["/usr/bin/gtk-launch", desktop_id(app)]
+                    except (CommandError, OSError, ValueError) as error:
+                        if lifecycle and len(targets) == 1:
+                            raise ProviderEffectNotStarted(str(error)) from error
+                        raise
                     token = uuid.uuid4().hex
                     # A running process of this notebook hands a second launch to itself and
                     # opens a window only when asked to.
@@ -734,6 +745,8 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                     PhaseEvidence(EvidenceState.SKIPPED, "App content recovery is owned by the application"),
                     PhaseEvidence(EvidenceState.SKIPPED if no_place else EvidenceState.VERIFIED),
                     reused=reuse is not None, native_window_id=window_id)
+            except ProviderEffectNotStarted:
+                raise
             except (CommandError, OSError, ValueError) as error:
                 claimed.update(selected_ids)
                 item_errors.append(f"window {index + 1}: {error}")
@@ -786,7 +799,10 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             snap_started = None
             snap = None
             if launched:
-                launcher = desktop_id(app)
+                try:
+                    launcher = desktop_id(app)
+                except CommandError as error:
+                    raise ProviderEffectNotStarted(str(error)) from error
                 snap = _snap_name(launcher)
                 if snap is not None:
                     started = time.monotonic()
@@ -812,7 +828,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         lambda message: report("running", message, completed), snap_started,
                     )
                     if launched and time.monotonic() >= deadline:
-                        raise CommandError(f"{app.label}: restoration deadline elapsed before launch")
+                        raise ProviderEffectNotStarted(f"{app.label}: restoration deadline elapsed before launch")
             if launched:
                 # An app-wide expectation would move a sibling window before
                 # the restore loop could identify the saved one.
@@ -826,7 +842,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                 launch_token = uuid.uuid4().hex if workspace_switch else None
                 sole_launch = workspace_switch and not existing
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise CommandError(f"{app.label}: restoration deadline elapsed before launch")
+                    raise ProviderEffectNotStarted(f"{app.label}: restoration deadline elapsed before launch")
                 launch_options = {"workspace_launch": launch_token} if launch_token else {}
                 launch_graphical_service(["/usr/bin/gtk-launch", launcher], f"social-{app.id}", **launch_options)
                 report("running", f"{app.label}: launched; waiting for its window", completed)
@@ -862,6 +878,7 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
                         on_selected=selected_ids.append,
                         scoped=workspace_switch, reusable=reusable, launch_token=launch_token,
                         unmarked_ok=sole_launch, excluded_windows=excluded_windows if workspace_switch else frozenset(),
+                        allow_tray=len(targets) == 1,
                     )
                     claimed.add(window_id)
                     evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
@@ -904,12 +921,19 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             current = completed
         if error:
             errors[name] = f"{app_by_id[name].label}: {error}"
+            if isinstance(error, ProviderEffectNotStarted):
+                no_effect_errors.add(name)
         else:
             restored += int(result or 0)
         report("running", f"{app_by_id[name].label}: completed", current)
     if errors:
         message = "; ".join(errors[identifier] for identifier in (*app_by_id, *missing) if identifier in errors)
         report("waiting" if waiting_only(evidence_results) else "failed", message, total)
+        if (workspace_switch and not restored and len(errors) == 1
+                and set(errors) == no_effect_errors
+                and sum(1 for record in records.values() if record["mode"] == "windowed"
+                        for item in record["windows"] if not workspace or item["workspace_name"] == workspace) == 1):
+            raise ProviderEffectNotStarted(message, evidence_results)
         raise ProviderRestoreError(message, evidence_results)
     verb = "Would restore" if dry_run else "Restored"
     report("ready" if restored else "skipped", f"{verb} {restored} social app window(s); background/stopped apps were not launched", total)

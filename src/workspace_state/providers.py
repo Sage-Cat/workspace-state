@@ -35,7 +35,8 @@ def _capture_social(shell, exact_ids, scoped_ids):
 def _restore_social(snapshot, args, reporter, switch_options):
     return social_apps.restore_social_apps(
         snapshot.get("social_apps"), dry_run=args.dry_run,
-        no_place=args.no_place, workspace=args.workspace, reporter=reporter, **switch_options)
+        no_place=args.no_place, workspace=args.workspace, reporter=reporter, **switch_options,
+        **({"lifecycle": True} if getattr(args, "lifecycle", False) else {}))
 
 
 def _capture_file_manager(shell, exact_ids, scoped_ids):

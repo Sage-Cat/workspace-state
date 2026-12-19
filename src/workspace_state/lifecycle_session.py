@@ -13,7 +13,7 @@ from contextlib import nullcontext
 
 from . import browser, cli, desktop, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
-from .provider_results import EvidenceState, ProviderRestoreError, placement_frame_matches
+from .provider_results import EvidenceState, ProviderEffectNotStarted, ProviderRestoreError, placement_frame_matches
 from .util import CommandError
 
 Record = Callable[[str, dict], None]
@@ -404,6 +404,22 @@ def _native_receipt_window(receipt: dict, shell: dict, slot: dict) -> int | None
     return window["id"]
 
 
+def _other_boot(boot_id: str | None) -> bool:
+    current = operations.boot_id()
+    return isinstance(boot_id, str) and bool(boot_id) and bool(current) and boot_id != current
+
+
+def _original_close(receipt: dict, epoch: str | None, boot_id: str | None) -> dict:
+    """Retain the exact close proof when a later restore replaces its receipt."""
+    proof = receipt.get("original_close") if receipt.get("action") == "restore" else receipt
+    if (isinstance(proof, dict) and proof.get("action") == "close" and proof.get("state") == "verified"
+            and epoch and proof.get("epoch") == epoch
+            and isinstance(proof.get("boot_id"), str) and proof["boot_id"]
+            and (not boot_id or proof["boot_id"] == boot_id)):
+        return {"original_close": {key: proof[key] for key in ("action", "state", "epoch", "boot_id")}}
+    return {}
+
+
 def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: str,
                   shell: dict, excluded: set[int], before_effect: Callable[[], None]) -> list:
     if key[0] == "kitty-dashboard":
@@ -514,12 +530,14 @@ def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict) -> int | N
 
 
 def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict | None = None,
-                      epoch: str | None = None, receipts: dict | None = None, trusted_tmux: dict | None = None,
+                      epoch: str | None = None, original_boot_id: str | None = None,
+                      receipts: dict | None = None, trusted_tmux: dict | None = None,
                       before_effect: Callable[[], None], record: Record) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
-    Never launch again after an uncertain same-epoch attempt. Observe existing
-    content first, and leave missing or ambiguous evidence for explicit repair.
+    Never launch again after an uncertain attempt in the same or an unknown
+    boot. Observe existing content first, and leave missing or ambiguous
+    evidence for explicit repair.
     """
     snapshot = _identify(migrate(snapshot))
     storage.validate(snapshot)
@@ -552,9 +570,10 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
             provider=key[0], shell=shell, saved_monitors=snapshot.get("desktop", {}).get("monitors", []))
         receipt = receipts.get(item_id, {})
+        original = originals.get(str(item["_native_id"]))
+        close_proof = _original_close(receipt, epoch, original_boot_id) if original is not None else {}
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
-        if preferred is None and epoch == shell["enable_epoch"] and str(item["_native_id"]) in originals:
-            original = originals[str(item["_native_id"])]
+        if preferred is None and epoch == shell["enable_epoch"] and original is not None:
             window = switch._everything(shell).get(item["_native_id"])
             if window is not None:
                 if (window["pid"] != original.get("pid") or window["workspace"] != slot["index"]):
@@ -584,9 +603,13 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                            for saved, saved_key, _ in targets)
                    for row, observed_key, _ in items if row["_native_id"] not in claimed):
                 raise CommandError("Workspace contains a window not accounted for by its recipe")
-            if receipt.get("action") == "restore" and (receipt.get("epoch") == shell["enable_epoch"]
-                    or receipt.get("boot_id") == operations.boot_id()):
+            if (receipt.get("action") == "restore" and receipt.get("state") != "not_started"
+                    and (receipt.get("epoch") == shell["enable_epoch"] or not _other_boot(receipt.get("boot_id")))):
                 raise CommandError("Previous restore attempt is unresolved; no duplicate window was launched")
+            if (original is not None and epoch != shell["enable_epoch"]
+                    and not _other_boot(original_boot_id) and not close_proof):
+                raise CommandError("Original window has no verified close in its previous compositor epoch; "
+                                   "no duplicate window was launched")
             if key[0] == "desktop app":
                 # These read-only provider preconditions can establish that
                 # no launch is possible before publishing an effect receipt.
@@ -595,16 +618,28 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 app = next((app for app in cli.configured_apps() if app.id == key[1]), None)
                 if app is None:
                     raise CommandError(f"{key[1]}: saved desktop app is not configured")
-                if not app.independent_windows:
-                    existing = social_apps.matching_windows(app, shell)
+                existing = social_apps.matching_windows(app, shell)
+                if app.independent_windows:
+                    if not item.get("trilium_dir"):
+                        if any(social_apps.trilium_notebook(window.get("pid")) is None for window in existing):
+                            raise CommandError(f"{app.label}: a Trilium without a saved notebook is already running")
+                        social_apps.desktop_id(app)
+                else:
                     reusable = social_apps.scoped_reusable_windows(app, existing, target["workspace"],
                                                                    frozenset(claimed))
                     if not reusable:
                         social_apps.desktop_id(app)
             before_effect()
-            record(item_id, _receipt("restore", "requested", shell["enable_epoch"]))
+            record(item_id, _receipt("restore", "requested", shell["enable_epoch"], **close_proof))
+            # A refusal after journaling but before the provider is still an
+            # observed no-effect outcome. A crash before this write would
+            # leave requested in place and continue to fence replay.
             try:
                 before_effect()
+            except (OSError, RuntimeError, ValueError) as error:
+                record(item_id, _receipt("restore", "not_started", restored_epoch, detail=str(error), **close_proof))
+                raise
+            try:
                 with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
                     evidence = _restore_item(snapshot, name, item, key, token=token,
                                              shell=shell, excluded=claimed, before_effect=before_effect)
@@ -632,7 +667,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     trusted_identity = identity
                 _verify_item(snapshot, live, shell, item, key, target, current)
             except (OSError, RuntimeError, ValueError) as error:
-                failure = _receipt("restore", "failed", restored_epoch, detail=str(error))
+                state = "not_started" if isinstance(error, ProviderEffectNotStarted) else "failed"
+                failure = _receipt("restore", state, restored_epoch, detail=str(error), **close_proof)
                 if isinstance(error, ProviderRestoreError):
                     failure["evidence"] = [result.to_dict() for result in error.results]
                 record(item_id, failure)
@@ -642,7 +678,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         claimed.add(wid)
         witness = _window_witness(_by_id(shell, wid))
         assignments[item_id] = witness
-        verified = _receipt("restore", "verified", shell["enable_epoch"], witness=witness)
+        verified = _receipt("restore", "verified", shell["enable_epoch"], witness=witness, **close_proof)
         if evidence is not None:
             verified["evidence"] = evidence[0].to_dict()
         if key[0] == "terminal":
