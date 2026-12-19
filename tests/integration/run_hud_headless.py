@@ -305,12 +305,10 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert [row['id'] for row in view['rows']] == ['alpha', 'bravo', 'charlie'], view
     assert all([choice['label'] for choice in row['choices']] == ['Active', 'Background', 'Parked']
                for row in view['rows']), view
-    assert any('Desired: Active · Observed: Active' in label['label'] for label in view['rows'][0]['labels']), view
-    assert any('Owned units: 1 running' in label['label'] for label in view['rows'][0]['labels']), view
-    assert any('Desired: Parked · Observed: Partial · Parking' in label['label'] for label in view['rows'][2]['labels']), view
-    assert any('Synthetic pending window' in label['label'] for label in view['rows'][2]['labels']), view
+    assert all([label['label'] for label in row['labels']] == [row['name']]
+               for row in view['rows']), view
     assert not view['apply']['reactive'] and commands() == [['lifecycle', 'list', '--json']], view
-    record('native-lifecycle-manage-renders-three-states-and-verified-observation', ready)
+    record('native-lifecycle-manage-renders-names-and-three-states', ready)
 
     assert all(row['slider']['mapped'] and row['slider']['allocated'] and row['slider']['reactive']
                for row in view['rows']), view
@@ -366,6 +364,8 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert all(not choice['reactive'] for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
     assert all(not row['slider']['visible'] and not row['slider']['reactive'] and not choice['mapped']
                for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
+    assert all([label['label'] for label in row['labels'] if label['mapped']] == [row['name']]
+               for row in profile['workspaceManage']['rows']), profile
     assert commands() == [['lifecycle', 'list', '--json']], profile
     record('native-workspace-profile-hides-slider-and-label-controls', profile)
     control('workspace-click', control='apply')
@@ -392,13 +392,12 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     control('workspace-manage')
     reopened = until(lambda state: reported(state) and selected(state, 'alpha', 'parked')
                      and all(choice['mapped'] for choice in state['workspaceManage']['rows'][0]['choices']))
-    assert any('Desired: Parked · Observed: Parked' in label['label']
-               for label in reopened['workspaceManage']['rows'][0]['labels']), reopened
+    assert [label['label'] for label in reopened['workspaceManage']['rows'][0]['labels']] == ['Alpha'], reopened
     control('workspace-click', control='choice', id='alpha', target='active')
     until(lambda state: selected(state, 'alpha', 'active') and state['workspaceManage']['apply']['reactive'])
     control('workspace-click', control='apply')
     partial = until(lambda state: reported(state) and 'incomplete' in state['workspaceManage']['message'])
-    assert any('Observed: Partial · Opening' in label['label'] for label in partial['workspaceManage']['rows'][0]['labels']), partial
+    assert [label['label'] for label in partial['workspaceManage']['rows'][0]['labels']] == ['Alpha'], partial
     assert commands().count(['lifecycle', 'set', 'alpha', 'active']) == 1, commands()
     assert not any(argv[0] == 'workspace' for argv in commands()), commands()
     record('native-partial-lifecycle-transition-retains-manage-without-legacy-fallback', partial)
