@@ -778,6 +778,9 @@ class GnomeSessionClient:
         except (GLib.Error, TypeError, ValueError):
             return DEFAULT_INHIBIT_DELAY_SECONDS
 
+    def _final_save_command(self) -> list[str]:
+        return [str(self.bin_dir / "wsctl"), "save", "--auto", "--final"]
+
     def _start_final_save(self, trigger: str) -> None:
         """Start the one bounded final save of this shutdown attempt."""
         if self._final_started:
@@ -795,7 +798,7 @@ class GnomeSessionClient:
         )
         try:
             process = subprocess.Popen(
-                [str(self.bin_dir / "wsctl"), "save", "--auto", "--final"],
+                self._final_save_command(),
                 start_new_session=True,
                 # The final save is its own operation, not part of the login.
                 env={name: value for name, value in os.environ.items()

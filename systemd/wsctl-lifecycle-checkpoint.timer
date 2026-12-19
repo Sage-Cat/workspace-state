@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodically checkpoint enabled workspaces during the graphical session
+DefaultDependencies=no
+PartOf=graphical-session.target
+Requisite=graphical-session.target
+After=graphical-session.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+Unit=wsctl-lifecycle-checkpoint.service

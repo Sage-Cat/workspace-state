@@ -1,0 +1,19 @@
+[Unit]
+Description=Checkpoint enabled workspace recipes independently
+DefaultDependencies=no
+Requisite=graphical-session.target
+After=graphical-session.target
+PartOf=graphical-session.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecCondition=%h/.local/bin/wsctl-python workspace_state.lifecycle_shutdown --check
+ExecStart=%h/.local/bin/wsctl lifecycle checkpoint --auto
+TimeoutStartSec=3min
+UMask=0077
+Nice=10
+CPUWeight=20
+NoNewPrivileges=yes
+Environment=PYTHONUNBUFFERED=1
