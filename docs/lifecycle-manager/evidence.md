@@ -19,6 +19,11 @@ The extended native GNOME fixture also verified the lifecycle's permanent slot l
   a repeated checkpoint and park, and exact-once reconciliation. The placement
   suite passed six cases. The Login HUD suite passed 22 cases, with a gated
   asynchronous profile command and a measured D-Bus response during the wait.
+- The extended switch suite passed 13 cases with compact mode. It verified
+  physical removal and reinsertion of the middle GNOME slot, preserved the
+  neighboring window identities and tmux pane, and restored Calculator on
+  its saved monitor without duplication. Eleven isolated compact-controller
+  tests cover retry, missing slots, login recovery and disjoint profiles.
 - The native adapter fixture passed three cases on three virtual displays.
   Actual VSCodium refused dirty work, cold-restored a saved project and text
   editor, and verified placement. Actual Kitty with a synthetic Agent Deck

@@ -8,7 +8,7 @@ The existing wsctl has mature application-specific recipes, `workspace_switch.py
 
 | Layer | Owner | Contract |
 |---|---|---|
-| Workspace | Activity Workspaces and GNOME WinCtl | Stable configured ID → unique slot name mapping, slots never deleted by lifecycle; GNOME indices/epochs are runtime witnesses. WinCtl owns placement and observes exact window identity, physical monitor intent, and deferred results. |
+| Workspace | GNOME WinCtl, optionally Activity Workspaces with permanent slots | Stable configured ID → unique slot name mapping. Optional compact mode removes verified parked slots and recreates them in canonical order with Activity Workspaces disabled. WinCtl owns placement and observes exact window identity, physical monitor intent, and deferred results. |
 | Session | wsctl lifecycle coordinator | One desired state and one set of recipes per ID, one coordinated checkpoint/restore mechanism; native providers own content when possible. Serialize shared desktop/provider mutations while isolating failures in per-workspace state. |
 | Runtime | systemd user manager + wsctl controller | Launch expressly configured programs in dedicated transient units under a per-workspace slice. Store invocation/boot/unit/control-group receipt. Default all existing/unverified programs to shared. Report measured state, no heuristic kill or arbitrary saved command execution. |
 
@@ -17,7 +17,7 @@ One restoration owner per category: wsctl coordinates Chrome companion (Chrome o
 ```mermaid
 flowchart TD
     HUD[Login HUD / CLI] --> Controller[wsctl lifecycle]
-    Activities[Activity Workspaces] --> Slots[Permanent GNOME slots]
+    Activities[Activity Workspaces] -->|Permanent mode only| Slots[Static GNOME slots]
     Controller --> Slots
     Controller --> Store[(Per-workspace intent and checkpoints)]
     Controller --> Session[Scoped native application providers]
@@ -34,6 +34,13 @@ one output disappears. Scoped providers carry that topology through their
 restoration calls and pin the verified connected output for the native placement
 request. A missing physical output pauses activation until reconnection or
 explicit repair.
+
+In compact mode, the coordinator commits the per-workspace parked state before
+WinCtl removes its empty slot. Restoration commits opening intent before
+inserting the slot in configured order. Native witnesses are verified against
+the unique workspace name and current window identity, while GNOME's indices
+can shift when an earlier slot changes. A failed topology edit leaves the
+checkpoint and desired intent available for retry.
 
 ## State and transitions
 

@@ -10,7 +10,7 @@ Manage persistent GNOME Wayland workspaces independently. Restore application co
 
 ## Acceptance criteria
 
-1. Stable workspace IDs and permanent slots, explicit desired and observed `active`, `background`, `parked` states, and transitional/partial status with retry/rollback.
+1. Stable workspace IDs, permanent slots by default and optional physical removal of verified parked slots, explicit desired and observed `active`, `background`, `parked` states, and transitional/partial status with retry/rollback.
 2. Atomic, private independently recoverable workspace checkpoints, last-good fallback, versioned schema and non-destructive migration from valid legacy captures. A corrupt/incomplete capture cannot overwrite a good recipe or authorize a close. Parked recipes are excluded from normal login, restoration and checkpointing even during interrupted transitions. No unrelated workspace loses state when one provider fails.
 3. An explicit profile operation selects a validated complete mapping of IDs to states. Applying and reapplying it is safe; a partial result identifies remaining work. Operations coordinate with login and capture, reject conflicting operations, and preserve state across worker termination.
 4. Close only exactly identified recoverable windows with verified clean state. Never automatically stop shared, ambiguous, critical or active task processes. Verify exclusively controlled resources before and after stopping; report surviving/unmanaged resources and the limits of measurement. Do not infer ownership from a GNOME index, process name, PID alone, or window disappearance.

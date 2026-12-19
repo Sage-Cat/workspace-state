@@ -15,8 +15,9 @@ Native HUD screenshot with example data. [More screenshots](docs/visual-guide.md
 
 ## Workspace Lifecycle Manager
 
-The opt-in lifecycle mode keeps permanent GNOME workspace slots and independent
-workspace checkpoints. It supports Active, Background and Parked states,
+The opt-in lifecycle mode keeps stable workspace identities and independent
+workspace checkpoints. It supports permanent slots or removing verified parked
+slots from GNOME, Active, Background and Parked states,
 profiles, explicit resource ownership, and a Login HUD management panel.
 Providers verify content and window placement before reporting success. Shared
 processes and applications with unverified or unsaved work require manual

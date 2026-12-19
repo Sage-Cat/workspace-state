@@ -7,7 +7,7 @@ graphical session are separate operations.
 
 ## Ownership agreement
 
-A workspace ID permanently identifies one explicitly named static GNOME slot.
+A workspace ID permanently identifies an explicitly named static GNOME workspace. In optional compact mode, its physical slot exists when active or in the background and can be removed after verified parking.
 Activity Workspaces provides navigation and GNOME WinCtl provides native
 observations and placement. The lifecycle controller chooses which workspace
 recipes may restore. In lifecycle mode it must be the only restoration
