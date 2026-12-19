@@ -449,7 +449,17 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                 detail = "more than one Steam window matches the saved frame"
             candidates = matches if len(matches) == 1 else []
         elif scoped and not steam and not app.independent_windows and len(candidates) > 1:
-            raise CommandError(f"{app.label}: more than one window matches the scoped launch")
+            # An updater and its main window can briefly coexist after the
+            # same launch. Wait within the original deadline without choosing
+            # either; ambiguity interrupts the continuous verification period.
+            detail = "more than one window matches the scoped launch"
+            stable_since = None
+            if window_id is not None and all(item["id"] != window_id for item in candidates):
+                window_id = None
+                pending = False
+                last_move = float("-inf")
+            time.sleep(.2)
+            continue
         window = next((item for item in candidates if item["id"] == window_id), None)
         if window is None:
             pending = False
