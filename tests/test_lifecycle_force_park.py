@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import copy
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+from workspace_state import lifecycle_force_park as park
+from workspace_state.util import CommandError
+
+
+def window(wid, *, pid=None, workspace=0, sticky=False, parent=None, client="wayland", **extra):
+    return {"id": wid, "pid": pid or wid + 100, "workspace": workspace, "sticky": sticky,
+            "transient_for": parent, "client_type": client, **extra}
+
+
+class ForcedParkingTests(unittest.TestCase):
+    def setUp(self):
+        self.boot = self.enterContext(patch.object(park.operations, "boot_id", return_value="fixture-boot"))
+        self.shell = {"available": True, "enable_epoch": "fixture-epoch", "capabilities": ["close_window"],
+                      "dynamic_workspaces": False, "screen_unavailable": False,
+                      "workspaces": [{"index": 0, "name": "Alpha", "named": True, "blockers": [], "blocking_windows": 0},
+                                     {"index": 1, "name": "Bravo", "named": True, "blockers": [], "blocking_windows": 0}],
+                      "windows": [], "other_windows": []}
+        self.enterContext(patch.object(park.desktop, "capture_shell", side_effect=lambda: copy.deepcopy(self.shell)))
+        self.close_native = self.enterContext(patch.object(park.desktop, "close_window", side_effect=self.remove))
+        self.prepare_scope = self.enterContext(patch.object(park.lifecycle_force, "prepare_scope",
+                                                           side_effect=CommandError("no exclusive scope")))
+        self.force = self.enterContext(patch.object(park.lifecycle_force, "force_close"))
+        self.empty = self.enterContext(patch.object(park.lifecycle_force, "require_empty"))
+        self.before = Mock()
+        self.receipts = {}
+        self.group = f"/user.slice/user@{os.getuid()}.service/app.slice/app-fixture.scope"
+        self.clock = 0
+        self.enterContext(patch.object(park, "time", Mock(monotonic=self.monotonic)))
+
+    def monotonic(self):
+        self.clock += park.switch.CLOSE_WAIT_SECONDS + 1
+        return self.clock
+
+    def proof(self, *pids):
+        return {"group": self.group, "boot_id": "fixture-boot",
+                "members": {str(pid): {"started": 1, "executable": [1, pid], "uid": os.getuid(),
+                                        "group": self.group, "target": "/synthetic/application"}
+                            for pid in pids}}
+
+    def remove(self, wid, **kwargs):
+        self.shell["windows"] = [w for w in self.shell["windows"] if w["id"] != wid]
+        self.shell["other_windows"] = [w for w in self.shell["other_windows"] if w["id"] != wid]
+        slot = self.shell["workspaces"][0]
+        slot["blockers"] = [item for item in slot["blockers"] if item != wid]
+        slot["blocking_windows"] = len(slot["blockers"])
+
+    def record(self, key, receipt):
+        self.receipts[key] = receipt
+
+    def park(self, entry=None):
+        park.close(entry or park.prepare("Alpha", "fixture-token"), before_effect=self.before,
+                   record=self.record, receipts=self.receipts)
+
+    def dialog(self, wid, parent):
+        self.shell["other_windows"].append(window(wid, pid=parent + 100, parent=parent, type="modal_dialog"))
+        slot = self.shell["workspaces"][0]
+        slot["blockers"].append(wid)
+        slot["blocking_windows"] += 1
+
+    def test_unknown_window_can_close_without_a_recovery_provider(self):
+        self.shell["windows"] = [window(1), window(2, workspace=1)]
+        self.park()
+        self.assertEqual(self.shell["windows"], [window(2, workspace=1)])
+        self.force.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+
+    def test_refused_native_close_escalates_exact_target_after_scope_receipt(self):
+        self.shell["windows"] = [window(1), window(2, workspace=1)]
+        proof = self.proof(101)
+        self.prepare_scope.side_effect = None
+        self.prepare_scope.return_value = proof
+        self.close_native.side_effect = CommandError("GNOME refused to close")
+
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope):
+            self.assertEqual(witness["id"], 1)
+            self.assertEqual(prepared_scope, proof)
+            self.assertEqual(self.receipts["forced-window-1"]["method"], "scope-close")
+            self.assertEqual(inventory()["windows"], self.shell["windows"])
+            record_scope(proof)
+            self.assertEqual(self.receipts["forced-window-1"]["method"], "scope-sigkill")
+            before_effect()
+            self.remove(1)
+
+        self.force.side_effect = force
+        self.park()
+        self.force.assert_called_once()
+        self.assertEqual(self.shell["windows"], [window(2, workspace=1)])
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+
+    def test_shared_wayland_client_can_close_only_its_target_window(self):
+        self.shell["windows"] = [window(1, pid=500), window(2, pid=500, workspace=1)]
+        self.park()
+        self.assertEqual(self.shell["windows"], [window(2, pid=500, workspace=1)])
+        self.force.assert_not_called()
+
+    def test_shared_x11_pid_is_never_closed_or_killed_other_targets_still_close(self):
+        self.shell["windows"] = [window(1, pid=500, client="x11"), window(2, pid=500, workspace=1), window(3)]
+        with self.assertRaisesRegex(CommandError, "shares its client"):
+            self.park()
+        self.close_native.assert_called_once()
+        self.assertEqual(self.close_native.call_args.args, (3,))
+        self.force.assert_not_called()
+        self.assertEqual(self.shell["windows"], [window(1, pid=500, client="x11"), window(2, pid=500, workspace=1)])
+
+    def test_descendant_on_other_workspace_blocks_even_if_target_is_a_transient(self):
+        self.shell["windows"] = [window(1, parent=2), window(2, workspace=1), window(3, workspace=1, parent=1)]
+        with self.assertRaisesRegex(CommandError, "transient on another workspace"):
+            self.park()
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()
+
+    def test_save_dialog_opened_during_native_close_can_be_force_closed_with_its_root(self):
+        self.shell["windows"] = [window(1), window(2, workspace=1)]
+        self.close_native.side_effect = lambda *args, **kwargs: self.dialog(10, 1)
+        proof = self.proof(101)
+
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope):
+            self.assertEqual(inventory()["other_windows"][0]["transient_for"], 1)
+            record_scope(proof)
+            self.remove(1)
+            self.remove(10)
+
+        self.force.side_effect = force
+        self.park()
+        self.force.assert_called_once()
+        self.assertEqual(self.shell["windows"], [window(2, workspace=1)])
+        self.assertEqual(self.shell["other_windows"], [])
+
+    def test_new_unrelated_window_refuses_escalation(self):
+        self.shell["windows"] = [window(1)]
+        self.close_native.side_effect = lambda *args, **kwargs: self.shell["windows"].append(window(2))
+        with self.assertRaisesRegex(CommandError, "unassociated"):
+            self.park()
+        self.force.assert_not_called()
+
+    def test_prepared_scope_tray_cleanup_waits_for_all_target_windows_and_runs_once(self):
+        self.shell["windows"] = [window(1, pid=500), window(2, pid=500), window(3, workspace=1)]
+        proof = self.proof(500)
+        self.prepare_scope.side_effect = None
+        self.prepare_scope.return_value = proof
+        self.empty.side_effect = [CommandError("scope populated"), None]
+
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope):
+            self.assertEqual(self.close_native.call_count, 2)
+            self.assertEqual(inventory()["windows"], [window(3, workspace=1)])
+            self.assertEqual(prepared_scope, proof)
+            record_scope(proof)
+
+        self.force.side_effect = force
+        self.park()
+        self.force.assert_called_once()
+        self.assertEqual(self.receipts["forced-window-2"]["method"], "scope-sigkill")
+        self.assertTrue(all(receipt["state"] == "verified" for receipt in self.receipts.values()))
+
+    def test_interrupted_escalation_with_absent_window_does_not_send_another_signal(self):
+        self.shell["windows"] = [window(1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.remove(1)
+        proof = self.proof(101)
+        self.receipts["forced-window-1"] = {"action": "close", "state": "failed", "epoch": "fixture-epoch",
+                                            "boot_id": "fixture-boot", "method": "scope-sigkill", "force_scope": proof,
+                                            "witness": {"id": 1, "pid": 101, "workspace": 0}}
+        self.empty.side_effect = CommandError("scope populated")
+        with self.assertRaisesRegex(CommandError, "scope populated"):
+            self.park(entry)
+        self.force.assert_not_called()
+        self.close_native.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "failed")
+        self.empty.side_effect = None
+        self.park(entry)
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+
+    def test_original_moved_or_same_boot_epoch_changed_refuses_every_effect(self):
+        self.shell["windows"] = [window(1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.shell["windows"][0]["workspace"] = 1
+        with self.assertRaisesRegex(CommandError, "moved"):
+            self.park(entry)
+        self.shell["windows"] = []
+        self.shell["enable_epoch"] = "new-epoch"
+        with self.assertRaisesRegex(CommandError, "epoch or boot changed"):
+            self.park(entry)
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()

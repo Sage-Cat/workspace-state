@@ -29,8 +29,8 @@ def native(wid, space=0, *, pid=None, app="nemo"):
 def shell(*windows, epoch="current"):
     return {"available": True, "enable_epoch": epoch, "capabilities": ["close_window"],
             "dynamic_workspaces": False, "screen_unavailable": False, "monitors": [MONITOR],
-            "workspaces": [{"index": index, "name": name, "named": True, "blocking_windows": 0}
-                           for index, name in enumerate(NAMES)], "windows": list(windows)}
+            "workspaces": [{"index": index, "name": name, "named": True, "blocking_windows": 0, "blockers": []}
+                           for index, name in enumerate(NAMES)], "windows": list(windows), "other_windows": []}
 
 
 def recipe(*windows, names=NAMES):
@@ -52,6 +52,12 @@ def good_evidence(wid):
                                               native_window_id=wid)])
 
 
+def force_scope(group):
+    return {"group": group, "boot_id": "fixture-boot", "members": {
+        "1200": {"started": 1, "executable": [1, 2], "uid": os.getuid(), "group": group,
+                 "target": "/usr/bin/example"}}}
+
+
 class LifecycleSessionTests(unittest.TestCase):
     def setUp(self):
         self.state = shell()
@@ -62,6 +68,8 @@ class LifecycleSessionTests(unittest.TestCase):
         self.close = self.enterContext(patch.object(desktop, "close_window", side_effect=self.close_live))
         self.enterContext(patch.object(switch, "_verify_close_recipes"))
         self.enterContext(patch("workspace_state.file_manager.verify_switch_close"))
+        self.enterContext(patch.object(session.lifecycle_force, "prepare_scope", side_effect=CommandError("synthetic scope")))
+        self.enterContext(patch.object(session.lifecycle_force, "force_close", side_effect=CommandError("synthetic scope")))
         self.apps = self.enterContext(patch.object(cli, "configured_apps", return_value=[]))
         self.before = Mock()
 
@@ -559,8 +567,8 @@ class LifecycleSessionTests(unittest.TestCase):
         entry = session.prepare_park("Alpha", "token", close_safe_apps=["viber"])
         self.close.side_effect = lambda *args, **kwargs: None
         with patch.object(session.time, "monotonic", side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]), \
-                patch.object(session.lifecycle_viber, "force_close", side_effect=CommandError("unverified Viber scope")):
-            with self.assertRaisesRegex(CommandError, "unverified Viber scope"):
+                patch.object(session.lifecycle_force, "force_close", side_effect=CommandError("unverified application scope")):
+            with self.assertRaisesRegex(CommandError, "unverified application scope"):
                 session.close_workspace(entry, before_effect=self.before, record=self.record,
                                         close_safe_apps=["viber"])
         self.assertEqual(self.receipts["window-1"]["state"], "failed")
@@ -629,15 +637,14 @@ class LifecycleSessionTests(unittest.TestCase):
         controller, store, alpha, _ = self.parked_social_app("viber", park=False)
         self.close.side_effect = lambda *args, **kwargs: None
 
-        scope = {"group": f"/user.slice/user@{os.getuid()}.service/app.slice/snap.viber.viber-aaa.scope",
-                 "boot_id": "fixture-boot"}
+        scope = force_scope(f"/user.slice/user@{os.getuid()}.service/app.slice/snap.viber.viber-aaa.scope")
 
-        def force(witness, *, inventory, before_effect, record_scope):
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope=None):
             record_scope(scope)
             state = store.read(alpha)
             self.assertEqual(state["phase"], "parking")
-            self.assertEqual(state["receipts"]["window-1"]["method"], "viber-sigkill")
-            self.assertEqual(state["receipts"]["window-1"]["viber_scope"], scope)
+            self.assertEqual(state["receipts"]["window-1"]["method"], "scope-sigkill")
+            self.assertEqual(state["receipts"]["window-1"]["force_scope"], scope)
             self.assertEqual(switch._native_ids(store.recipe(alpha, state)), [12])
             self.close.assert_called_once()
             self.assertEqual(inventory()["windows"][0]["id"], 12)
@@ -645,40 +652,40 @@ class LifecycleSessionTests(unittest.TestCase):
             self.close_live(witness["id"])
 
         with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1, 10]))), \
-                patch.object(session.lifecycle_viber, "force_close", side_effect=force) as escalation, \
-                patch.object(session.lifecycle_viber, "require_empty"):
+                patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
+                patch.object(session.lifecycle_force, "require_empty"):
             state = controller.set("alpha", "parked")
         escalation.assert_called_once()
         self.assertEqual(state["observed"], "parked")
-        self.assertEqual(state["receipts"]["window-1"]["method"], "viber-sigkill")
+        self.assertEqual(state["receipts"]["window-1"]["method"], "scope-sigkill")
         self.assertEqual(state["receipts"]["window-1"]["state"], "verified")
 
     def test_viber_absent_after_interrupted_escalation_still_requires_empty_scope_on_retry(self):
         controller, store, alpha, _ = self.parked_social_app("viber", park=False)
         self.close.side_effect = lambda *args, **kwargs: None
         group = f"/user.slice/user@{os.getuid()}.service/app.slice/snap.viber.viber-aaa.scope"
-        scope = {"group": group, "boot_id": "fixture-boot"}
+        scope = force_scope(group)
         root = Path(self.enterContext(TemporaryDirectory()))
         directory = root / group.lstrip("/")
         directory.mkdir(parents=True)
         (directory / "cgroup.events").write_text("populated 1\n")
 
-        def force(witness, *, inventory, before_effect, record_scope):
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope=None):
             record_scope(scope)
             before_effect()
             self.close_live(witness["id"])
             raise CommandError("Viber scope did not become empty after escalation")
 
         with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]))), \
-                patch.object(session.lifecycle_viber, "force_close", side_effect=force) as escalation, \
-                patch.object(session.lifecycle_viber, "_CGROUP_ROOT", root):
-            with self.assertRaisesRegex(CommandError, "did not become empty"):
+                patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
+                patch.object(session.lifecycle_force, "_CGROUP_ROOT", root):
+            with self.assertRaisesRegex(CommandError, "still populated"):
                 controller.set("alpha", "parked")
             failed = store.read(alpha)
             receipt = failed["receipts"]["window-1"]
             self.assertEqual(receipt["state"], "failed")
-            self.assertEqual(receipt["viber_scope"], scope)
-            with self.assertRaisesRegex(CommandError, "still populated"):
+            self.assertEqual(receipt["force_scope"], scope)
+            with self.assertRaisesRegex(CommandError, "forced parking|still populated"):
                 controller.set("alpha", "active")
             self.assertEqual(store.read(alpha)["phase"], "parking")
             with self.assertRaisesRegex(CommandError, "still populated"):
@@ -691,17 +698,52 @@ class LifecycleSessionTests(unittest.TestCase):
         self.assertEqual(parked["observed"], "parked")
         self.assertEqual(parked["checkpoint"], failed["checkpoint"])
         self.assertEqual(parked["receipts"]["window-1"]["state"], "verified")
-        self.assertEqual(parked["receipts"]["window-1"]["viber_scope"], scope)
+        self.assertEqual(parked["receipts"]["window-1"]["force_scope"], scope)
 
-    def test_other_social_app_timeout_never_escalates(self):
+    def test_other_social_app_timeout_escalates_an_exclusive_scope(self):
         controller, store, alpha, _ = self.parked_social_app("slack", park=False)
         self.close.side_effect = lambda *args, **kwargs: None
-        with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]))), \
-                patch.object(session.lifecycle_viber, "force_close") as escalation:
-            with self.assertRaisesRegex(CommandError, "archived window is still open"):
-                controller.set("alpha", "parked")
-        escalation.assert_not_called()
-        self.assertEqual(store.read(alpha)["phase"], "parking")
+        scope = force_scope(f"/user.slice/user@{os.getuid()}.service/app.slice/app-slack-aaa.scope")
+
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope=None):
+            record_scope(scope)
+            before_effect()
+            self.close_live(witness["id"])
+
+        with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1, 10]))), \
+                patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
+                patch.object(session.lifecycle_force, "require_empty"):
+            parked = controller.set("alpha", "parked")
+        escalation.assert_called_once()
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(parked["receipts"]["window-1"]["method"], "scope-sigkill")
+
+    def test_normal_window_close_escalates_verified_residual_tray_scope(self):
+        controller, store, alpha, _ = self.parked_social_app("slack", park=False)
+        group = f"/user.slice/user@{os.getuid()}.service/app.slice/app-slack-aaa.scope"
+        scope = force_scope(group)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        directory = root / group.lstrip("/")
+        directory.mkdir(parents=True)
+        (directory / "cgroup.events").write_text("populated 1\n")
+
+        def force(witness, *, inventory, before_effect, record_scope, prepared_scope):
+            self.assertEqual(prepared_scope, scope)
+            self.assertFalse(inventory()["windows"])
+            self.assertEqual(store.read(alpha)["receipts"]["window-1"]["method"], "scope-close")
+            record_scope(scope)
+            before_effect()
+            (directory / "cgroup.events").write_text("populated 0\n")
+
+        with patch.object(session.lifecycle_force, "prepare_scope", return_value=scope), \
+                patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
+                patch.object(session.lifecycle_force, "_CGROUP_ROOT", root):
+            parked = controller.set("alpha", "parked")
+        self.close.assert_called_once()
+        escalation.assert_called_once()
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(parked["receipts"]["window-1"]["method"], "scope-sigkill")
+        self.assertEqual(parked["receipts"]["window-1"]["state"], "verified")
 
     def restore_social_window(self, *args, app="slack"):
         self.window(23, app=app)

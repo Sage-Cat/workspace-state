@@ -280,17 +280,21 @@ class LifecycleControllerTests(TestCase):
         historical = self.store.recipe(self.beta, {**self.store.read(self.beta), "checkpoint": before["checkpoint"]})
         self.assertEqual(workspace_switch._native_ids(historical), [22])
 
-    def test_direct_park_remains_strict_about_missing_window_from_prior_session(self):
+    def test_direct_park_preserves_missing_window_recipe_from_prior_session(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
         current = before["observation"]
+        digest = before["checkpoint"]
         for field in ("observation", "checkpoint_observation"):
             with self.subTest(field=field):
-                before.update(observation=current, checkpoint_observation=current)
+                before = self.store.read(self.beta)
+                before.update(desired="active", observed="active", phase="idle", transition=None,
+                              receipts={}, observation=current, checkpoint_observation=current)
                 before[field] = {"boot_id": "old-boot", "epoch": "old-epoch"}
                 before = self.store.write(self.beta, before)
-                with self.assertRaisesRegex(StateError, "previous recipe is missing"):
-                    self.controller.set("beta", "parked")
-                self.assertEqual(self.store.read(self.beta), before)
+                parked = self.controller.set("beta", "parked")
+                self.assertEqual(parked["observed"], "parked")
+                self.assertEqual(parked["checkpoint"], digest)
+                self.assertTrue(parked["checkpoint_attention"])
         self.session.close_workspace.assert_not_called()
 
     def test_profile_departure_closes_only_verified_surviving_window(self):
@@ -317,7 +321,7 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
         self.assertEqual(workspace_switch._native_ids(self.session.restore_workspace.call_args.args[1]), [23])
 
-    def test_profile_departure_never_accepts_dirty_or_unverified_prior_session(self):
+    def test_profile_departure_fences_state_errors_and_preserves_earlier_recipe(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
         self.session.prepare_park.side_effect = StateError("dirty document")
         outcome = self.controller.profile("focus")["beta"]
@@ -333,8 +337,36 @@ class LifecycleControllerTests(TestCase):
             "snapshot": recipe(), "close_safe_apps": []}
         before["observation"] = {"boot_id": "old-boot", "epoch": "old-epoch"}
         before = self.store.write(self.beta, before)
-        self.assertEqual(self.controller.profile("focus")["beta"]["state"], "failed")
-        self.assertEqual(self.store.read(self.beta), before)
+        self.assertEqual(self.controller.profile("focus")["beta"]["state"], "verified")
+        parked = self.store.read(self.beta)
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(parked["checkpoint"], before["checkpoint"])
+        self.assertTrue(parked["checkpoint_attention"])
+        self.session.close_workspace.assert_not_called()
+
+    def test_force_park_closes_uncapturable_window_and_retains_previous_recipe(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        self.desktop.return_value = shell(native(22, 1, app="unknown"))
+        self.session.prepare_park.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
+        self.session.capture_workspace.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
+
+        def close(wid, **kwargs):
+            current = self.store.read(self.beta)
+            self.assertEqual(current["phase"], "parking")
+            self.assertEqual(current["checkpoint"], before["checkpoint"])
+            self.assertTrue(current["transition"]["forced"])
+            self.assertEqual(wid, 22)
+            self.desktop.return_value = shell()
+
+        with patch.object(lifecycle.lifecycle_force_park.lifecycle_force, "prepare_scope",
+                          side_effect=workspace_switch.SwitchBlocked(["synthetic scope"])), \
+                patch.object(lifecycle.desktop, "close_window", side_effect=close) as requested:
+            parked = self.controller.set("beta", "parked")
+        requested.assert_called_once()
+        self.assertEqual(parked["observed"], "parked")
+        self.assertEqual(parked["checkpoint"], before["checkpoint"])
+        self.assertTrue(parked["checkpoint_attention"])
+        self.assertEqual(parked["transition"]["originals"], {})
         self.session.close_workspace.assert_not_called()
 
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
