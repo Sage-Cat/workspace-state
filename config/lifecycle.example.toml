@@ -1,0 +1,57 @@
+# Example only. Copy to ~/.config/workspace-state/lifecycle.toml and customize
+# stable IDs/names to match the existing static GNOME slots. Keep disabled
+# during migration. Never execute the example merely by installing the package.
+version = 1
+enabled = false
+
+[workspaces.professional]
+name = "Professional"
+background_cpu_weight = 20
+active_cpu_weight = 100
+
+[workspaces.research]
+name = "Research"
+background_cpu_weight = 20
+active_cpu_weight = 100
+
+[workspaces.personal]
+name = "Personal"
+
+[workspaces.gaming]
+name = "Gaming"
+
+[profiles.professional]
+professional = "active"
+research = "background"
+personal = "parked"
+gaming = "parked"
+
+[profiles.research]
+professional = "background"
+research = "active"
+personal = "parked"
+gaming = "parked"
+
+[profiles.personal]
+professional = "parked"
+research = "background"
+personal = "active"
+gaming = "parked"
+
+[profiles.gaming]
+professional = "parked"
+research = "parked"
+personal = "parked"
+gaming = "active"
+
+# An application must be configured by the owner explicitly. Its saved
+# invocation, not its process/window name, is the authorization to manage it.
+# [applications.stateless-helper]
+# workspace = "professional"
+# argv = ["/usr/bin/sleep", "60"]
+# stateless = true       # assert no unsaved or critical work; false by default
+# restart_on_failure = false
+
+# Optional per-workspace close_safe_apps = ["an-exact-configured-desktop-app-id"]
+# approves only a truly stateless provider-supported GUI app. Unknown and shared
+# apps remain protected; this does not authorize termination of their processes.

@@ -98,6 +98,17 @@ class LifecycleStoreTests(TestCase):
         self.assertEqual(self.store.recipe(self.one, state, last_good=True)["generation"], 10)
         self.assertLessEqual(len(list((self.root / "lifecycle/writing/checkpoints").glob("*.json"))), 8)
 
+    def test_explicit_recovery_of_corrupt_intent_remains_fenced(self):
+        old = self.store.publish(self.one, initial_state(self.one), snapshot())
+        path = self.store._state_path(self.one)
+        path.write_text("{damaged")
+        recovered = self.store.recover(self.one, old["checkpoint"])
+        self.assertEqual(recovered["desired"], "parked")
+        self.assertTrue(recovered["migration_blocked"])
+        self.assertEqual(self.store.read(self.one), recovered)
+        self.assertEqual(len(list(path.parent.glob("damaged-*.json"))), 1)
+        self.assertTrue(self.store.history(self.one)[0]["valid"])
+
     def test_config_requires_complete_profiles_and_safe_arguments(self):
         cfg = self.root / "lifecycle.toml"
         text = '''version=1

@@ -326,6 +326,10 @@ def _wait_pending_providers() -> None:
 
 
 def main() -> int:
+    from .lifecycle_store import configured as lifecycle_configured
+    if lifecycle_configured():
+        print("wsctl: legacy login finalization is fenced by Workspace Lifecycle Manager")
+        return 0
     previous = operations.current()
     context = None
     try:

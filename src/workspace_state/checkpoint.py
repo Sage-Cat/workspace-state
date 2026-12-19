@@ -16,8 +16,9 @@ from uuid import uuid4
 from .desktop import capture_shell, desktop_topology_signature, workspace_names
 from .util import atomic_json, CommandError, data_home
 
-# Version 7 prevents older writers dropping Agent Deck inventory and recipes.
-CURRENT_VERSION = 7
+# Version 8 introduces the explicit VSCodium product identity. Older writers
+# must not read such a recipe as VS Code or drop the product distinction.
+CURRENT_VERSION = 8
 HISTORY_LIMIT = 8
 HISTORY_MAX_BYTES = 16 * 1024 * 1024
 _HISTORY_NAME = re.compile(r"\d{8}T\d{12}Z-([a-f0-9]{20})\.json")
@@ -191,7 +192,7 @@ def migrate(snapshot: dict) -> dict:
         value["version"] = 5
         value.setdefault("capture_context", None)  # Legacy evidence is unknown.
         version = 5
-    if version in (5, 6):
+    if version in (5, 6, 7):
         value["version"] = CURRENT_VERSION
     return value
 

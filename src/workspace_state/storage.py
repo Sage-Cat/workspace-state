@@ -204,6 +204,9 @@ def validate(snapshot: dict[str, Any]) -> None:
 
 
 def save(snapshot: dict[str, Any]) -> Path:
+    from .lifecycle_store import configured as lifecycle_configured
+    if lifecycle_configured():
+        raise ValueError("legacy checkpoint publication is fenced by Workspace Lifecycle Manager")
     path = path_for()
     value = migrate(snapshot)
     value["name"] = SNAPSHOT_NAME

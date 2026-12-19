@@ -53,6 +53,19 @@ def bridge_systemd() -> None:
                 (root / 'session-active').touch()
                 return subprocess.CompletedProcess(arguments, 0, 'ActiveState=active\nJob=\n', '')
             return subprocess.CompletedProcess(arguments, 1, '', 'private GNOME is unavailable')
+        if (arguments[:-1] == ['/usr/bin/systemctl', '--user', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                              '-p', 'UnitFileState', '-p', 'Job']):
+            # This isolated bus deliberately has no real user manager or
+            # competing autostart units. Actual systemd ownership is tested
+            # independently with disposable units.
+            return subprocess.CompletedProcess(arguments, 0, 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\nJob=\n', '')
+        if arguments == ['/usr/bin/gnome-extensions', 'list', '--enabled']:
+            # The fixture injected only its own WinCtl extension in a private
+            # Shell; there is no AWSM or ordinary desktop extension in it.
+            native = run_command(['gnome-winctl', 'status', '--json'], capture_output=True, text=True, timeout=3)
+            if native.returncode == 0 and json.loads(native.stdout).get('build', {}).get('revision') == 'headless-integration':
+                return subprocess.CompletedProcess(arguments, 0, 'gnome-winctl-v3@sagecat.local\n', '')
+            return subprocess.CompletedProcess(arguments, 1, '', 'private GNOME extension unavailable')
         if arguments[:1] == ['/usr/bin/systemd-run']:
             split = arguments.index('--') if '--' in arguments else len(arguments)
             cmd = arguments[split + 1:]
@@ -122,9 +135,9 @@ DBusActivatable=false
             raise RuntimeError(f'{arguments} exited {process.returncode}: {process.stdout}{process.stderr}')
         return process.stdout
 
-    def wsctl(*arguments, timeout=20, startup_context=None):
+    def wsctl(*arguments, timeout=20, startup_context=None, code=0):
         env = wsctl_env if startup_context is None else {**wsctl_env, 'WSCTL_OPERATION_CONTEXT': startup_context}
-        return command([str(wsctl_source / 'bin/wsctl'), *arguments], env=env, timeout=timeout)
+        return command([str(wsctl_source / 'bin/wsctl'), *arguments], env=env, timeout=timeout, code=code)
 
     def winctl(*arguments, code=0):
         return json.loads(command(['gnome-winctl', *arguments, '--json'], code=code))
@@ -285,3 +298,56 @@ print(json.dumps(current().to_dict()))
     assert live_projection(terminal()) == after and live_projection(calculator()) == restored
     assert live_projection(neighbor()) == untouched
     record('workspace-switch-terminal-reattaches-the-original-tmux-pane', original=before, restored=after)
+
+    # Exercise the new independent lifecycle in the same private session.
+    # Only the stateless Calculator is explicitly approved for automatic close.
+    # The neighboring unsupported fixture and live tmux task remain untouched.
+    lifecycle_config = config / 'lifecycle.toml'
+    policy = f'''version=1
+enabled=false
+[workspaces.one]
+name="{WORKSPACES[0]}"
+[workspaces.two]
+name="{WORKSPACES[1]}"
+close_safe_apps=["{APP}"]
+[workspaces.three]
+name="{WORKSPACES[2]}"
+[profiles.focus]
+one="active"
+two="parked"
+three="background"
+'''
+    lifecycle_config.write_text(policy)
+    initialized = json.loads(wsctl('lifecycle', 'checkpoint', '--initialize', '--workspace', 'two'))
+    assert initialized['two']['state'] == 'verified', initialized
+    lifecycle_config.write_text(policy.replace('enabled=false', 'enabled=true'))
+    names = [item['name'] for item in winctl('state')['workspaces']]
+    original = live_projection(calculator())
+    counts = (root / 'launches').read_text().splitlines()
+    parked = json.loads(wsctl('lifecycle', 'set', 'two', 'parked'))
+    assert parked['observed'] == 'parked' and calculator() is None, parked
+    assert [item['name'] for item in winctl('state')['workspaces']] == names
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert command(panes) == process_identity
+    state_file = root / 'data/workspace-state/lifecycle/two/state.json'
+    checkpoint = json.loads(state_file.read_text())['checkpoint']
+    wsctl('lifecycle', 'set', 'two', 'parked')
+    autosave = json.loads(wsctl('lifecycle', 'checkpoint', '--auto', '--workspace', 'two'))
+    assert autosave['two']['state'] == 'skipped'
+    login = json.loads(wsctl('lifecycle', 'login', code=3))
+    assert login['two']['state'] == 'skipped' and calculator() is None, login
+    assert json.loads(state_file.read_text())['checkpoint'] == checkpoint
+    assert (root / 'launches').read_text().splitlines() == counts
+    record('lifecycle-permanent-slot-park-fenced-checkpoint-and-login')
+    activated = json.loads(wsctl('lifecycle', 'set', 'two', 'active', timeout=60))
+    assert activated['observed'] == 'active', activated
+    live = live_projection(calculator())
+    assert live['id'] != original['id'] and live['workspace'] == original['workspace']
+    assert live['monitor'] == original['monitor'] and live['state'] == original['state']
+    wsctl('lifecycle', 'set', 'two', 'background')
+    wsctl('lifecycle', 'set', 'two', 'active')
+    assert live_projection(calculator()) == live and live_projection(neighbor()) == untouched
+    assert live_projection(terminal()) == after and command(panes) == process_identity
+    assert [item['name'] for item in winctl('state')['workspaces']] == names
+    assert (root / 'launches').read_text().splitlines() == counts + [CALCULATOR]
+    record('lifecycle-activation-and-background-verified-native-placement-and-no-duplicate')

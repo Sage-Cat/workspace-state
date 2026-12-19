@@ -1,0 +1,648 @@
+"""Workspace lifecycle coordinator and CLI.
+
+All desktop effects go through the scoped session and runtime adapters. The
+shared desktop transaction lock prevents duplicate provider mutations; each
+workspace publishes its own intent, checkpoint and receipts independently.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, redirect_stdout
+from collections import Counter
+from pathlib import Path
+import json
+import subprocess
+import sys
+import uuid
+
+from . import desktop, operations, storage, workspace_switch
+from . import lifecycle_store as state_store
+from . import lifecycle_runtime as runtime
+from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
+
+
+@contextmanager
+def operation_lock(*, final: bool = False):
+    # Same acquisition order as the legacy switch. Never acquire a state lock
+    # and then wait for a capture or another desktop transaction.
+    from . import cli
+    with (workspace_switch._switch_lock(), storage.capture_lock(timeout=15 if final else 3),
+          cli._startup_restore_idle(), storage.state_lock(wait=False)):
+        yield
+
+
+def _ending() -> str | None:
+    from . import cli
+    return cli._graphical_session_ending()
+
+
+def _check_effects() -> None:
+    if reason := _ending():
+        raise StateError(reason)
+
+
+def _check_slots(config: Configuration, shell: dict) -> None:
+    slots = workspace_switch._slots(shell)
+    for workspace in config.workspaces.values():
+        slot = slots.get(workspace.name.casefold())
+        if slot is None or slot.get("name") != workspace.name:
+            raise StateError(f"persistent slot for {workspace.id} is missing or ambiguous")
+
+
+def _read_command(argv: list[str]) -> str:
+    try:
+        result = subprocess.run(argv, text=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise StateError(f"restoration owner could not be checked: {argv[0]}") from error
+    if result.returncode:
+        raise StateError(f"restoration owner could not be checked: {argv[0]}")
+    return result.stdout
+
+
+COMPETING_UNITS = ("wsctl-gnome-session.service", "wsctl-checkpoint.timer", "wsctl-checkpoint.service",
+                   "wsctl-login-finalize.service", "wsctl-shutdown-save.service", "wsctl-tmux-shutdown.service",
+                   "kitty-restore-prepare.service", "kitty-restore-place.service")
+
+
+def owner_conflicts() -> list[str]:
+    """Detect explicit competing login owners without changing the desktop."""
+    conflicts = []
+    for unit in COMPETING_UNITS:
+        try:
+            text = _read_command(["/usr/bin/systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState",
+                                  "-p", "UnitFileState", "-p", "Job", unit])
+            values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+            if (not values.get("LoadState") or values.get("ActiveState") not in {"inactive", "failed"}
+                    or values.get("UnitFileState") in {"enabled", "enabled-runtime"} or values.get("Job")):
+                conflicts.append(f"competing restoration unit {unit}")
+        except StateError as error:
+            conflicts.append(str(error))
+    # A GNOME extension's generic launch mechanism cannot see the parked
+    # fence. A previous-session XDG autostart is also a competing owner.
+    from .util import environment_path
+    config = environment_path("XDG_CONFIG_HOME", Path.home() / ".config")
+    data = environment_path("XDG_DATA_HOME", Path.home() / ".local/share")
+    for file in (config / "autostart").glob("*awsm*.desktop"):
+        try:
+            if not any(line.strip() == "Hidden=true" for line in file.read_text().splitlines()):
+                conflicts.append(f"competing AWSM autostart {file.name}")
+        except OSError:
+            conflicts.append(f"unreadable AWSM autostart {file.name}")
+    try:
+        enabled = _read_command(["/usr/bin/gnome-extensions", "list", "--enabled"]).splitlines()
+        if "another-window-session-manager@gmail.com" in enabled:
+            conflicts.append("AWSM is enabled; its restore owner must be disabled before lifecycle operations")
+    except StateError as error:
+        conflicts.append(str(error))
+    # A manual browser launch must not resurrect the last parked profile.
+    for file in (data / "applications").glob("*chrome*.desktop"):
+        try:
+            if any(line.startswith("Exec=") and "--restore-last-session" in line for line in file.read_text().splitlines()):
+                conflicts.append(f"unscoped native browser restoration in {file.name}")
+        except OSError:
+            conflicts.append(f"unreadable browser launcher {file.name}")
+    # Probe the current standard tmux server without starting it. An absent
+    # server is expected during login; the migration procedure validates its
+    # config separately before activation.
+    try:
+        tmux = subprocess.run(["tmux", "show-options", "-gqv", "@continuum-restore"],
+                              text=True, capture_output=True, timeout=3)
+        if tmux.returncode == 0 and tmux.stdout.strip().lower() == "on":
+            conflicts.append("tmux Continuum automatic restoration is enabled")
+    except (OSError, subprocess.TimeoutExpired):
+        conflicts.append("tmux restoration owner could not be checked")
+    return list(dict.fromkeys(conflicts))
+
+
+def _require_owner(config: Configuration) -> None:
+    if not config.enabled:
+        raise StateError("workspace lifecycle is disabled in lifecycle.toml")
+    if conflicts := owner_conflicts():
+        raise StateError("restoration ownership is not exclusive: " + ", ".join(conflicts))
+
+
+def _observed(shell: dict) -> dict:
+    return {"boot_id": operations.boot_id(), "epoch": shell.get("enable_epoch")}
+
+
+def _same_observation(state: dict, shell: dict) -> bool:
+    return state.get("observation") == _observed(shell)
+
+
+def _records(snapshot: dict) -> list:
+    return list(workspace_switch._window_recipes(snapshot))
+
+
+def _retains_previous(previous: dict, new: dict, *, same_epoch: bool) -> bool:
+    """A missing recipe is not evidence the user deliberately closed it.
+
+    Within one compositor epoch exact native IDs allow edited content to be
+    checkpointed. After restart match the full provider content identity. A
+    missing item preserves the previous generation until explicit acceptance.
+    """
+    old_rows, new_rows = _records(previous), _records(new)
+    if same_epoch:
+        old_ids = [item.get("_native_id") for item, _, _ in old_rows]
+        new_ids = [item.get("_native_id") for item, _, _ in new_rows]
+        if all(type(value) is int for value in old_ids + new_ids):
+            return not (Counter(old_ids) - Counter(new_ids))
+    # Provider keys are tuples. Using repr makes a nested list/hashable value
+    # comparison explicit without storing private application state in logs.
+    return not (Counter(repr(key) for _, key, _ in old_rows)
+                - Counter(repr(key) for _, key, _ in new_rows))
+
+
+def _message(error: Exception) -> str:
+    return str(error)[:1000]
+
+
+class Controller:
+    def __init__(self, config: Configuration, store: Store):
+        self.config = config
+        self.store = store
+
+    def _session(self):
+        from . import lifecycle_session
+        return lifecycle_session
+
+    def _application(self, identifier: str, workspace: Workspace):
+        app = self.config.applications.get(identifier)
+        if app is None or app.workspace != workspace.id:
+            raise StateError(f"managed application {identifier} no longer has a matching configuration")
+        return app
+
+    def _runtime_rows(self, workspace: Workspace, state: dict):
+        return [(self._application(identifier, workspace), receipt) for identifier, receipt in state["runtime"].items()]
+
+    def _before_effect(self, workspace: Workspace, state: dict) -> None:
+        _check_effects()
+        if state_store.load_config() != self.config:
+            raise StateError("lifecycle configuration changed during the operation")
+        latest = self.store.read(workspace)
+        if latest["revision"] != state["revision"]:
+            raise StateError("lifecycle intent changed during the operation")
+
+    def _retry_error(self, workspace: Workspace, state: dict, error: Exception) -> dict:
+        state.update(observed="partial", attention=[_message(error)])
+        return self.store.write(workspace, state)
+
+    def list(self) -> dict:
+        shell = desktop.capture_shell()
+        rows = []
+        for workspace in self.config.workspaces.values():
+            try:
+                state = self.store.read(workspace)
+                slot = workspace_switch._slot(shell, workspace.name)
+                observed = state["observed"]
+                detail = list(state["attention"])
+                if not _same_observation(state, shell):
+                    observed = "unknown" if state["phase"] == "idle" else "partial"
+                windows = workspace_switch._windows(shell, slot)
+                if state["desired"] == "parked" and (windows or slot.get("blocking_windows")):
+                    observed = "partial"
+                    detail.append("windows are present in the parked workspace; none were closed")
+                unit_states = []
+                for identifier, receipt in state["runtime"].items():
+                    try:
+                        app = self._application(identifier, workspace)
+                        current = runtime.observe(workspace, app, receipt)
+                        unit_states.append({"id": identifier, "state": current["state"], "measured": current["measured"]})
+                        if state["desired"] == "parked" and current["state"] != "stopped":
+                            observed = "partial"
+                            detail.append(f"owned unit {identifier} is still populated")
+                    except (OSError, ValueError, RuntimeError) as error:
+                        unit_states.append({"id": identifier, "state": "unknown", "detail": _message(error)})
+                        observed = "partial"
+                if state["checkpoint"]:
+                    try:
+                        recipe = self.store.recipe(workspace, state)
+                        if (state["phase"] == "idle" and state["desired"] != "parked"
+                                and len(_records(recipe)) != len(windows)):
+                            observed = "partial"
+                            detail.append("window inventory differs from the last verified checkpoint")
+                    except (OSError, ValueError, RuntimeError) as error:
+                        observed = "unknown"
+                        detail.append(_message(error))
+                rows.append({"id": workspace.id, "name": workspace.name, "desired": state["desired"],
+                             "observed": observed, "phase": state["phase"], "detail": "; ".join(detail),
+                             "windows": len(windows), "runtime": unit_states, "checkpoint": bool(state["checkpoint"])})
+            except (OSError, ValueError, RuntimeError) as error:
+                rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
+                             "phase": "idle", "detail": _message(error), "runtime": [], "checkpoint": False})
+        return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
+                "enabled": self.config.enabled, "busy": workspace_switch._busy()}
+
+    def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
+                   workspace_id: str | None = None) -> dict:
+        if accept_closed and final:
+            raise StateError("a final checkpoint cannot accept closed windows")
+        if not final:
+            _check_effects()
+        shell = desktop.capture_shell()
+        _check_slots(self.config, shell)
+        selected = [self.config.workspace(workspace_id)] if workspace_id else list(self.config.workspaces.values())
+        states = {}
+        results = {}
+        for workspace in selected:
+            try:
+                if not self.store.exists(workspace) and initialize:
+                    state = state_store.initial_state(workspace)
+                else:
+                    state = self.store.read(workspace)
+                if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
+                    results[workspace.id] = {"state": "skipped", "detail": "workspace is parked, transitioning or migration-fenced"}
+                    continue
+                if final and not state["checkpoint"]:
+                    results[workspace.id] = {"state": "skipped", "detail": "no prior verified checkpoint during session ending"}
+                    continue
+                states[workspace.id] = state
+            except (OSError, ValueError, RuntimeError) as error:
+                results[workspace.id] = {"state": "failed", "detail": _message(error)}
+        if not states:
+            return results
+        recipes, errors = self._session().capture_workspaces([self.config.workspace(key).name for key in states])
+        current = desktop.capture_shell()
+        if _observed(shell) != _observed(current):
+            raise StateError("compositor epoch changed during checkpoint; no recipes were published")
+        if not final:
+            _check_effects()
+        for identifier, state in states.items():
+            workspace = self.config.workspace(identifier)
+            try:
+                if workspace.name in errors or workspace.name not in recipes:
+                    raise StateError(errors.get(workspace.name, "no complete workspace capture"))
+                recipe = recipes[workspace.name]
+                if state["checkpoint"] and not accept_closed:
+                    previous = self.store.recipe(workspace, state)
+                    if not _retains_previous(previous, recipe, same_epoch=_same_observation(state, current)):
+                        raise StateError("previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)")
+                state.update(observation=_observed(current), observed=state["desired"], attention=[])
+                self.store.publish(workspace, state, recipe)
+                results[identifier] = {"state": "verified"}
+            except (OSError, ValueError, RuntimeError) as error:
+                results[identifier] = {"state": "failed", "detail": _message(error)}
+                if self.store.exists(workspace):
+                    state.update(observed="partial", attention=[_message(error)])
+                    try:
+                        self.store.write(workspace, state)
+                    except (OSError, ValueError, RuntimeError):
+                        # An invalid/stale record remains fenced. Never replace it.
+                        pass
+        return results
+
+    def _park(self, workspace: Workspace, state: dict) -> dict:
+        if state["phase"] == "opening":
+            # Roll back an opening only when it is demonstrably empty. No
+            # unknown window is closed and the original recipe remains intact.
+            shell = desktop.capture_shell()
+            slot = workspace_switch._slot(shell, workspace.name)
+            if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
+                raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
+            for app, receipt in self._runtime_rows(workspace, state):
+                if runtime.observe(workspace, app, receipt)["state"] != "stopped":
+                    raise StateError(f"owned application {app.id} remains running")
+            state.update(desired="parked", observed="parked", phase="idle", attention=[], observation=_observed(shell))
+            return self.store.write(workspace, state)
+        if state["phase"] == "idle" and state["desired"] == "parked":
+            shell = desktop.capture_shell()
+            slot = workspace_switch._slot(shell, workspace.name)
+            if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
+                raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
+            for app, receipt in self._runtime_rows(workspace, state):
+                if runtime.observe(workspace, app, receipt)["state"] != "stopped":
+                    raise StateError(f"owned application {app.id} remains running")
+            state.update(observed="parked", observation=_observed(shell), attention=[])
+            return self.store.write(workspace, state)
+        if state["phase"] not in {"idle", "parking", "prioritizing"}:
+            raise StateError("workspace has an unsupported incomplete operation")
+        if state["phase"] != "parking":
+            # Do not start closing windows when an exclusively owned but unsafe
+            # service is known to block successful parking.
+            for app, receipt in self._runtime_rows(workspace, state):
+                observed = runtime.observe(workspace, app, receipt)
+                if observed["state"] == "running" and not app.stateless:
+                    raise StateError(f"owned application {app.id} is not verified safe to stop")
+            token = uuid.uuid4().hex
+            entry = self._session().prepare_park(workspace.name, token, close_safe_apps=workspace.close_safe_apps)
+            snapshot = entry.pop("snapshot")
+            shell = desktop.capture_shell()
+            if state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
+                                                            same_epoch=_same_observation(state, shell)):
+                raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
+            state.update(desired="parked", observed="partial", phase="parking", transition=entry,
+                         receipts={}, attention=[], observation=_observed(shell))
+            state = self.store.publish(workspace, state, snapshot)
+        def record(key: str, value: dict) -> None:
+            nonlocal state
+            state["receipts"][key] = value
+            state = self.store.write(workspace, state)
+        def before() -> None:
+            self._before_effect(workspace, state)
+        try:
+            entry = {**state["transition"], "snapshot": self.store.recipe(workspace, state)}
+            self._session().close_workspace(entry, before_effect=before, record=record,
+                                            close_safe_apps=workspace.close_safe_apps)
+            for app, receipt in self._runtime_rows(workspace, state):
+                current = runtime.observe(workspace, app, receipt)
+                if current["state"] == "running":
+                    record(f"runtime:{app.id}", {"action": "stop", "state": "requested"})
+                    current = runtime.stop(workspace, app, receipt, shell_supplier=desktop.capture_shell, before_effect=before)
+                state["runtime"][app.id] = current
+                record(f"runtime:{app.id}", {"action": "stop", "state": "verified", "measured": current["measured"]})
+            shell = desktop.capture_shell()
+            slot = workspace_switch._slot(shell, workspace.name)
+            if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
+                raise StateError("new windows appeared during parking; archived recipe preserved")
+            state.update(observed="parked", phase="idle", observation=_observed(shell), attention=[],
+                         resource_release={"verified_owned_units": len(state["runtime"]),
+                                           "unmanaged_resources": "not attributed or stopped"})
+            # Keep the original transition token for native recently-closed recovery.
+            return self.store.write(workspace, state)
+        except (OSError, ValueError, RuntimeError) as error:
+            self._retry_error(workspace, state, error)
+            raise
+
+    def _activate(self, workspace: Workspace, state: dict, desired: str) -> dict:
+        if state.get("migration_blocked"):
+            raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
+        snapshot = self.store.recipe(workspace, state)
+        previous = state.get("transition") or {}
+        if state["phase"] != "opening" and state["desired"] != "parked" and state["phase"] != "parking":
+            # A normal active checkpoint has no original closing transaction.
+            previous = {"token": uuid.uuid4().hex}
+            state["receipts"] = {}
+        elif not previous.get("token"):
+            previous = {"token": uuid.uuid4().hex}
+        state.update(desired=desired, observed="partial", phase="opening", transition=previous, attention=[])
+        state = self.store.write(workspace, state)
+        def record(key: str, value: dict) -> None:
+            nonlocal state
+            state["receipts"][key] = value
+            state = self.store.write(workspace, state)
+        def before() -> None:
+            self._before_effect(workspace, state)
+        try:
+            self._session().restore_workspace(workspace.name, snapshot, previous["token"],
+                                              originals=previous.get("originals"), epoch=previous.get("epoch"),
+                                              receipts=state["receipts"], before_effect=before, record=record)
+            # Only explicitly opted-in stateless applications previously launched
+            # by the manager can be recreated. No saved arbitrary command replay.
+            for app, receipt in self._runtime_rows(workspace, state):
+                current = runtime.observe(workspace, app, receipt)
+                if current["state"] == "stopped":
+                    if not app.stateless:
+                        raise StateError(f"application {app.id} needs an explicit safe launch")
+                    planned = runtime.prepare_launch(workspace, app)
+                    state["runtime"][app.id] = planned
+                    state = self.store.write(workspace, state)
+                    current = runtime.launch(workspace, app, planned, before_effect=before)
+                state["runtime"][app.id] = current
+                state = self.store.write(workspace, state)
+            priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired, before_effect=before)
+            state.update(priority=priority, observed=desired, phase="idle", transition=None, receipts={},
+                         observation=_observed(desktop.capture_shell()), attention=[])
+            return self.store.write(workspace, state)
+        except (OSError, ValueError, RuntimeError) as error:
+            self._retry_error(workspace, state, error)
+            raise
+
+    def _priority_transition(self, workspace: Workspace, state: dict, desired: str) -> dict:
+        """Changing priority alone must not launch, close or relocate a window."""
+        state.update(desired=desired, observed="partial", phase="prioritizing",
+                     transition={"token": uuid.uuid4().hex}, attention=[])
+        state = self.store.write(workspace, state)
+        try:
+            priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired,
+                                          before_effect=lambda: self._before_effect(workspace, state))
+            state.update(observed=desired, phase="idle", transition=None, priority=priority,
+                         observation=_observed(desktop.capture_shell()))
+            return self.store.write(workspace, state)
+        except (OSError, ValueError, RuntimeError) as error:
+            self._retry_error(workspace, state, error)
+            raise
+
+    def set(self, workspace_id: str, desired: str) -> dict:
+        if desired not in STATES:
+            raise StateError("invalid workspace state")
+        workspace = self.config.workspace(workspace_id)
+        _check_effects()
+        shell = desktop.capture_shell()
+        _check_slots(self.config, shell)
+        state = self.store.read(workspace)
+        if desired == "parked":
+            if state.get("migration_blocked"):
+                raise StateError("workspace is migration-fenced; no windows were closed")
+            return self._park(workspace, state)
+        if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
+                and _same_observation(state, shell)
+                and ((state["phase"] == "idle" and state["observed"] in {"active", "background"}
+                      and state["desired"] != desired) or state["phase"] == "prioritizing")):
+            return self._priority_transition(workspace, state, desired)
+        return self._activate(workspace, state, desired)
+
+    def login(self) -> dict:
+        """Reconcile the allowed workspaces. Never retry parking on login."""
+        outcomes = {}
+        for workspace in self.config.workspaces.values():
+            try:
+                state = self.store.read(workspace)
+                if state["desired"] == "parked" or state["phase"] == "parking" or state.get("migration_blocked"):
+                    outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
+                    continue
+                self.set(workspace.id, state["desired"])
+                outcomes[workspace.id] = {"state": "verified"}
+            except (OSError, ValueError, RuntimeError) as error:
+                outcomes[workspace.id] = {"state": "failed", "detail": _message(error)}
+        return outcomes
+
+    def profile(self, identifier: str) -> dict:
+        if identifier not in self.config.profiles:
+            raise StateError(f"unknown lifecycle profile {identifier!r}")
+        targets = self.config.profiles[identifier]
+        plan = {"version": 1, "id": identifier, "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
+        self.store.write_profile(plan)
+        for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked"):
+            try:
+                self.set(key, state)
+                plan["outcomes"][key] = {"state": "verified"}
+            except (OSError, ValueError, RuntimeError) as error:
+                plan["outcomes"][key] = {"state": "failed", "detail": _message(error)}
+            self.store.write_profile(plan)
+        return plan["outcomes"]
+
+    def launch(self, workspace_id: str, app_id: str) -> dict:
+        workspace = self.config.workspace(workspace_id)
+        state = self.store.read(workspace)
+        if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
+            raise StateError("cannot launch an application into a parked or transitioning workspace")
+        app = self._application(app_id, workspace)
+        previous = state["runtime"].get(app_id)
+        if previous:
+            if runtime.observe(workspace, app, previous)["state"] == "running":
+                return previous
+        plan = runtime.prepare_launch(workspace, app)
+        state["runtime"][app_id] = plan
+        state = self.store.write(workspace, state)
+        def before() -> None:
+            self._before_effect(workspace, state)
+        receipt = runtime.launch(workspace, app, plan, before_effect=before)
+        state["runtime"][app_id] = receipt
+        state = self.store.write(workspace, state)
+        state["priority"] = runtime.priorities(workspace, self._runtime_rows(workspace, state), state["desired"], before_effect=before)
+        self.store.write(workspace, state)
+        return receipt
+
+    def migrate(self, *, source: Path, apply: bool) -> dict:
+        from .lifecycle_migration import plan_migration
+        manifest = plan_migration(source, {identifier: item.name for identifier, item in self.config.workspaces.items()})
+        if apply:
+            if self.config.enabled:
+                raise StateError("disable lifecycle mode before importing legacy state")
+            self.store.write_migration(manifest)
+            for identifier, entry in manifest["workspaces"].items():
+                workspace = self.config.workspace(identifier)
+                if self.store.exists(workspace):
+                    existing = self.store.read(workspace)
+                    if existing.get("migration") is not True:
+                        raise StateError(f"workspace {identifier} already has independent state")
+                    continue
+                state = state_store.initial_state(workspace, desired=entry["desired"])
+                state.update(migration=True, attention=list(entry.get("attention", [])),
+                             migration_blocked=bool(entry.get("transition") or entry.get("attention") or entry.get("snapshot") is None))
+                if entry.get("snapshot") is not None:
+                    self.store.publish(workspace, state, entry["snapshot"])
+                else:
+                    self.store.write(workspace, state)
+        # The full manifest may include private recipes and must not be printed.
+        return {"workspace_count": len(manifest["workspaces"]), "unassigned": len(manifest["unassigned"]),
+                "warnings": len(manifest["warnings"]), "applied": apply,
+                "workspaces": [{"id": key, "desired": value["desired"], "recipe": value.get("snapshot") is not None,
+                                "attention_count": len(value.get("attention", []))}
+                               for key, value in manifest["workspaces"].items()]}
+
+    def adopt(self, workspace_id: str) -> dict:
+        """Explicitly adopt a complete live workspace after reviewing migration data."""
+        workspace = self.config.workspace(workspace_id)
+        _check_effects()
+        state = self.store.read(workspace)
+        if state["phase"] != "idle" or state["runtime"]:
+            raise StateError("resolve the existing transition and owned applications before adopting live state")
+        shell = desktop.capture_shell()
+        _check_slots(self.config, shell)
+        result = self._session().capture_workspace(workspace.name, shell=shell)
+        current = desktop.capture_shell()
+        if _observed(shell) != _observed(current):
+            raise StateError("compositor epoch changed during capture")
+        state.update(desired="active", observed="active", observation=_observed(current),
+                     migration_blocked=False, attention=[], receipts={}, transition=None)
+        self.store.publish(workspace, state, result)
+        return {"id": workspace_id, "observed": "active", "migration_manifest_retained": True}
+
+
+def _print(value: dict) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _outcomes(value: dict) -> int:
+    _print(value)
+    return 3 if any(item.get("state") == "failed" for item in value.values()) else 0
+
+
+def _operation(function, *args, **kwargs):
+    # Reused legacy providers print human-readable progress. Preserve it on
+    # stderr while the lifecycle CLI's stdout remains a single JSON document.
+    with redirect_stdout(sys.stderr):
+        return function(*args, **kwargs)
+
+
+def cmd_lifecycle(args: argparse.Namespace) -> int:
+    path = state_store.config_path()
+    if args.lifecycle_command == "list" and not path.exists() and not path.is_symlink():
+        _print({"version": 1, "workspaces": [], "profiles": [], "enabled": False, "busy": False})
+        return 0
+    config = state_store.load_config()
+    controller = Controller(config, Store())
+    command = args.lifecycle_command
+    if command == "list":
+        _print(_operation(controller.list))
+        return 0
+    if command == "doctor":
+        _print({"enabled": config.enabled, "conflicts": owner_conflicts(), "workspaces": list(config.workspaces)})
+        return 0
+    if command == "history":
+        _print({"workspace": args.workspace, "generations": controller.store.history(config.workspace(args.workspace))})
+        return 0
+    if command == "migrate" and not args.apply:
+        _print(controller.migrate(source=args.source or state_store.data_home(), apply=False))
+        return 0
+    if command not in {"migrate", "checkpoint", "recover"} or not getattr(args, "initialize", False):
+        if command not in {"migrate", "recover"}:
+            _require_owner(config)
+    try:
+        with operation_lock(final=getattr(args, "final", False)):
+            if command == "migrate":
+                _print(controller.migrate(source=args.source or state_store.data_home(), apply=True))
+                return 0
+            if command == "checkpoint":
+                return _outcomes(_operation(controller.checkpoint, initialize=args.initialize, final=args.final,
+                                            accept_closed=args.accept_closed, workspace_id=args.workspace))
+            if command == "login":
+                return _outcomes(_operation(controller.login))
+            if command == "profile":
+                return _outcomes(_operation(controller.profile, args.profile))
+            if command == "set":
+                state = _operation(controller.set, args.workspace, args.state)
+                _print({"id": state["id"], "desired": state["desired"], "observed": state["observed"],
+                        "phase": state["phase"], "attention": state["attention"]})
+                return 0
+            if command == "launch":
+                receipt = _operation(controller.launch, args.workspace, args.application)
+                _print({"application": args.application, "state": receipt["state"], "measured": receipt.get("measured")})
+                return 0
+            if command == "recover":
+                state = controller.store.recover(config.workspace(args.workspace), args.digest)
+                _print({"id": state["id"], "desired": state["desired"], "observed": state["observed"], "attention": state["attention"]})
+                return 0
+            if command == "adopt":
+                _print(_operation(controller.adopt, args.workspace))
+                return 0
+    except storage.StateBusy:
+        if command == "checkpoint" and args.auto:
+            print("workspace lifecycle checkpoint skipped: another transaction is running")
+            return 0
+        raise
+    raise StateError("unknown lifecycle command")
+
+
+def add_parser(sub) -> None:
+    parser = sub.add_parser("lifecycle", help="manage persistent workspace lifecycle")
+    commands = parser.add_subparsers(dest="lifecycle_command", required=True)
+    listing = commands.add_parser("list", help="show desired and observed workspace states")
+    listing.add_argument("--json", action="store_true", help="structured output (default)")
+    commands.add_parser("doctor", help="check restoration owner conflicts")
+    change = commands.add_parser("set", help="activate, background or park one workspace")
+    change.add_argument("workspace")
+    change.add_argument("state", choices=sorted(STATES))
+    profile = commands.add_parser("profile", help="apply a persistent desktop profile")
+    profile.add_argument("profile")
+    capture = commands.add_parser("checkpoint", help="save verified independent workspace recipes")
+    capture.add_argument("--workspace")
+    capture.add_argument("--initialize", action="store_true", help="initialize missing independent records")
+    capture.add_argument("--accept-closed", action="store_true", help="explicitly replace recipes for deliberately closed windows")
+    capture.add_argument("--auto", action="store_true")
+    capture.add_argument("--final", action="store_true")
+    commands.add_parser("login", help="reconcile only enabled, unparked workspace recipes")
+    migrate = commands.add_parser("migrate", help="inspect legacy state; apply only on explicit request")
+    migrate.add_argument("--source", type=Path)
+    migrate.add_argument("--apply", action="store_true")
+    history = commands.add_parser("history", help="list independently verified checkpoint generations")
+    history.add_argument("workspace")
+    recovery = commands.add_parser("recover", help="explicitly recover a generation with a parked intent")
+    recovery.add_argument("workspace")
+    recovery.add_argument("digest")
+    adopt = commands.add_parser("adopt", help="explicitly adopt a complete live workspace after migration review")
+    adopt.add_argument("workspace")
+    launch_parser = commands.add_parser("launch", help="launch one explicitly configured workspace-owned application")
+    launch_parser.add_argument("workspace")
+    launch_parser.add_argument("application")
+    parser.set_defaults(func=cmd_lifecycle)

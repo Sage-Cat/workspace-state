@@ -1,0 +1,37 @@
+# Configuration and diagnostics
+
+Lifecycle mode is opt-in and uses `~/.config/workspace-state/lifecycle.toml` (or the corresponding XDG configuration directory). Copy `config/lifecycle.example.toml` and replace the fictional names with the actual permanent GNOME workspace names. The keys are stable IDs; duplicate or missing names block transitions. Names cannot be changed behind an existing checkpoint without explicit review. `enabled=false` allows migration and initialization; activation requires exclusive restoration ownership and a separately validated deployment.
+
+- Each profile must specify `active`, `background` or `parked` for every configured ID. Applying a profile parks requested workspaces first, then changes or restores the others, recording each outcome independently.
+- `active_cpu_weight` defaults to 100 and `background_cpu_weight` to 20. Optional I/O weights have effect only when the kernel exposes them in the dedicated workspace slice. Existing/shared/unmanaged processes are left untouched. An explicitly configured `applications` entry has an absolute executable and argv, one workspace ID, and a `stateless` flag (false by default). `stateless=true` is an explicit assertion of no critical or unsaved work; only a confirmed dedicated invocation with no live GUI window may be stopped. Avoid shell wrappers, singleton applications, services that dispatch to another unit, or tasks that escape the cgroup for managed launches. No saved command line is executed.
+- `close_safe_apps` is an optional list of exact stateless desktop-app provider IDs for that workspace. It does not apply to unknown windows or authorize process signals. Browser/terminal/editor/file manager providers perform their own stricter safety checks.
+
+## CLI
+
+```sh
+wsctl lifecycle doctor
+wsctl lifecycle list --json
+wsctl lifecycle migrate                       # report only
+wsctl lifecycle checkpoint --initialize       # explicit complete live captures
+wsctl lifecycle set professional background
+wsctl lifecycle set professional parked
+wsctl lifecycle set professional active
+wsctl lifecycle profile gaming
+wsctl lifecycle launch professional stateless-helper
+wsctl lifecycle history professional
+wsctl lifecycle recover professional CHECKPOINT_DIGEST
+wsctl lifecycle adopt professional             # explicitly adopt current verified live windows after review
+wsctl lifecycle checkpoint --workspace professional --accept-closed
+```
+
+`list` reports desired and observed lifecycle states, phase, window count, attention and managed-unit observations. A missing/corrupt state cannot authorize a restore. `history` verifies available immutable generations. Explicit `recover` always preserves a parked intent; damaged records are copied to private recovery evidence, and a damaged intent remains migration-fenced until review. `adopt` is an explicit replacement with complete live state after review, with the old migration manifest retained. `--accept-closed` is appropriate only for a verified intentional close on an enabled non-transitioning workspace. Automatic checkpoints preserve a prior recipe when a window is missing, because an application crash and deliberate close cannot always be distinguished. `set active` reconciles a complete saved recipe; a transition from a verified background state only changes resource priorities. `profile` records partial outcomes and continues independent operations.
+
+A request that encounters an unmatched window, an ambiguous recipe, a lost display, changed edited content or an unresolved same-boot launch is partial. Fix the specific identity/state condition before retrying. An interrupted parking can be recovered by activating its stored recipe. An interrupted opening with no windows or live managed resources can be rolled back to Parked, preserving its recipe. Other partial openings retain all evidence and require finishing or safely closing the affected windows before rollback.
+
+JSON output is a single structured document; provider diagnostics go to stderr. Exit status 3 represents a partially fulfilled multi-workspace operation. Single-workspace errors have nonzero status and a durable partial journal if effects began. Check the current status rather than assuming a zero exit proved all resource controls are supported.
+
+## Durable storage
+
+Under `XDG_DATA_HOME/workspace-state/lifecycle/` each configured ID has its own `state.json` and immutable checksummed `checkpoints/` generations. Files are private; updates are atomic, state revisions reject stale writes, and a checkpoint cannot change the desired intent of another workspace. Last-good is a reference in the state record, never an authority to replace a corrupted intent. Up to eight recent generations are retained plus protected references. The `migration.json` manifest preserves uncertain legacy source data; do not publish it. `profile.json` records the last profile request, target states and independent outcomes. Legacy global checkpoints and archives are retained separately, and their write/restore paths are fenced when lifecycle mode is enabled.
+
+Do not use the old `wsctl workspace off|on` commands while lifecycle mode is selected. The new mode keeps the existing GNOME slots permanently, independent of their lifecycle state. The old commands remain available for deployments that have not enabled lifecycle mode.

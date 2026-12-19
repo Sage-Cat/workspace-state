@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 import copy
+import base64
 import hashlib
 import json
 import os
@@ -297,6 +298,56 @@ class Store:
         snapshot = checkpoint.migrate(document["snapshot"])
         storage.validate(snapshot)
         return snapshot
+
+    def history(self, workspace: Workspace) -> list[dict]:
+        directory = self._workspace_dir(workspace) / "checkpoints"
+        rows = []
+        for path in sorted(directory.glob("*.json")):
+            if not DIGEST.fullmatch(path.stem):
+                continue
+            state = initial_state(workspace)
+            state["checkpoint"] = path.stem
+            try:
+                snapshot = self.recipe(workspace, state)
+                rows.append({"digest": path.stem, "valid": True, "created_at": snapshot.get("created_at")})
+            except (OSError, ValueError, RuntimeError):
+                rows.append({"digest": path.stem, "valid": False})
+        return rows
+
+    def recover(self, workspace: Workspace, digest: str) -> dict:
+        """Explicit recovery is always parked; an old intent is never guessed."""
+        state = initial_state(workspace, desired="parked")
+        state["checkpoint"] = digest
+        self.recipe(workspace, state)
+        path = self._state_path(workspace)
+        if self.exists(workspace):
+            try:
+                current = self.read(workspace)
+            except StateError:
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                                or info.st_mode & 0o077 or info.st_size > 32 * 1024 * 1024):
+                            raise StateError("unreadable private state cannot be safely backed up")
+                        raw = stream.read()
+                except OSError as error:
+                    raise StateError("unreadable state cannot be safely backed up") from error
+                recovery = path.with_name("damaged-" + hashlib.sha256(raw).hexdigest() + ".json")
+                atomic_json(recovery, {"version": SCHEMA, "data_base64": base64.b64encode(raw).decode("ascii")})
+                state["revision"] = 1
+                state["migration_blocked"] = True
+                state["attention"] = ["Damaged intent was retained; explicitly review the parked workspace before activation"]
+                atomic_json(path, state)
+                return state
+            if current["phase"] != "idle" or current["runtime"]:
+                raise StateError("an unfinished operation or owned runtime must be resolved before checkpoint recovery")
+            # Preserve the existing intent and previous reference for inspection.
+            state["revision"] = current["revision"]
+            state["last_good"] = current.get("checkpoint")
+            state["attention"] = ["Recovered an explicit generation; workspace remains fenced until activation"]
+        return self.write(workspace, state)
 
     def publish(self, workspace: Workspace, state: dict, snapshot: dict) -> dict:
         """Publish a complete verified recipe before changing its state pointer."""

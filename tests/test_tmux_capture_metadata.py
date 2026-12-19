@@ -133,12 +133,12 @@ class TabIdentityCaptureTests(CaptureFixture, unittest.TestCase):
                 result = tmux_names.read_pane_tab_id("%1", command_runner=lambda argv, value=value: value)
                 self.assertEqual(result, expected)
 
-    def test_snapshot_with_tab_ids_stays_schema_7_and_validates(self):
+    def test_schema_7_snapshot_with_tab_ids_migrates_and_validates(self):
         from workspace_state import checkpoint
         snapshot = {**checkpoint.migrate({"version": 7, "sessions": []}), "version": 7}
         panes = self.captured({"%10": self.TAB})
         snapshot["sessions"] = [{"name": "work", "windows": [{
             "index": 2, "name": "x", "layout": "l", "panes": panes}]}]
         storage.validate(snapshot)
-        self.assertEqual(checkpoint.CURRENT_VERSION, 7)
+        self.assertEqual(checkpoint.migrate(snapshot)["version"], checkpoint.CURRENT_VERSION)
         self.assertEqual(checkpoint.migrate(snapshot)["sessions"][0]["windows"][0]["panes"][0]["tab_id"], self.TAB)

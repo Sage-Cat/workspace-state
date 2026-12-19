@@ -276,7 +276,8 @@ def _report_carried_dashboards(tabs: list[str]) -> None:
 def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
                  only: Collection[str] | None = None, context=None,
                  include_native_ids: bool = False, native_window_ids: frozenset[int] | None = None,
-                 previous_browsers: dict[str, Any] | None = None) -> dict[str, Any]:
+                 previous_browsers: dict[str, Any] | None = None,
+                 strict_close: bool = False) -> dict[str, Any]:
     """Capture each category independently.
 
     Category capture is read-only; only the coordinator merges it into the
@@ -314,7 +315,9 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
 
     jobs = {
         "terminals": capture_terminals,
-        **{provider.snapshot_key: partial(provider.capture, context.shell, exact_ids, scoped_ids)
+        **{provider.snapshot_key: partial(provider.capture, context.shell,
+                                         {**exact_ids, "strict_close": True}
+                                         if strict_close and provider.name == "vscode" else exact_ids, scoped_ids)
            for provider in providers.PROVIDERS},
     }
     if browsers:
@@ -1165,6 +1168,22 @@ def _restore_terminals(
         return _restore_deck_dashboard(snapshot, args)
     sessions = _filtered_terminal_items(snapshot, args)
     from . import agent_deck, agent_deck_restore, tmux_server
+    if getattr(args, "lifecycle", False):
+        # The durable recipe retains native conversation IDs for manual
+        # recovery. The launch copy recreates only shells and dashboards.
+        sessions = copy.deepcopy(sessions)
+        for session in sessions:
+            for window in session.get("windows", []):
+                for pane in window.get("panes", []):
+                    pane.pop("conversation", None)
+                    pane.pop("codex", None)
+        layout_args = argparse.Namespace(**vars(args))
+        layout_args.verify_codex = False
+        deck_managed = "agent_deck" in snapshot or agent_deck.enabled()
+        if deck_managed:
+            with tmux_server.workspace_socket():
+                return _restore_terminal_layout(snapshot, layout_args, sessions, deck_managed=True)
+        return _restore_terminal_layout(snapshot, layout_args, sessions)
     if "agent_deck" not in snapshot and not agent_deck.enabled():
         return _restore_terminal_layout(snapshot, args, sessions)
     report_status = bool(getattr(args, "login_status", False))
@@ -1960,6 +1979,9 @@ def _targets(category: str | None) -> tuple[str, ...]:
 
 
 def _restore(snapshot: dict[str, Any], args: argparse.Namespace, *, startup: bool = False) -> dict[str, Any]:
+    from .lifecycle_store import configured as lifecycle_configured
+    if lifecycle_configured() and not getattr(args, "lifecycle", False):
+        raise CommandError("legacy restoration is fenced by Workspace Lifecycle Manager")
     if startup and not args.dry_run:
         from . import operations
         owner = operations.current()
@@ -2965,6 +2987,8 @@ def parser() -> argparse.ArgumentParser:
     add_workspace_parser(sub)
     from .browser_reopen import add_parser as add_browser_parser
     add_browser_parser(sub)
+    from .lifecycle import add_parser as add_lifecycle_parser
+    add_lifecycle_parser(sub)
 
     save_parser = sub.add_parser("save", help="replace the saved workspace state")
     save_parser.add_argument(
@@ -3080,6 +3104,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser().parse_args(argv)
         from . import operations
+        if args.command == "lifecycle":
+            return int(args.func(args))
+        from .lifecycle_store import configured as lifecycle_configured
+        if lifecycle_configured():
+            # Old timers, native hooks and workspace commands cannot bypass an
+            # independent parked-workspace fence. Only the new owner may launch.
+            from .lifecycle import cmd_lifecycle
+            if args.command == "show" or (args.command == "workspace" and args.workspace_command == "list"):
+                return cmd_lifecycle(argparse.Namespace(lifecycle_command="list"))
+            if args.command == "save" and getattr(args, "auto", False):
+                return cmd_lifecycle(argparse.Namespace(lifecycle_command="checkpoint", initialize=False,
+                    final=getattr(args, "final", False), accept_closed=False, workspace=None, auto=True))
+            if args.command == "tmux":
+                print("wsctl: legacy tmux hooks are disabled by Workspace Lifecycle Manager", file=sys.stderr)
+                return 0
+            if args.command in {"workspace", "save", "restore", "startup", "forget", "browser", "placement-progress"}:
+                raise CommandError("legacy command is fenced; use wsctl lifecycle")
         if args.command == "tmux":
             # Compatibility hooks never join or judge an operation, even when
             # the inherited context is damaged.
