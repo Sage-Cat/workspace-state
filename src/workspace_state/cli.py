@@ -3113,9 +3113,6 @@ def main(argv: list[str] | None = None) -> int:
             from .lifecycle import cmd_lifecycle
             if args.command == "show" or (args.command == "workspace" and args.workspace_command == "list"):
                 return cmd_lifecycle(argparse.Namespace(lifecycle_command="list"))
-            if args.command == "save" and getattr(args, "auto", False):
-                return cmd_lifecycle(argparse.Namespace(lifecycle_command="checkpoint", initialize=False,
-                    final=getattr(args, "final", False), accept_closed=False, workspace=None, auto=True))
             if args.command == "tmux":
                 print("wsctl: legacy tmux hooks are disabled by Workspace Lifecycle Manager", file=sys.stderr)
                 return 0

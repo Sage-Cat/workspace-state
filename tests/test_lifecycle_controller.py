@@ -89,6 +89,9 @@ class LifecycleControllerTests(TestCase):
 
     def test_login_skips_parked_and_interrupted_and_keeps_other(self):
         self.controller.set("alpha", "parked")
+        beta = self.store.read(self.beta)
+        beta["observation"]["boot_id"] = "old-boot"
+        self.store.write(self.beta, beta)
         self.session.restore_workspace.reset_mock()
         outcomes = self.controller.login()
         self.assertEqual(outcomes["alpha"]["state"], "skipped")
@@ -112,6 +115,20 @@ class LifecycleControllerTests(TestCase):
         self.session.restore_workspace.assert_not_called()
         self.session.close_workspace.assert_not_called()
 
+    def test_repeated_active_does_not_replay_but_explicit_reconcile_does(self):
+        self.controller.set("alpha", "active")
+        self.session.restore_workspace.assert_not_called()
+        self.controller.reconcile("alpha")
+        self.session.restore_workspace.assert_called_once()
+
+    def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
+        state = shell()
+        state["workspaces"] = [item for item in state["workspaces"] if item["name"] != "Beta"]
+        self.desktop.return_value = state
+        result = self.controller.checkpoint()
+        self.assertEqual(result["alpha"]["state"], "verified")
+        self.assertEqual(result["beta"]["state"], "failed")
+
     def test_checkpoint_failure_is_scoped_and_park_fence_survives(self):
         self.controller.set("alpha", "parked")
         before = self.store.read(self.alpha)
@@ -130,6 +147,16 @@ class LifecycleControllerTests(TestCase):
             self.controller.set("alpha", "active")
         self.session.restore_workspace.assert_not_called()
         self.assertEqual(self.controller.list()["workspaces"][0]["observed"], "unknown")
+
+    def test_migration_changed_source_publishes_nothing(self):
+        coordinator = lifecycle.Controller(Configuration(self.config.workspaces, {}, {}, False),
+                                           Store(Path(self.tmp.name) / "fresh"))
+        manifest = {"workspaces": {}, "unassigned": [], "warnings": [], "source_digests": {"a": "one"}}
+        with patch.object(lifecycle.state_store, "load_config", return_value=coordinator.config), \
+                patch("workspace_state.lifecycle_migration.plan_migration", side_effect=[manifest, {**manifest, "source_digests": {"a": "two"}}]):
+            with self.assertRaisesRegex(StateError, "sources changed"):
+                coordinator.migrate(source=Path(self.tmp.name), apply=True)
+        self.assertFalse(coordinator.store.root.exists())
 
     def test_global_lock_rejects_concurrent_transition(self):
         with workspace_switch._switch_lock():
@@ -152,6 +179,7 @@ class LegacyFenceTests(TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["restore"]), 2)
             self.assertEqual(cli.main(["workspace", "off", "Alpha"]), 2)
+            self.assertEqual(cli.main(["save", "--auto"]), 2)
         restore.assert_not_called()
         switch.assert_not_called()
 

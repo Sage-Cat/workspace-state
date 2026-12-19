@@ -316,6 +316,9 @@ class _Plan:
             self.quarantine(source, "unsupported_checkpoint", raw)
             self.fence({archive_owner} if archive_owner else self.rows, "Checkpoint schema is invalid or unsupported")
             return None
+        if snapshot.get("capture_errors") or snapshot.get("capture_warnings"):
+            self.quarantine(source, "incomplete_capture", {key: snapshot[key] for key in ("capture_errors", "capture_warnings") if key in snapshot})
+            self.fence({archive_owner} if archive_owner else self.rows, "Incomplete legacy capture requires review")
         empty = _empty(snapshot)
         clean = deepcopy(empty)
         known = set().union(*CATEGORY_FIELDS.values())

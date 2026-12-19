@@ -23,7 +23,7 @@ SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROPERTIES = ("LoadState", "ActiveState", "InvocationID", "ControlGroup", "Slice", "Transient",
-              "MainPID", "SendSIGKILL", "KillMode", "Restart")
+              "MainPID", "SendSIGKILL", "KillMode", "Restart", "Type", "ExitType", "Job")
 UNIT_SUFFIX = re.compile(r"[a-f0-9]{32}\.service\Z")
 
 
@@ -50,13 +50,16 @@ def _unit_prefix(workspace: Workspace) -> str:
 
 
 def _argv_digest(app: Application) -> str:
-    policy = {"argv": app.argv, "stateless": app.stateless, "restart_on_failure": app.restart_on_failure}
+    policy = {"argv": app.argv, "stateless": app.stateless, "restart_on_failure": app.restart_on_failure,
+              "headless": app.headless}
     return hashlib.sha256(json.dumps(policy, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def prepare_launch(workspace: Workspace, app: Application) -> dict:
     if app.workspace != workspace.id:
         raise StateError("application does not belong to this workspace")
+    if not app.headless or app.restart_on_failure:
+        raise StateError("managed applications must be headless and cannot automatically restart an unverified invocation")
     return {"version": 1, "workspace": workspace.id, "application": app.id,
             "boot_id": boot_id(), "unit": _unit_prefix(workspace) + uuid.uuid4().hex + ".service",
             "slice": slice_name(workspace), "argv_digest": _argv_digest(app), "state": "planned"}
@@ -102,7 +105,9 @@ def _matches(receipt: dict, properties: dict[str, str]) -> bool:
                 and properties.get("ControlGroup") == group
                 and properties.get("Slice") == receipt["slice"]
                 and properties.get("Transient") == "yes"
-                and properties.get("SendSIGKILL") == "no" and properties.get("KillMode") == "control-group")
+                and properties.get("SendSIGKILL") == "no" and properties.get("KillMode") == "control-group"
+                and properties.get("Restart") == "no" and properties.get("Type") == "exec"
+                and properties.get("ExitType") == "cgroup")
 
 
 def _read_counter(directory: Path, filename: str) -> str | None:
@@ -143,7 +148,7 @@ def launch(workspace: Workspace, app: Application, planned: dict, *, before_effe
     if existing.get("LoadState") != "not-found":
         raise StateError("unconfirmed workspace launch already exists; inspect it before retrying")
     before_effect()
-    argv = [SYSTEMD_RUN, "--user", "--quiet", f"--unit={planned['unit']}", f"--slice={planned['slice']}",
+    argv = [SYSTEMD_RUN, "--user", "--quiet", "--expand-environment=no", f"--unit={planned['unit']}", f"--slice={planned['slice']}",
             "--property=Type=exec", "--property=ExitType=cgroup", "--property=CollectMode=inactive-or-failed",
             "--property=KillMode=control-group", "--property=SendSIGKILL=no", "--property=TimeoutStopSec=8s",
             "--property=Restart=on-failure" if app.restart_on_failure else "--property=Restart=no",
@@ -155,6 +160,8 @@ def launch(workspace: Workspace, app: Application, planned: dict, *, before_effe
     if not _matches(receipt, properties) or properties.get("ActiveState") != "active":
         raise StateError("the started unit could not be confirmed; it was left unchanged")
     receipt["measured"] = measure(receipt["control_group"])
+    if not receipt["measured"]["populated"] or not _matches(receipt, _show(receipt["unit"])):
+        raise StateError("the started unit ended before its invocation and population could be confirmed")
     return receipt
 
 
@@ -162,6 +169,11 @@ def observe(workspace: Workspace, app: Application, receipt: dict) -> dict:
     _validate_plan(workspace, app, receipt)
     invocation = receipt.get("invocation_id")
     group = receipt.get("control_group")
+    if receipt.get("state") == "planned" or receipt.get("absence_after_boot"):
+        if receipt.get("boot_id") != boot_id() and _show(receipt["unit"]).get("LoadState") == "not-found":
+            return {**receipt, "state": "stopped", "absence_after_boot": True,
+                    "measured": {"cgroup_present": False, "populated": False}}
+        raise StateError("workspace launch has no confirmed invocation; inspect before retrying")
     if (not isinstance(invocation, str) or not re.fullmatch(r"[a-f0-9]{32}", invocation)
             or not isinstance(group, str) or not group.endswith(f"/{receipt['slice']}/{receipt['unit']}")):
         raise StateError("workspace launch has no confirmed invocation; inspect it before retrying")
@@ -178,6 +190,8 @@ def observe(workspace: Workspace, app: Application, receipt: dict) -> dict:
     if not _matches(receipt, properties):
         raise StateError("runtime ownership no longer matches its recorded invocation")
     observed = measure(receipt["control_group"])
+    if not observed["populated"] and (properties.get("ActiveState") not in {"inactive", "failed"} or properties.get("Job")):
+        raise StateError("owned unit is empty but has not reached an inactive terminal state")
     return {**receipt, "state": "running" if observed["populated"] else "stopped", "measured": observed}
 
 
@@ -205,6 +219,31 @@ def _window_in_group(shell: dict, group: str) -> bool:
     return False
 
 
+def verify_headless(workspace: Workspace, app: Application, receipt: dict, shell: dict) -> dict:
+    observed = observe(workspace, app, receipt)
+    if observed["state"] == "running" and _window_in_group(shell, receipt["control_group"]):
+        raise StateError(f"managed application {app.id} owns a GUI window; release/restore cannot be proved safe")
+    return observed
+
+
+def verify_absent(workspace: Workspace, app_id: str, receipt: dict) -> None:
+    # Explicit retirement does not execute a command or signal a process. It
+    # can resolve a receipt even after the approved application was removed.
+    prefix = _unit_prefix(workspace)
+    unit = receipt.get("unit")
+    if (receipt.get("version") != 1 or receipt.get("workspace") != workspace.id
+            or receipt.get("application") != app_id or receipt.get("slice") != slice_name(workspace)
+            or not isinstance(unit, str) or not unit.startswith(prefix)
+            or not UNIT_SUFFIX.fullmatch(unit[len(prefix):])
+            or _show(unit).get("LoadState") != "not-found"):
+        raise StateError("only a verified absent workspace unit can be explicitly retired")
+    group = receipt.get("control_group")
+    if group is not None and (not isinstance(group, str) or not group.endswith(f"/{receipt['slice']}/{unit}")):
+        raise StateError("invalid recorded cgroup for retirement")
+    if group and receipt.get("boot_id") == boot_id() and measure(group)["populated"]:
+        raise StateError("the recorded cgroup is still populated")
+
+
 def stop(workspace: Workspace, app: Application, receipt: dict, *, shell_supplier: Callable[[], dict],
          before_effect: Callable[[], None]) -> dict:
     if not app.stateless:
@@ -216,9 +255,9 @@ def stop(workspace: Workspace, app: Application, receipt: dict, *, shell_supplie
     if _window_in_group(shell_supplier(), group):
         raise StateError("owned service still has a window; leave it running")
     # Recheck ownership after the inventory; unit names are never reused.
+    before_effect()
     if not _matches(receipt, _show(receipt["unit"])):
         raise StateError("runtime ownership changed before stop")
-    before_effect()
     _command([SYSTEMCTL, "--user", "stop", receipt["unit"]], timeout=12)
     after = observe(workspace, app, receipt)
     if after["state"] != "stopped" or after["measured"].get("populated") is not False:
@@ -256,7 +295,12 @@ def priorities(workspace: Workspace, receipts: list[tuple[Application, dict]], d
         settings.append(f"IOWeight={io}")
     if settings:
         before_effect()
+        if ({item.name for item in directory.iterdir() if item.is_dir()} != children
+                or any(not _matches(item, _show(item["unit"])) for item in live)):
+            raise StateError("workspace slice ownership changed before the priority update")
         _command([SYSTEMCTL, "--user", "set-property", "--runtime", slice_name(workspace), *settings])
+        if {item.name for item in directory.iterdir() if item.is_dir()} != children:
+            raise StateError("workspace slice membership changed during the priority update")
         if f"CPUWeight={cpu}" in settings:
             result["cpu"] = "verified" if _read_counter(directory, "cpu.weight") == str(cpu) else "unverified"
         if io is not None and f"IOWeight={io}" in settings:

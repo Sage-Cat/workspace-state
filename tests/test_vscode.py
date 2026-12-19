@@ -459,9 +459,11 @@ class SwitchPolicyTests(unittest.TestCase):
         native = {"id": 1, "pid": 123, "app_id": "code"}
         saved = {**project(), "_native_id": 1, "_vscode_instance": "one"}
         with patch.object(vscode, "capture_shell", return_value={"available": True, "windows": [native]}), \
-                patch.object(vscode, "_verify_native_image"), patch.object(vscode, "_request") as request:
+                patch.object(vscode, "_verify_native_image"), patch.object(vscode, "_verify_scoped_cold_start") as policy, \
+                patch.object(vscode, "_request") as request:
             request.return_value = self.lifecycle_state()
             vscode.verify_switch_close(saved, strict=True)
+            policy.assert_called_once_with(saved["user_data_dir"], strict=True)
             for fields in ({"unsupported_editors": 1}, {"terminal_count": 1}, {"terminal_count": None},
                            {"dirty_count": 1}, {"switch_blockers": [{"kind": "terminal", "label": "job"}]},
                            {"capabilities": ["workspace_switch", "switch_policy"]}, {"workspace_launch_markers": ["marker"]}):
@@ -472,10 +474,16 @@ class SwitchPolicyTests(unittest.TestCase):
     def test_strict_capture_blocks_before_a_close_recipe_is_published(self):
         native = {**PLACEMENT, "id": 1, "pid": 123, "app_id": "code"}
         shell = {"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]}
-        with patch.object(vscode._LiveWindows, "get") as live, patch.object(vscode, "_verify_native_image"):
+        with patch.object(vscode._LiveWindows, "get") as live, patch.object(vscode, "_verify_native_image"), \
+                patch.object(vscode, "_verify_scoped_cold_start") as policy:
             live.return_value = [{**self.lifecycle_state(), "instance": "one", "shell": native}]
             captured = vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
             self.assertEqual(captured["windows"][0]["_native_id"], 1)
+            policy.assert_called_once_with(captured["windows"][0]["user_data_dir"], strict=True)
+            policy.side_effect = CommandError("cold launch unsafe")
+            with self.assertRaisesRegex(CommandError, "cold launch unsafe"):
+                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
+            policy.side_effect = None
             live.return_value = [{**self.lifecycle_state(terminal_count=1), "instance": "one", "shell": native}]
             with self.assertRaisesRegex(vscode.UnsafeEditorState, "integrated terminals"):
                 vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)

@@ -13,6 +13,23 @@ Native HUD screenshot with example data. [More screenshots](docs/visual-guide.md
 - Keep the last good checkpoint when a new capture is incomplete.
 - Show restoration progress and reported application problems in Login HUD.
 
+## Workspace Lifecycle Manager
+
+The opt-in lifecycle mode keeps permanent GNOME workspace slots and independent
+workspace checkpoints. It supports Active, Background and Parked states,
+profiles, explicit resource ownership, and a Login HUD management panel.
+Providers verify content and window placement before reporting success. Shared
+processes and applications with unverified or unsaved work require manual
+resolution. The lifecycle owner restores layouts without replaying agent tasks.
+
+- [Architecture and ownership](docs/lifecycle-manager/architecture.md)
+- [Configuration, lifecycle commands and recovery](docs/lifecycle-manager/configuration.md)
+- [Installation, migration, ownership handover and rollback](docs/lifecycle-manager/installation.md)
+- [Validation and limitations](docs/lifecycle-manager/evidence.md)
+
+Existing deployments retain the legacy behavior described below until they
+explicitly migrate and enable lifecycle mode. Do not enable both restore owners.
+
 ## Install
 
 Use [Desktop Workspace](https://github.com/Sage-Cat/desktop-workspace) for a

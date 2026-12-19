@@ -740,8 +740,10 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
             # Recheck the native image even when using an older Code companion.
             live = _bound_project_state(live, window, require_proof=True)
         item = _project(live)
-        if strict_close and item["kind"] not in {"folder", "workspace"}:
-            raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
+        if strict_close:
+            if item["kind"] not in {"folder", "workspace"}:
+                raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
+            _verify_scoped_cold_start(item["user_data_dir"], strict=True)
         if live.get("workspace_launch_markers"):
             raise CommandError("A scoped VS Code restoration is still in progress")
         item["placement"] = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}
@@ -830,8 +832,10 @@ def verify_switch_close(saved: dict, *, strict: bool = False) -> None:
         state = _bound_project_state(state, matches[0], require_proof=strict or saved.get("product") is not None)
     if strict and (problem := _strict_close_problem(state)):
         raise UnsafeEditorState(problem)
-    if strict and saved.get("kind") not in {"folder", "workspace"}:
-        raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
+    if strict:
+        if saved.get("kind") not in {"folder", "workspace"}:
+            raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
+        _verify_scoped_cold_start(saved["user_data_dir"], strict=True)
     blockers = switch_blockers(state)
     blocked = (state.get("dirty_count") != 0 or state.get("unsupported_editors") != 0) if blockers is None else bool(blockers)
     if (_identity(_project(state)) != _identity(saved) or blocked

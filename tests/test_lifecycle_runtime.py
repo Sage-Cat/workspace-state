@@ -28,18 +28,19 @@ class RuntimeTests(TestCase):
         (self.directory / "memory.current").write_text("16384\n")
         self.properties = {"LoadState": "loaded", "ActiveState": "active", "InvocationID": "a" * 32,
                            "ControlGroup": self.group, "Slice": self.plan["slice"], "Transient": "yes",
-                           "SendSIGKILL": "no", "KillMode": "control-group"}
+                           "SendSIGKILL": "no", "KillMode": "control-group", "Restart": "no", "Type": "exec", "ExitType": "cgroup"}
         self.receipt = {**self.plan, "state": "running", "invocation_id": "a" * 32, "control_group": self.group}
 
     def test_launch_is_exact_unit_with_no_forced_kill(self):
         before = Mock()
-        with patch.object(runtime, "_show", side_effect=[{"LoadState": "not-found"}, self.properties]), \
+        with patch.object(runtime, "_show", side_effect=[{"LoadState": "not-found"}, self.properties, self.properties]), \
                 patch.object(runtime, "_command") as command:
             actual = runtime.launch(self.ws, self.app, self.plan, before_effect=before)
         self.assertEqual(actual["invocation_id"], "a" * 32)
         self.assertTrue(actual["measured"]["populated"])
         argv = command.call_args.args[0]
         self.assertIn("--property=SendSIGKILL=no", argv)
+        self.assertIn("--expand-environment=no", argv)
         self.assertEqual(argv[-2:], list(self.app.argv))
         before.assert_called_once()
 
@@ -50,6 +51,26 @@ class RuntimeTests(TestCase):
             with self.assertRaises(StateError):
                 runtime.stop(self.ws, self.app, self.plan, shell_supplier=lambda: {}, before_effect=lambda: None)
         command.assert_not_called()
+
+    def test_unconfirmed_absence_on_new_boot_and_explicit_retirement(self):
+        with patch.object(runtime, "_show", return_value={"LoadState": "not-found"}):
+            runtime.verify_absent(self.ws, self.app.id, self.plan)
+            with self.assertRaises(StateError):
+                runtime.observe(self.ws, self.app, self.plan)
+            with patch.object(runtime, "boot_id", return_value="new-boot"):
+                result = runtime.observe(self.ws, self.app, self.plan)
+                self.assertEqual(result["state"], "stopped")
+                self.assertTrue(result["absence_after_boot"])
+
+    def test_retire_refuses_populated_or_loaded_unit(self):
+        with patch.object(runtime, "_show", return_value=self.properties):
+            with self.assertRaises(StateError):
+                runtime.verify_absent(self.ws, self.app.id, self.receipt)
+        with patch.object(runtime, "_show", return_value={"LoadState": "not-found"}):
+            with self.assertRaises(StateError):
+                runtime.verify_absent(self.ws, self.app.id, self.receipt)
+            (self.directory / "cgroup.events").write_text("populated 0\n")
+            runtime.verify_absent(self.ws, self.app.id, self.receipt)
 
     def test_stop_rejects_changed_invocation_or_policy_or_window(self):
         no_effect = Mock()
@@ -72,6 +93,7 @@ class RuntimeTests(TestCase):
         def command(*args, **kwargs):
             (self.directory / "cgroup.events").write_text("populated 0\n")
             (self.directory / "memory.current").write_text("0\n")
+            self.properties["ActiveState"] = "inactive"
             return ""
         with patch.object(runtime, "_show", return_value=self.properties), \
                 patch.object(runtime, "_window_in_group", return_value=False), patch.object(runtime, "_command", side_effect=command) as run:
@@ -80,6 +102,12 @@ class RuntimeTests(TestCase):
         self.assertFalse(result["measured"]["populated"])
         self.assertEqual(result["before_stop"]["memory_bytes"], 16384)
         self.assertEqual(run.call_args.args[0][-2:], ["stop", self.receipt["unit"]])
+
+    def test_empty_active_unit_cannot_be_replaced(self):
+        (self.directory / "cgroup.events").write_text("populated 0\n")
+        with patch.object(runtime, "_show", return_value=self.properties):
+            with self.assertRaisesRegex(StateError, "inactive terminal state"):
+                runtime.observe(self.ws, self.app, self.receipt)
 
     def test_weights_verify_kernel_and_shared_slice_refused(self):
         parent = self.directory.parent

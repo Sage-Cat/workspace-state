@@ -92,6 +92,12 @@ class LifecycleMigrationTests(unittest.TestCase):
                 storage.validate(row["snapshot"])
         return result
 
+    def test_incomplete_checkpoint_fences_imported_workspace_intent(self):
+        self.write("snapshots/current.json", snapshot(capture_errors={"vscode": ["missing"]}))
+        result = self.plan()
+        self.assertTrue(all(row["attention"] for row in result["workspaces"].values()))
+        self.assertTrue(any(row["kind"] == "incomplete_capture" for row in result["unassigned"]))
+
     def test_projects_valid_recipes_by_exact_name(self):
         data = snapshot(vscode=editors(vscode("project")),
                         file_manager={"provider": "nemo", "desktop_id": "nemo.desktop", "windows": [nemo("folder")]},

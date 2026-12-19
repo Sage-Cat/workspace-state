@@ -1647,6 +1647,10 @@ def prune_disabled(report=None) -> int:
     """
     from . import cli
     say = report or (lambda _message: None)
+    from .lifecycle_store import configured
+    if configured():
+        say("Legacy workspace pruning is fenced by lifecycle mode")
+        return 0
     deadline = time.monotonic() + PRUNE_WAIT_SECONDS
     while True:
         try:
@@ -1712,6 +1716,9 @@ def _list(args: argparse.Namespace) -> int:
 
 def cmd_workspace(args: argparse.Namespace) -> int:
     from . import cli
+    from .lifecycle_store import configured
+    if configured():
+        raise CommandError("legacy workspace commands are fenced; use wsctl lifecycle")
     if args.workspace_command == "list":
         return _list(args)
 

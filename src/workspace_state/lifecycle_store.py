@@ -53,6 +53,7 @@ class Application:
     argv: tuple[str, ...]
     stateless: bool = False
     restart_on_failure: bool = False
+    headless: bool = True
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,9 @@ def load_config(path: Path | None = None) -> Configuration:
     path = path or config_path()
     try:
         with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise StateError("lifecycle configuration must be owned by the user and protected against other writers")
             document = tomllib.load(stream)
     except (OSError, ValueError) as error:
         raise StateError(f"cannot read lifecycle configuration: {error}") from error
@@ -116,11 +120,15 @@ def load_config(path: Path | None = None) -> Configuration:
                                                    for item in safe_apps)
                 or len(set(safe_apps)) != len(safe_apps)):
             raise StateError(f"workspace {identifier} has invalid close-safe application IDs")
+        background_io = _weight(row.get("background_io_weight"), optional=True)
+        active_io = _weight(row.get("active_io_weight"), optional=True)
+        if background_io is not None or active_io is not None:
+            background_io = 20 if background_io is None else background_io
+            active_io = 100 if active_io is None else active_io
         workspaces[identifier] = Workspace(
             identifier, name, _weight(row.get("background_cpu_weight", 20)),
             _weight(row.get("active_cpu_weight", 100)),
-            _weight(row.get("background_io_weight"), optional=True),
-            _weight(row.get("active_io_weight"), optional=True),
+            background_io, active_io,
             tuple(safe_apps),
         )
     profiles = document.get("profiles", {})
@@ -145,7 +153,7 @@ def load_config(path: Path | None = None) -> Configuration:
             raise StateError(f"application {identifier} needs an explicit absolute executable and argument array")
         stateless = row.get("stateless", False)
         restart = row.get("restart_on_failure", False)
-        if type(stateless) is not bool or type(restart) is not bool or (restart and not stateless):
+        if (type(stateless) is not bool or restart is not False or row.get("headless") is not True):
             raise StateError(f"application {identifier} has an invalid stop/restart policy")
         applications[identifier] = Application(identifier, row["workspace"], tuple(argv), stateless, restart)
     return Configuration(workspaces, profiles, applications, document.get("enabled", False))
@@ -155,12 +163,17 @@ def configured() -> bool:
     """A malformed existing config must fail closed, even for legacy commands."""
     path = config_path()
     if not path.exists() and not path.is_symlink():
+        # Removing the configuration must not silently re-enable the legacy
+        # global owner while independent workspace intent still exists.
+        root = data_home() / "lifecycle"
+        if root.exists() or root.is_symlink():
+            raise StateError("lifecycle state exists but its configuration is missing; restoration is fenced")
         return False
     return load_config(path).enabled
 
 
-def _private_directory(path: Path) -> None:
-    if not path.exists():
+def _private_directory(path: Path, *, create: bool = True) -> None:
+    if not path.exists() and create:
         if not path.parent.exists():
             _private_directory(path.parent)
         try:
@@ -179,6 +192,13 @@ def _private_directory(path: Path) -> None:
 
 
 def _read_private(path: Path) -> dict:
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate lifecycle record key")
+            value[key] = item
+        return value
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
@@ -186,7 +206,7 @@ def _read_private(path: Path) -> dict:
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
                     or info.st_size > 32 * 1024 * 1024):
                 raise StateError(f"lifecycle state file is not private: {path.name}")
-            value = json.load(stream)
+            value = json.load(stream, object_pairs_hook=unique)
     except FileNotFoundError:
         raise
     except (OSError, ValueError) as error:
@@ -234,6 +254,35 @@ def _validate_state(workspace: Workspace, state: dict) -> None:
         raise StateError(f"invalid transition journal for {workspace.id}")
     if state["phase"] != "idle" and transition is None:
         raise StateError(f"missing transition journal for {workspace.id}")
+    if any(not isinstance(key, str) or not isinstance(receipt, dict)
+           for key, receipt in state["receipts"].items()):
+        raise StateError(f"invalid operation receipt for {workspace.id}")
+    if not isinstance(state.get("retained_conversations", {}), dict):
+        raise StateError(f"invalid retained conversation references for {workspace.id}")
+    if any(not isinstance(key, str) or not isinstance(receipt, dict)
+           or receipt.get("workspace") != workspace.id or receipt.get("application") != key
+           for key, receipt in state["runtime"].items()):
+        raise StateError(f"invalid runtime receipt for {workspace.id}")
+    if (state["phase"] == "parking" or transition and "originals" in transition) and (not isinstance(transition.get("originals"), dict)
+            or not isinstance(transition.get("epoch"), str) or not isinstance(transition.get("boot_id"), str)
+            or transition.get("name") != workspace.name or not isinstance(transition.get("close_safe_apps"), list)
+            or any(not isinstance(item, str) for item in transition["close_safe_apps"])):
+        raise StateError(f"invalid parking journal for {workspace.id}")
+    for witnesses in (state.get("checkpoint_windows", {}), (transition or {}).get("originals", {})):
+        if not isinstance(witnesses, dict) or any(
+                not isinstance(key, str) or not key.isdecimal() or not isinstance(value, dict)
+                or type(value.get("pid")) is not int or value["pid"] <= 0
+                or type(value.get("workspace")) is not int for key, value in witnesses.items()):
+            raise StateError(f"invalid window witnesses for {workspace.id}")
+    for receipt in state["receipts"].values():
+        witness = receipt.get("witness")
+        if witness is not None and (not isinstance(witness, dict) or any(
+                type(witness.get(key)) is not int for key in ("id", "pid", "workspace"))):
+            raise StateError(f"invalid operation window witness for {workspace.id}")
+    if not isinstance(state.get("trusted_tmux", {}), dict) or any(
+            not isinstance(name, str) or not isinstance(identity, dict)
+            for name, identity in state.get("trusted_tmux", {}).items()):
+        raise StateError(f"invalid tmux receipts for {workspace.id}")
     if state["observed"] == "parked" and state["phase"] == "idle" and state["desired"] != "parked":
         raise StateError(f"inconsistent parked state for {workspace.id}")
 
@@ -250,6 +299,8 @@ class Store:
 
     def read(self, workspace: Workspace) -> dict:
         try:
+            _private_directory(self.root, create=False)
+            _private_directory(self._workspace_dir(workspace), create=False)
             state = _read_private(self._state_path(workspace))
         except FileNotFoundError as error:
             raise StateError(f"workspace {workspace.id} has not been initialized; restoration is fenced") from error
@@ -288,6 +339,9 @@ class Store:
         if digest is None:
             raise StateError(f"no verified checkpoint for {workspace.id}")
         try:
+            _private_directory(self.root, create=False)
+            _private_directory(self._workspace_dir(workspace), create=False)
+            _private_directory(self._checkpoint_path(workspace, digest).parent, create=False)
             document = _read_private(self._checkpoint_path(workspace, digest))
         except FileNotFoundError as error:
             raise StateError(f"missing checkpoint for {workspace.id}") from error
@@ -341,11 +395,27 @@ class Store:
                 state["attention"] = ["Damaged intent was retained; explicitly review the parked workspace before activation"]
                 atomic_json(path, state)
                 return state
-            if current["phase"] != "idle" or current["runtime"]:
-                raise StateError("an unfinished operation or owned runtime must be resolved before checkpoint recovery")
+            if current["runtime"]:
+                raise StateError("owned runtime must be resolved before checkpoint recovery")
+            if current["phase"] != "idle":
+                archived = path.with_name("interrupted-" + recipe_digest(current) + ".json")
+                atomic_json(archived, current)
+                state["migration_blocked"] = True
             # Preserve the existing intent and previous reference for inspection.
             state["revision"] = current["revision"]
-            state["last_good"] = current.get("checkpoint")
+            for field in ("migration", "migration_blocked", "retained_conversations", "retired_runtime"):
+                if field in current and field != "migration_blocked":
+                    state[field] = current[field]
+            if current.get("migration_blocked"):
+                state["migration_blocked"] = True
+            for candidate in (current.get("checkpoint"), current.get("last_good")):
+                if candidate:
+                    try:
+                        self.recipe(workspace, {**current, "checkpoint": candidate})
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                    state["last_good"] = candidate
+                    break
             state["attention"] = ["Recovered an explicit generation; workspace remains fenced until activation"]
         return self.write(workspace, state)
 
@@ -358,9 +428,24 @@ class Store:
         storage.validate(snapshot)
         digest = recipe_digest(snapshot)
         old = state.get("checkpoint")
+        previous = None
         if old is not None:
             # Never turn an unreadable checkpoint into an implicitly accepted loss.
-            self.recipe(workspace, state)
+            previous = self.recipe(workspace, state)
+        state = copy.deepcopy(state)
+        # Native CLI conversation identities belong to the saved work, even
+        # when a subsequent verified capture contains the restored empty shell.
+        # These references are for explicit manual recovery only.
+        from .conversations import identity, record
+        retained = state.setdefault("retained_conversations", {})
+        for recipe in (previous, snapshot):
+            for session in (recipe or {}).get("sessions", []):
+                for window in session.get("windows", []):
+                    for pane in window.get("panes", []):
+                        if (found := identity(pane)) is not None:
+                            key = found[0] + ":" + found[1]
+                            retained[key] = {"conversation": record(pane), "session": session["name"],
+                                             "window": window["index"], "pane": pane["index"], "cwd": pane["cwd"]}
         if old == digest:
             return self.write(workspace, state)
         directory = self._checkpoint_path(workspace, digest).parent
@@ -377,7 +462,11 @@ class Store:
         # Verify the exact durable bytes before any external effect may use them.
         self.recipe(workspace, value)
         result = self.write(workspace, value)
-        self._prune(workspace, result)
+        try:
+            self._prune(workspace, result)
+        except OSError:
+            # Housekeeping must never invalidate a successfully published pointer.
+            pass
         return result
 
     def _prune(self, workspace: Workspace, state: dict) -> None:

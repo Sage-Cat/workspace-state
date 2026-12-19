@@ -44,7 +44,8 @@ class LifecycleStoreTests(TestCase):
 
     def test_corrupt_intent_never_falls_back_to_active(self):
         state = self.store.publish(self.one, initial_state(self.one), snapshot())
-        state.update(desired="parked", observed="partial", phase="parking", transition={"token": "operation"})
+        state.update(desired="parked", observed="partial", phase="parking", transition={"token": "operation",
+                     "name": self.one.name, "epoch": "fixture", "boot_id": "boot", "originals": {}, "close_safe_apps": []})
         parked = self.store.write(self.one, state)
         self.assertEqual(self.store.read(self.one)["desired"], "parked")
         self.store._state_path(self.one).write_text('{')
@@ -108,6 +109,18 @@ class LifecycleStoreTests(TestCase):
         self.assertEqual(self.store.read(self.one), recovered)
         self.assertEqual(len(list(path.parent.glob("damaged-*.json"))), 1)
         self.assertTrue(self.store.history(self.one)[0]["valid"])
+        again = self.store.recover(self.one, old["checkpoint"])
+        self.assertTrue(again["migration_blocked"])
+
+    def test_corrupted_nested_state_is_fenced_and_other_workspace_readable(self):
+        first = self.store.publish(self.one, initial_state(self.one), snapshot())
+        second = self.store.publish(self.two, initial_state(self.two), snapshot("Research"))
+        for fields in ({"receipts": {"window-1": {"witness": {"id": []}}}},
+                       {"checkpoint_windows": {"1": None}}, {"runtime": {"x": [1]}}):
+            self.store._state_path(self.one).write_text(json.dumps({**first, **fields}))
+            with self.assertRaises(StateError):
+                self.store.read(self.one)
+            self.assertEqual(self.store.read(self.two), second)
 
     def test_config_requires_complete_profiles_and_safe_arguments(self):
         cfg = self.root / "lifecycle.toml"
@@ -123,6 +136,7 @@ research="parked"
 workspace="writing"
 argv=["/usr/bin/sleep", "30"]
 stateless=true
+headless=true
 '''
         cfg.write_text(text)
         config = load_config(cfg)

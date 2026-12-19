@@ -226,6 +226,9 @@ def reopen(args: argparse.Namespace) -> int:
 
 
 def cmd_browser(args: argparse.Namespace) -> int:
+    from .lifecycle_store import configured
+    if configured():
+        raise ReopenRefused("legacy browser reopening is fenced; use wsctl lifecycle")
     try:
         with _restore_lock():
             return reopen(args)

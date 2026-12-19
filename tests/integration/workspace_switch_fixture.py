@@ -92,6 +92,24 @@ def bridge_systemd() -> None:
         return run_command(arguments, *args, **kwargs)
 
     subprocess.run = run
+    # In the disposable fixture only, crash a distinct wsctl worker after an
+    # observed native effect but before it can write the verified receipt.
+    if os.environ.get('WSCTL_FIXTURE_INTERRUPT') == 'close':
+        from workspace_state import desktop
+        original_close = desktop.close_window
+
+        def interrupt_close(*args, **kwargs):
+            original_close(*args, **kwargs)
+            os._exit(77)
+        desktop.close_window = interrupt_close
+    elif os.environ.get('WSCTL_FIXTURE_INTERRUPT') == 'restore':
+        from workspace_state import lifecycle_session
+        original_restore = lifecycle_session._restore_item
+
+        def interrupt_restore(*args, **kwargs):
+            original_restore(*args, **kwargs)
+            os._exit(78)
+        lifecycle_session._restore_item = interrupt_restore
 
 
 def run(root: Path, output: Path, wsctl_source: Path, results: list[dict]) -> None:
@@ -135,8 +153,10 @@ DBusActivatable=false
             raise RuntimeError(f'{arguments} exited {process.returncode}: {process.stdout}{process.stderr}')
         return process.stdout
 
-    def wsctl(*arguments, timeout=20, startup_context=None, code=0):
+    def wsctl(*arguments, timeout=20, startup_context=None, code=0, interrupt=None):
         env = wsctl_env if startup_context is None else {**wsctl_env, 'WSCTL_OPERATION_CONTEXT': startup_context}
+        if interrupt is not None:
+            env = {**env, 'WSCTL_FIXTURE_INTERRUPT': interrupt}
         return command([str(wsctl_source / 'bin/wsctl'), *arguments], env=env, timeout=timeout, code=code)
 
     def winctl(*arguments, code=0):
@@ -351,3 +371,36 @@ three="background"
     assert [item['name'] for item in winctl('state')['workspaces']] == names
     assert (root / 'launches').read_text().splitlines() == counts + [CALCULATOR]
     record('lifecycle-activation-and-background-verified-native-placement-and-no-duplicate')
+
+    # A normal capture after restore recognizes the new native occurrence,
+    # and a second park does not require accepting deliberate-close loss.
+    capture = json.loads(wsctl('lifecycle', 'checkpoint', '--workspace', 'two'))
+    assert capture['two']['state'] == 'verified', capture
+    verified = json.loads(state_file.read_text())['checkpoint']
+    wsctl('lifecycle', 'set', 'two', 'parked', interrupt='close', code=77)
+    deadline = time.monotonic() + 8
+    while calculator() is not None and time.monotonic() < deadline:
+        time.sleep(.1)
+    assert calculator() is None
+    interrupted = json.loads(state_file.read_text())
+    assert interrupted['desired'] == 'parked' and interrupted['phase'] == 'parking'
+    assert interrupted['checkpoint'] and any(item['state'] == 'requested' for item in interrupted['receipts'].values())
+    assert (root / 'data/workspace-state/lifecycle/two/checkpoints' / (verified + '.json')).is_file()
+    login = json.loads(wsctl('lifecycle', 'login', code=3))
+    assert login['two']['state'] == 'skipped' and calculator() is None
+    wsctl('lifecycle', 'set', 'two', 'parked')
+    assert json.loads(state_file.read_text())['observed'] == 'parked'
+    record('lifecycle-repeat-checkpoint-and-process-interruption-after-native-close')
+
+    wsctl('lifecycle', 'set', 'two', 'active', interrupt='restore', code=78, timeout=60)
+    opened = live_projection(wait_for_window(calculator))
+    partial = json.loads(state_file.read_text())
+    assert partial['phase'] == 'opening' and partial['desired'] == 'active'
+    assert any(item['state'] == 'requested' for item in partial['receipts'].values())
+    launched = (root / 'launches').read_text().splitlines()
+    wsctl('lifecycle', 'set', 'two', 'active', timeout=60)
+    assert live_projection(calculator()) == opened
+    assert (root / 'launches').read_text().splitlines() == launched
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert [item['name'] for item in winctl('state')['workspaces']] == names
+    record('lifecycle-process-interruption-after-restore-reconciles-without-duplicate')

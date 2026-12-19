@@ -49,6 +49,7 @@ gaming = "active"
 # [applications.stateless-helper]
 # workspace = "professional"
 # argv = ["/usr/bin/sleep", "60"]
+# headless = true       # require a dedicated non-GUI process
 # stateless = true       # assert no unsaved or critical work; false by default
 # restart_on_failure = false
 

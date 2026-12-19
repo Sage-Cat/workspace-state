@@ -467,7 +467,7 @@ def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict) -> int | N
 
 
 def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict | None = None,
-                      epoch: str | None = None, receipts: dict | None = None,
+                      epoch: str | None = None, receipts: dict | None = None, trusted_tmux: dict | None = None,
                       before_effect: Callable[[], None], record: Record) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
@@ -483,7 +483,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     targets = _targets(snapshot, name, shell)
     claimed: set[int] = set()
     assignments = {}
-    trusted_sessions = {}
+    trusted_sessions = {name: [identity] for name, identity in (trusted_tmux or {}).items()
+                        if identity.get("boot_id") == operations.boot_id()}
     for receipt in receipts.values():
         if (receipt.get("action") == "restore" and receipt.get("state") == "verified"
                 and receipt.get("boot_id") == operations.boot_id() and isinstance(receipt.get("tmux_identity"), dict)
