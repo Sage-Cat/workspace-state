@@ -11,7 +11,20 @@ guarded disposable VM.
 | Native placement | `python3 tests/integration/run_headless.py --run --output /tmp/window-test` |
 | Native workspace switch and checkpoint | `python3 tests/integration/run_headless.py --run --workspace-switch --output /tmp/workspace-switch-test` |
 | Installed application companions | `python3 tests/integration/run_headless.py --run --companions --output /tmp/companion-test` |
+| Native lifecycle editors and Kitty dashboards | `python3 tests/integration/run_headless.py --run --lifecycle-adapters --output "$HOME/local-test-evidence/native-adapters"` |
 | Real HUD startup behavior in isolated GNOME | `python3 tests/integration/run_hud_headless.py --run --output /tmp/hud-test` |
+
+The native lifecycle adapter check uses private HOME, XDG directories, D-Bus,
+tmux socket directory and GNOME session. VSCodium opens only a synthetic
+project with a disposable companion and tests dirty-state refusal, clean
+closure, cold restoration and monitor placement. Kitty runs a synthetic native
+dashboard that has no conversation or task execution capability. The test
+checks the manual-close fence, restoration and duplicate prevention. It uses
+a private process launcher for the systemd launch boundary. Provide the
+installed Kitty binary via `--kitty-executable` if it is absent from PATH.
+The output directory must be outside `/tmp` so the synthetic editor project
+exercises the ordinary nonvolatile-project capture policy. No reboot or live
+application profile is involved.
 
 See [Testing](../../docs/testing.md) for prerequisites, isolation, exact checks,
 evidence requirements, and the recorded validation results.
