@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from workspace_state import lifecycle, workspace_switch
-from workspace_state.lifecycle_store import Configuration, StateError, Store, Workspace, initial_state
+from workspace_state.lifecycle_store import Application, Configuration, StateError, Store, Workspace, initial_state
 from workspace_state.util import CommandError
 from test_lifecycle_session import native, recipe, shell
 
@@ -295,7 +295,7 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual((rolled_back["desired"], rolled_back["observed"], rolled_back["phase"]),
                          ("parked", "parked", "idle"))
         self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
-        self.assertEqual(rolled_back["transition"], parked["transition"])
+        self.assertEqual(rolled_back["transition"], {**parked["transition"], "originals": {}})
         self.assertNotIn("Beta", self.names())
         self.session.restore_workspace.assert_not_called()
         self.session.close_workspace.assert_called_once()
@@ -331,7 +331,7 @@ class CompactLifecycleTests(TestCase):
             rolled_back = self.controller.set("beta", "parked")
         self.assertEqual(rolled_back["observed"], "parked")
         self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
-        self.assertEqual(rolled_back["transition"], parked["transition"])
+        self.assertEqual(rolled_back["transition"], {**parked["transition"], "originals": {}})
 
     def test_empty_opening_with_no_provider_effect_can_roll_back_and_retry(self):
         parked = self.controller.set("beta", "parked")
@@ -341,13 +341,63 @@ class CompactLifecycleTests(TestCase):
         self.assertIn("Beta", self.names())
         self.assertEqual(self.windows("Beta"), [])
         rolled_back = self.controller.set("beta", "parked")
-        self.assertEqual(rolled_back["transition"], parked["transition"])
+        self.assertEqual(rolled_back["transition"], {**parked["transition"], "originals": {}})
         self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
         self.assertEqual(rolled_back["receipts"], parked["receipts"])
         self.assertNotIn("Beta", self.names())
         self.session.restore_workspace.side_effect = self.restore_workspace
         self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
         self.assertEqual(self.session.restore_workspace.call_args.args[2], parked["transition"]["token"])
+
+    def test_empty_opening_retires_verified_not_started_receipt_without_changing_token(self):
+        parked = self.controller.set("beta", "parked")
+
+        def interrupted(name, snapshot, token, *, before_effect, record, **kwargs):
+            record("window-20", {"action": "restore", "state": "not_started",
+                                 "epoch": "current", "boot_id": "fixture-boot"})
+            raise CommandError("provider never started")
+
+        self.session.restore_workspace.side_effect = interrupted
+        with self.assertRaisesRegex(CommandError, "provider never started"):
+            self.controller.set("beta", "active")
+        rolled_back = self.controller.set("beta", "parked")
+        self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+        self.assertEqual(rolled_back["transition"], {**parked["transition"], "originals": {}})
+        self.assertNotIn("window-20", rolled_back["receipts"])
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(self.session.restore_workspace.call_args.kwargs["original_boot_id"], "fixture-boot")
+
+    def test_interrupted_runtime_stop_has_boot_witness_for_later_opening_rollback(self):
+        beta = self.workspaces["beta"]
+        app = Application("worker", beta.id, ("/usr/bin/sleep", "10"), stateless=True)
+        self.config.applications[app.id] = app
+        state = self.store.read(beta)
+        runtime_receipt = {"workspace": beta.id, "application": app.id}
+        state["runtime"][app.id] = runtime_receipt
+        self.store.write(beta, state)
+        running = {**runtime_receipt, "state": "running", "measured": {"populated": True}}
+        stopped = {**runtime_receipt, "state": "stopped", "measured": {"populated": False}}
+        with patch.object(lifecycle.runtime, "verify_headless", return_value=running), \
+                patch.object(lifecycle.runtime, "observe", return_value=running) as observe, \
+                patch.object(lifecycle.runtime, "stop", side_effect=StateError("interrupted stop")):
+            with self.assertRaisesRegex(StateError, "interrupted stop"):
+                self.controller.set("beta", "parked")
+            partial = self.store.read(beta)
+            self.assertEqual(partial["receipts"]["runtime:worker"], {"action": "stop", "state": "requested",
+                                                                  "boot_id": "fixture-boot", "epoch": "current"})
+            self.session.restore_workspace.side_effect = CommandError("opening interrupted")
+            with self.assertRaisesRegex(CommandError, "opening interrupted"):
+                self.controller.set("beta", "active")
+            self.topology["enable_epoch"] = "new-epoch"
+            observe.return_value = stopped
+            with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+                parked = self.controller.set("beta", "parked")
+            self.assertEqual(parked["observed"], "parked")
+            self.assertEqual(parked["checkpoint"], partial["checkpoint"])
+            self.assertNotIn("runtime:worker", parked["receipts"])
+            self.assertNotIn("Beta", self.names())
 
     def test_verified_absent_opening_receipt_can_be_retired_with_fresh_token(self):
         parked = self.controller.set("beta", "parked")
@@ -367,12 +417,15 @@ class CompactLifecycleTests(TestCase):
         rolled_back = self.controller.set("beta", "parked")
         self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
         self.assertNotEqual(rolled_back["transition"]["token"], parked["transition"]["token"])
-        self.assertEqual(rolled_back["transition"]["originals"], parked["transition"]["originals"])
+        self.assertEqual(rolled_back["transition"]["originals"], {})
         self.assertFalse(any(receipt["action"] == "restore" for receipt in rolled_back["receipts"].values()))
         self.assertNotIn("Beta", self.names())
+        self.topology["enable_epoch"] = "new-epoch"
+        self.assertEqual(self.controller.set("beta", "parked")["observed"], "parked")
         self.session.restore_workspace.side_effect = self.restore_workspace
         self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
         self.assertEqual(self.session.restore_workspace.call_args.args[2], rolled_back["transition"]["token"])
+        self.assertEqual(self.session.restore_workspace.call_args.kwargs["originals"], {})
 
     def test_empty_opening_with_uncertain_restore_cannot_clear_claims(self):
         self.controller.set("beta", "parked")
@@ -535,6 +588,22 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.store.read(self.workspaces["beta"]), before)
         self.session.close_workspace.assert_not_called()
         self.remove.assert_not_called()
+        # Retrying the profile while the two partial slots are physically
+        # present still must leave the original verified workspace running.
+        outcomes = self.controller.profile("focus")
+        self.assertEqual([outcomes[key]["state"] for key in ("alpha", "gamma", "beta")], ["failed"] * 3)
+        self.assertIn("no incoming profile workspace is verified and visible", outcomes["beta"]["detail"])
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([w["id"] for w in self.windows("Beta")], [20])
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        self.session.close_workspace.assert_not_called()
+        self.remove.assert_not_called()
+
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        outcomes = self.controller.profile("focus")
+        self.assertTrue(all(outcome["state"] == "verified" for outcome in outcomes.values()), outcomes)
+        self.assertEqual(self.names(), ["Alpha", "Gamma"])
+        self.assertEqual([w["id"] for w in self.windows("Gamma")], [30])
 
     def test_disjoint_profile_can_park_original_after_one_incoming_workspace_is_verified(self):
         self.controller.set("alpha", "parked")
@@ -636,6 +705,60 @@ class CompactLifecycleTests(TestCase):
             self.controller.reconcile("gamma")
         self.insert.assert_not_called()
         self.session.restore_workspace.assert_not_called()
+
+    def test_missing_slot_reconcile_refuses_checkpoint_with_unresolved_inventory_drift(self):
+        gamma = self.workspaces["gamma"]
+        original = self.windows("Gamma")[0]
+        self.topology["windows"].remove(original)
+        replacement = native(45, 2)
+        self.topology["windows"].append(replacement)
+        self.assertEqual(self.controller.checkpoint(workspace_id="gamma")["gamma"]["state"], "failed")
+        before = self.store.read(gamma)
+        self.assertTrue(before["checkpoint_attention"])
+        self.topology["workspaces"].pop(2)
+        replacement["workspace"] = 0
+        with self.assertRaisesRegex(StateError, "unresolved checkpoint attention"):
+            self.controller.reconcile("gamma")
+        self.assertEqual(self.store.read(gamma), before)
+        self.assertEqual([window["id"] for window in self.windows("Alpha")], [45])
+        self.insert.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_missing_slot_reconcile_retries_an_interrupted_insertion(self):
+        gamma = self.workspaces["gamma"]
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        self.insert.side_effect = CommandError("synthetic insertion refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic insertion refusal"):
+            self.controller.reconcile("gamma")
+        interrupted = self.store.read(gamma)
+        self.assertEqual(interrupted["phase"], "opening")
+        self.assertTrue(interrupted["transition"]["missing_slot_reconcile"])
+        self.assertNotIn("Gamma", self.names())
+        self.session.restore_workspace.assert_not_called()
+        self.insert.side_effect = self.insert_slot
+        self.assertEqual(self.controller.reconcile("gamma")["observed"], "active")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], interrupted["transition"]["token"])
+
+    def test_missing_slot_reconcile_rollback_clears_guard_before_same_boot_relogin(self):
+        gamma = self.workspaces["gamma"]
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        self.session.restore_workspace.side_effect = CommandError("before provider effect")
+        with self.assertRaisesRegex(CommandError, "before provider effect"):
+            self.controller.reconcile("gamma")
+        interrupted = self.store.read(gamma)
+        self.assertTrue(interrupted["transition"]["missing_slot_reconcile"])
+        parked = self.controller.set("gamma", "parked")
+        self.assertEqual(parked["checkpoint"], interrupted["checkpoint"])
+        self.assertEqual(parked["transition"]["token"], interrupted["transition"]["token"])
+        self.assertNotIn("missing_slot_reconcile", parked["transition"])
+        self.topology["enable_epoch"] = "new-epoch"
+        self.assertEqual(self.controller.set("gamma", "parked")["observed"], "parked")
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        self.assertEqual(self.controller.set("gamma", "active")["observed"], "active")
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
 
     def test_missing_slot_reconcile_uses_verified_restore_witnesses_when_recipe_ids_are_historical(self):
         gamma = self.workspaces["gamma"]

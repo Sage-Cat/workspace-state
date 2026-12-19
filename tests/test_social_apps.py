@@ -198,6 +198,43 @@ class SocialAppTests(unittest.TestCase):
         self.tray.assert_not_called()
         self.launch.assert_called_once()
 
+    def test_scoped_tray_action_requires_one_saved_window(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement(), placement()]}
+        with self.assertRaisesRegex(social.ProviderRestoreError, "no matching window"):
+            social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True)
+        self.tray.assert_not_called()
+        self.launch.assert_called_once()
+
+    def test_scoped_tray_action_rejects_changed_epoch_or_new_window(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+
+        def show(*, deadline, before_effect):
+            self.assertTrue(before_effect(123))
+            self.shell["enable_epoch"] = "changed"
+            self.assertFalse(before_effect(123))
+            self.shell["enable_epoch"] = "fixture"
+            self.shell["other_windows"] = [visible("discord", 20)]
+            self.assertFalse(before_effect(123))
+            return False
+
+        self.tray.side_effect = show
+        with patch.object(social, "workspace_launch_matches", return_value=True):
+            with self.assertRaisesRegex(social.ProviderRestoreError, "no matching window"):
+                social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True)
+        self.tray.assert_called_once()
+
+    def test_scoped_snap_refresh_refusal_is_a_confirmed_no_effect(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        with patch.object(social, "_snap_name", return_value="discord"), \
+                patch.object(social, "_snap_refresh_active", return_value=True):
+            with self.assertRaisesRegex(social.ProviderEffectNotStarted, "snap refresh did not finish"):
+                social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True, lifecycle=True)
+        self.launch.assert_not_called()
+        self.tray.assert_not_called()
+
     def test_scoped_fresh_capture_ambiguity_prevents_move_until_resolved(self):
         main = dict(visible("discord", 20), workspace=4, title="Discord")
         updater = dict(visible("discord", 19), workspace=4, title="Discord Updater")
@@ -1214,6 +1251,15 @@ class SocialAppTests(unittest.TestCase):
                                             workspace_switch=True, reporter=lambda *a: progress.append(a))
         self.assertEqual((int(result), launches), (0, []))
         self.assertTrue(any("already running" in item[1] for item in progress))
+
+    def test_lifecycle_trilium_without_notebook_reports_no_effect(self):
+        self.shell["windows"] = [dict(visible("trilium", 2), pid=7000, workspace=3)]
+        launches = self.trilium_launcher([])
+        self.notebooks[7000] = None
+        with self.assertRaisesRegex(social.ProviderEffectNotStarted, "already running"):
+            social.restore_social_apps(self.trilium_records(1), timeout=20, workspace="Work",
+                                       workspace_switch=True, lifecycle=True)
+        self.assertEqual(launches, [])
 
     def test_trilium_without_a_notebook_starts_the_plain_launcher_when_none_runs(self):
         launches = self.trilium_launcher([None])
