@@ -151,6 +151,148 @@ class SocialAppTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.assertTrue(all(item["workspace"] == 4 for item in windows))
 
+    def test_scoped_fresh_capture_ambiguity_prevents_move_until_resolved(self):
+        main = dict(visible("discord", 20), workspace=4, title="Discord")
+        updater = dict(visible("discord", 19), workspace=4, title="Discord Updater")
+        self.shell["windows"] = [main]
+        reads = 0
+
+        def read():
+            nonlocal reads
+            reads += 1
+            if reads == 2:  # the native placement preflight, after outer selection
+                self.shell["windows"] = [main, updater]
+            return self.shell
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= 1.2:
+                self.shell["windows"] = [main]
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 20)
+            self.assertGreaterEqual(self.clock, 1.2)
+            main.update(target)
+            return {"status": "verified"}
+
+        with patch.object(social, "capture_shell", side_effect=read), \
+                patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            restored = social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                                               deadline=5, no_place=False, settle_seconds=1,
+                                               notify=lambda _: None, scoped=True, launch_token="fixture")
+        self.assertEqual(restored, 20)
+        moved.assert_called_once()
+        self.assertEqual(updater["workspace"], 4)
+
+    def test_scoped_fresh_capture_persistent_ambiguity_never_moves_either_window(self):
+        main = dict(visible("discord", 20), workspace=4, title="Discord")
+        updater = dict(visible("discord", 19), workspace=4, title="Discord Updater")
+        self.shell["windows"] = [main]
+        reads = 0
+
+        def read():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                self.shell["windows"] = [main, updater]
+            return self.shell
+
+        with patch.object(social, "capture_shell", side_effect=read), \
+                patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social, "move_window_result") as moved:
+            with self.assertRaisesRegex(CommandError, "more than one window matches the scoped launch") as failed:
+                social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                                       deadline=2, no_place=False, settle_seconds=1,
+                                       notify=lambda _: None, scoped=True, launch_token="fixture")
+        self.assertNotIsInstance(failed.exception, social.PlacementPending)
+        moved.assert_not_called()
+        self.assertTrue(all(w["workspace"] == 4 for w in (main, updater)))
+
+    def test_scoped_fresh_capture_reuses_the_full_candidate_policy(self):
+        main = dict(visible("discord", 20), workspace=4, pid=200)
+        excluded = dict(visible("discord", 21), workspace=4, pid=200)
+        foreign = dict(visible("discord", 22), workspace=4, pid=220)
+        rejected = dict(visible("discord", 23), workspace=4, pid=200)
+        self.shell["windows"] = [main]
+        reads = 0
+
+        def read():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                self.shell["windows"] = [main, excluded, foreign, rejected]
+            return self.shell
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 20)
+            main.update(target)
+            return {"status": "verified"}
+
+        with patch.object(social, "capture_shell", side_effect=read), \
+                patch.object(social, "workspace_launch_matches", side_effect=lambda pid, _token: pid == 200), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            restored = social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                                               deadline=4, no_place=False, settle_seconds=1,
+                                               notify=lambda _: None, scoped=True, launch_token="fixture",
+                                               excluded_windows=frozenset({21}), accept=lambda window: window["id"] != 23)
+        self.assertEqual(restored, 20)
+        moved.assert_called_once()
+        self.assertTrue(all(w["workspace"] == 4 for w in (excluded, foreign, rejected)))
+
+    def test_scoped_sole_discord_updater_cannot_settle_as_main(self):
+        for no_place in (False, True):
+            with self.subTest(no_place=no_place):
+                self.clock = 0
+                updater = dict(visible("discord", 19), title="Discord Updater")
+                self.shell["windows"] = [updater]
+                selected = []
+                with patch.object(social, "move_window_result") as moved:
+                    with self.assertRaisesRegex(CommandError, "only the Discord Updater") as failed:
+                        social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                            deadline=3, no_place=no_place, settle_seconds=1, notify=lambda _: None,
+                            on_selected=selected.append, scoped=True, reusable=frozenset({19}))
+                self.assertNotIsInstance(failed.exception, social.PlacementPending)
+                self.assertGreaterEqual(self.clock, 3)
+                self.assertEqual(selected, [])
+                moved.assert_not_called()
+
+    def test_scoped_discord_waits_for_main_after_long_lived_updater(self):
+        updater = dict(visible("discord", 19), workspace=4, title="Discord Updater")
+        main = dict(visible("discord", 20), workspace=4, title="Discord")
+        self.shell["windows"] = [updater]
+        selected = []
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= 1.6:
+                self.shell["windows"] = [main]
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 20)
+            main.update(target)
+            return {"status": "verified"}
+
+        with patch.object(social.time, "sleep", side_effect=sleep), \
+                patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            restored = social._restore_window(social.APP_BY_ID["discord"], placement(), claimed=set(),
+                                               deadline=5, no_place=False, settle_seconds=1,
+                                               notify=lambda _: None, on_selected=selected.append,
+                                               scoped=True, launch_token="fixture")
+        self.assertEqual(restored, 20)
+        self.assertEqual(selected, [20])
+        moved.assert_called_once()
+        self.assertEqual(updater["workspace"], 4)
+
+    def test_scoped_native_move_without_candidate_policy_fails_closed(self):
+        self.shell["windows"] = [dict(visible("discord", 20), workspace=4)]
+        with patch.object(social, "move_window_result") as moved:
+            self.assertFalse(social._place_social_window(social.APP_BY_ID["discord"], 20, placement(), 0,
+                                                        deadline=3, scoped=True))
+        moved.assert_not_called()
+
     def test_scoped_ambiguity_restarts_the_continuous_verification_timer(self):
         main = visible("discord", 20)
         updater = visible("discord", 19)

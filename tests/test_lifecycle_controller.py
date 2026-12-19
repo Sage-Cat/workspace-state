@@ -263,11 +263,34 @@ class LifecycleControllerTests(TestCase):
         historical = self.store.recipe(self.beta, {**self.store.read(self.beta), "checkpoint": previous})
         self.assertEqual(workspace_switch._native_ids(historical), [22])
 
-    def test_direct_park_remains_strict_about_missing_previous_window(self):
+    def test_direct_park_accepts_same_session_live_inventory_and_pins_previous_checkpoint(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
-        with self.assertRaisesRegex(StateError, "previous recipe is missing"):
-            self.controller.set("beta", "parked")
-        self.assertEqual(self.store.read(self.beta), before)
+        parked = self.controller.set("beta", "parked")
+        self.assertEqual(parked["observed"], "parked")
+        self.assertIn(before["checkpoint"], parked["recovery_checkpoints"])
+        self.assertNotEqual(parked["checkpoint"], before["checkpoint"])
+        self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.beta, parked)), [])
+        entry = self.session.close_workspace.call_args.args[0]
+        self.assertEqual(entry["originals"], {})
+        self.assertEqual(workspace_switch._native_ids(entry["snapshot"]), [])
+        self.controller.set("beta", "active")
+        self.assertEqual(workspace_switch._native_ids(self.session.restore_workspace.call_args.args[1]), [])
+        self.controller.set("beta", "active")
+        self.session.restore_workspace.assert_called_once()
+        historical = self.store.recipe(self.beta, {**self.store.read(self.beta), "checkpoint": before["checkpoint"]})
+        self.assertEqual(workspace_switch._native_ids(historical), [22])
+
+    def test_direct_park_remains_strict_about_missing_window_from_prior_session(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        current = before["observation"]
+        for field in ("observation", "checkpoint_observation"):
+            with self.subTest(field=field):
+                before.update(observation=current, checkpoint_observation=current)
+                before[field] = {"boot_id": "old-boot", "epoch": "old-epoch"}
+                before = self.store.write(self.beta, before)
+                with self.assertRaisesRegex(StateError, "previous recipe is missing"):
+                    self.controller.set("beta", "parked")
+                self.assertEqual(self.store.read(self.beta), before)
         self.session.close_workspace.assert_not_called()
 
     def test_profile_departure_closes_only_verified_surviving_window(self):
@@ -302,6 +325,9 @@ class LifecycleControllerTests(TestCase):
         self.assertIn("dirty document", outcome["detail"])
         self.assertEqual(self.store.read(self.beta), before)
         self.session.close_workspace.assert_not_called()
+        with self.assertRaisesRegex(StateError, "dirty document"):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.beta), before)
         self.session.prepare_park.side_effect = lambda name, token, **kwargs: {
             "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot", "originals": {},
             "snapshot": recipe(), "close_safe_apps": []}

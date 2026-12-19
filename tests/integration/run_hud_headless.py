@@ -347,6 +347,14 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert commands() == [['lifecycle', 'list', '--json']], keyboard
     record('native-workspace-slider-keyboard-and-explicit-retry-stay-local', keyboard, pending_retry=retry)
 
+    control('workspace-slider-accessible', id='alpha', value=.72)
+    accessible = until(lambda state: at_stop(state, 'alpha', .5, 'background')
+                       and state['workspaceManage']['apply']['reactive'])
+    control('workspace-slider-accessible', id='alpha', value=.08)
+    until(lambda state: at_stop(state, 'alpha', 0, 'active') and not state['workspaceManage']['apply']['reactive'])
+    assert commands() == [['lifecycle', 'list', '--json']], accessible
+    record('native-workspace-slider-accessible-value-snaps-without-applying', accessible)
+
     control('workspace-click', control='choice', id='alpha', target='background')
     chosen = until(lambda state: selected(state, 'alpha', 'background') and state['workspaceManage']['apply']['reactive'])
     assert commands() == [['lifecycle', 'list', '--json']], chosen
@@ -404,6 +412,25 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert not any(argv[0] == 'workspace' for argv in commands()), commands()
     assert failed['workspaceSlots'] == slots and failed['workspaceNames'] == names, failed
     record('native-failed-enabled-lifecycle-list-does-not-fallback', failed, commands=commands())
+    control('workspace-click', control='close')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    (runtime / 'lifecycle-mode').unlink()
+    control('workspace-manage')
+    until(lambda state: reported(state) and slider(state, 'alpha')['mapped'])
+    ledger_before_drag = commands()
+    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
+    until(lambda state: slider(state, 'alpha')['dragging'])
+    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
+    until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == 1)
+    control('workspace-slider-close-during-drag')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    assert commands() == ledger_before_drag
+    control('workspace-manage')
+    reopened = until(lambda state: reported(state) and slider(state, 'alpha')['mapped']
+                     and at_stop(state, 'alpha', 0, 'active'))
+    assert not reopened['workspaceManage']['apply']['reactive']
+    assert commands() == [*ledger_before_drag, ['lifecycle', 'list', '--json']]
+    record('native-workspace-slider-close-cancels-drag-and-releases-grab', reopened)
 
 
 def first_context(publication):

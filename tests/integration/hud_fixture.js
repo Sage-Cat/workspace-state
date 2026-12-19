@@ -251,6 +251,17 @@ export function hudControl(requestJson) {
         pointerSlider(instance, fixture, request);
     } else if (request.action === 'workspace-slider-key') {
         keySlider(instance, fixture, request);
+    } else if (request.action === 'workspace-slider-accessible') {
+        const slider = instance._workspaceSwitches._manage?.controls.find(row => row.workspace.id === request.id)?.slider;
+        if (!slider?.mapped || !slider.reactive)
+            throw new Error('Native slider is unavailable');
+        slider.get_accessible().emit('set-current-value', request.value);
+    } else if (request.action === 'workspace-slider-close-during-drag') {
+        const manage = instance._workspaceSwitches._manage;
+        if (!manage?.controls.some(row => row.dragging))
+            throw new Error('No native slider drag to cancel');
+        manage.dialog.close();
+        fixture.pointer.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);

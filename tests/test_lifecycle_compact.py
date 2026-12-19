@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from workspace_state import lifecycle, workspace_switch
-from workspace_state.lifecycle_store import Configuration, Store, Workspace, initial_state
+from workspace_state.lifecycle_store import Configuration, StateError, Store, Workspace, initial_state
 from workspace_state.util import CommandError
 from test_lifecycle_session import native, recipe, shell
 
@@ -24,6 +24,7 @@ class CompactLifecycleTests(TestCase):
         self.store = Store(Path(directory) / "lifecycle")
         self.controller = lifecycle.Controller(self.config, self.store)
         self.topology = shell(native(20, 1), native(30, 2))
+        self.topology["other_windows"] = []
         self.topology["capabilities"].append(workspace_switch.EDIT_CAPABILITY)
         self.topology["workspaces"].append({"index": 2, "name": "Gamma", "named": True, "blocking_windows": 0})
         self.enterContext(patch.object(lifecycle.desktop, "capture_shell", side_effect=self.capture_shell))
@@ -284,6 +285,126 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
         self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
         self.session.restore_workspace.assert_called_once()
+
+    def test_failed_insertion_can_roll_back_absent_slot_then_activate(self):
+        parked = self.controller.set("beta", "parked")
+        self.insert.side_effect = CommandError("synthetic insertion refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic insertion refusal"):
+            self.controller.set("beta", "active")
+        rolled_back = self.controller.set("beta", "parked")
+        self.assertEqual((rolled_back["desired"], rolled_back["observed"], rolled_back["phase"]),
+                         ("parked", "parked", "idle"))
+        self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+        self.assertEqual(rolled_back["transition"], parked["transition"])
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.assert_not_called()
+        self.session.close_workspace.assert_called_once()
+        self.remove.assert_called_once()
+        self.insert.side_effect = self.insert_slot
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], parked["transition"]["token"])
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+
+    def test_empty_opening_with_no_provider_effect_can_roll_back_and_retry(self):
+        parked = self.controller.set("beta", "parked")
+        self.session.restore_workspace.side_effect = CommandError("provider preflight failed before effects")
+        with self.assertRaisesRegex(CommandError, "preflight failed"):
+            self.controller.set("beta", "active")
+        self.assertIn("Beta", self.names())
+        self.assertEqual(self.windows("Beta"), [])
+        rolled_back = self.controller.set("beta", "parked")
+        self.assertEqual(rolled_back["transition"], parked["transition"])
+        self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+        self.assertEqual(rolled_back["receipts"], parked["receipts"])
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], parked["transition"]["token"])
+
+    def test_verified_absent_opening_receipt_can_be_retired_with_fresh_token(self):
+        parked = self.controller.set("beta", "parked")
+
+        def restore_then_disappear(name, snapshot, token, *, before_effect, record, **kwargs):
+            before_effect()
+            w = native(40, self.names().index(name))
+            self.topology["windows"].append(w)
+            record("window-20", {"action": "restore", "state": "verified", "boot_id": "fixture-boot",
+                                 "epoch": "current", "witness": {k: w[k] for k in ("id", "pid", "workspace")}})
+            self.topology["windows"].remove(w)
+            raise CommandError("opening interrupted after completed restore")
+
+        self.session.restore_workspace.side_effect = restore_then_disappear
+        with self.assertRaisesRegex(CommandError, "after completed restore"):
+            self.controller.set("beta", "active")
+        rolled_back = self.controller.set("beta", "parked")
+        self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+        self.assertNotEqual(rolled_back["transition"]["token"], parked["transition"]["token"])
+        self.assertEqual(rolled_back["transition"]["originals"], parked["transition"]["originals"])
+        self.assertFalse(any(receipt["action"] == "restore" for receipt in rolled_back["receipts"].values()))
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.side_effect = self.restore_workspace
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], rolled_back["transition"]["token"])
+
+    def test_empty_opening_with_uncertain_restore_cannot_clear_claims(self):
+        self.controller.set("beta", "parked")
+
+        def interrupted(name, snapshot, token, *, before_effect, record, **kwargs):
+            record("window-20", {"action": "restore", "state": "requested",
+                                 "epoch": "current", "boot_id": "fixture-boot"})
+            raise CommandError("uncertain provider effect")
+
+        self.session.restore_workspace.side_effect = interrupted
+        with self.assertRaisesRegex(CommandError, "uncertain provider effect"):
+            self.controller.set("beta", "active")
+        for receipt_state in ("requested", "failed"):
+            with self.subTest(receipt_state=receipt_state):
+                before = self.store.read(self.workspaces["beta"])
+                before["receipts"]["window-20"]["state"] = receipt_state
+                before = self.store.write(self.workspaces["beta"], before)
+                with self.assertRaisesRegex(StateError, "unresolved effect receipts"):
+                    self.controller.set("beta", "parked")
+                self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+                self.assertIn("Beta", self.names())
+                self.assertEqual(self.windows("Beta"), [])
+                # Explicit activation must pass the exact durable receipt to
+                # the session adapter, which blocks another uncertain launch.
+                self.session.restore_workspace.side_effect = StateError("Previous restore attempt is unresolved")
+                with self.assertRaisesRegex(StateError, "Previous restore attempt is unresolved"):
+                    self.controller.set("beta", "active")
+                self.assertEqual(self.session.restore_workspace.call_args.kwargs["receipts"], before["receipts"])
+
+    def test_empty_opening_cannot_roll_back_verified_window_moved_elsewhere(self):
+        self.controller.set("beta", "parked")
+
+        def restore_then_move(name, snapshot, token, *, before_effect, record, **kwargs):
+            before_effect()
+            w = native(40, self.names().index(name))
+            self.topology["windows"].append(w)
+            record("window-20", {"action": "restore", "state": "verified", "epoch": "current",
+                                 "boot_id": "fixture-boot", "witness": {k: w[k] for k in ("id", "pid", "workspace")}})
+            w["workspace"] = self.names().index("Gamma")
+            raise CommandError("opening interrupted")
+
+        self.session.restore_workspace.side_effect = restore_then_move
+        with self.assertRaisesRegex(CommandError, "opening interrupted"):
+            self.controller.set("beta", "active")
+        before = self.store.read(self.workspaces["beta"])
+        with self.assertRaisesRegex(StateError, "a restored window is still present"):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        self.assertEqual([w["id"] for w in self.windows("Gamma")], [30, 40])
+        # A native window that is no longer listed as regular still prevents
+        # rollback, as does an inventory with an unidentifiable window.
+        witness = self.windows("Gamma")[-1]
+        self.topology["windows"].remove(witness)
+        self.topology["other_windows"] = [witness]
+        with self.assertRaisesRegex(StateError, "a restored window is still present"):
+            self.controller.set("beta", "parked")
+        self.topology["other_windows"] = [{}]
+        with self.assertRaisesRegex(StateError, "native inventory is invalid"):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
 
     def test_last_slot_refused_before_closing_windows(self):
         self.controller.set("alpha", "parked")

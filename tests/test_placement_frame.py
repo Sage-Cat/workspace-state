@@ -1,6 +1,6 @@
 import unittest
 
-from workspace_state.provider_results import placement_frame_matches
+from workspace_state.provider_results import placement_frame_matches, placement_matches
 
 
 class PlacementFrameTests(unittest.TestCase):
@@ -45,6 +45,54 @@ class PlacementFrameTests(unittest.TestCase):
         window = dict(self.window, state="normal", geometry_relative=target["geometry"])
         self.assertTrue(placement_frame_matches(window, target))
         self.assertFalse(placement_frame_matches(dict(window, monitor=2), target))
+
+    def test_normal_offscreen_saved_frame_accepts_only_native_clamped_work_area(self):
+        monitor = {"x": 0, "y": 0, "width": 2954, "height": 1589}
+        area = {"x": 66, "y": 32, "width": 2888, "height": 1557}
+        saved = {"x": 963, "y": 225, "width": 2100, "height": 1200}
+        expected = dict(saved, x=854)
+        target = {"workspace": 0, "monitor": 0, "state": "normal", "geometry": saved,
+                  "monitor_geometry": monitor}
+        window = dict(target, monitor_work_area=area, geometry=expected)
+        self.assertTrue(placement_matches(window, target))
+        self.assertTrue(placement_frame_matches(window, target))
+        self.assertFalse(placement_frame_matches(dict(window, geometry=dict(expected, x=848)), target))
+        self.assertFalse(placement_frame_matches(dict(window, geometry=dict(expected, width=2000)), target))
+        for changed in ({"workspace": 1}, {"monitor": 1}, {"state": "maximized"}):
+            self.assertFalse(placement_frame_matches(dict(window, **changed), target))
+
+    def test_clamp_resolves_monitor_relative_coordinates_and_limits_frame_size(self):
+        target = dict(self.target, state="normal", coordinate_space="monitor",
+                      geometry={"x": 1600, "y": -20, "width": 600, "height": 1200})
+        global_frame = {"x": 3240, "y": 30, "width": 600, "height": 1050}
+        window = dict(self.window, state="normal", geometry=global_frame,
+                      geometry_relative=dict(global_frame, x=1320))
+        self.assertTrue(placement_frame_matches(window, target))
+        self.assertFalse(placement_frame_matches(dict(window, geometry=dict(global_frame, y=0)), target))
+
+    def test_global_saved_monitor_origin_is_projected_before_clamping(self):
+        saved_monitor = dict(self.monitor, x=0)
+        target = dict(self.target, state="normal", coordinate_space="global", monitor_geometry=saved_monitor,
+                      geometry={"x": 1600, "y": 80, "width": 600, "height": 400})
+        window = dict(self.window, state="normal", geometry={"x": 3240, "y": 80, "width": 600, "height": 400})
+        self.assertTrue(placement_frame_matches(window, target))
+
+    def test_clamp_requires_valid_current_work_area_and_respects_explicit_disable(self):
+        target = dict(self.target, state="normal", geometry={"x": 3500, "y": 80, "width": 600, "height": 400})
+        window = dict(self.window, state="normal", geometry=dict(target["geometry"], x=3240))
+        self.assertTrue(placement_frame_matches(window, target))
+        self.assertFalse(placement_frame_matches(window, dict(target, clamp=False)))
+        self.assertFalse(placement_frame_matches(dict(window, monitor_work_area=None), target))
+        self.assertFalse(placement_frame_matches(dict(window, monitor_work_area=dict(self.area, width=0)), target))
+        self.assertFalse(placement_frame_matches(dict(window, monitor_work_area=dict(self.area, x=-1920)), target))
+        self.assertTrue(placement_frame_matches(dict(window, geometry=target["geometry"], monitor_work_area=None), target))
+        self.assertFalse(placement_frame_matches(dict(window, state="minimized"), dict(target, state="minimized")))
+
+    def test_normal_in_bounds_frame_cannot_pass_by_work_area_alone(self):
+        target = dict(self.target, state="normal")
+        window = dict(self.window, state="normal", geometry=target["geometry"])
+        self.assertTrue(placement_frame_matches(window, target))
+        self.assertFalse(placement_frame_matches(dict(window, geometry=dict(target["geometry"], x=2020)), target))
 
 
 if __name__ == "__main__":

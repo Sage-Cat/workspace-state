@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from workspace_state import cli, desktop, lifecycle_session as session, social_apps, workspace_switch as switch
@@ -164,6 +166,43 @@ class LifecycleSessionTests(unittest.TestCase):
         recipes, errors = session.capture_workspaces(NAMES)
         self.assertEqual(set(recipes), {"Beta"})
         self.assertIn("windows or topology changed", errors["Alpha"])
+
+    def test_checkpoint_publishes_healthy_scope_when_combined_provider_capture_fails(self):
+        from workspace_state import lifecycle, lifecycle_store
+
+        self.window(11)
+        self.window(22, 1)
+        alpha = lifecycle_store.Workspace("alpha", "Alpha")
+        beta = lifecycle_store.Workspace("beta", "Beta")
+        config = lifecycle_store.Configuration({"alpha": alpha, "beta": beta}, {}, {}, enabled=True)
+        directory = self.enterContext(TemporaryDirectory())
+        store = lifecycle_store.Store(Path(directory) / "lifecycle")
+        controller = lifecycle.Controller(config, store)
+        self.enterContext(patch.object(lifecycle, "_ending", return_value=None))
+        self.enterContext(patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"))
+        self.enterContext(patch.object(lifecycle_store, "load_config", return_value=config))
+        self.assertTrue(all(row["state"] == "verified" for row in controller.checkpoint(initialize=True).values()))
+        old_alpha, old_beta = store.read(alpha), store.read(beta)
+        self.content[22] = "file:///example/reviewed"
+
+        def capture(**kwargs):
+            result = self.capture_live(**kwargs)
+            if 11 in kwargs["native_window_ids"]:
+                result["capture_errors"] = {"file_manager": ["invalid provider frame"]}
+            return result
+
+        self.capture.side_effect = capture
+        outcomes = controller.checkpoint()
+        self.assertEqual(outcomes["alpha"]["state"], "failed")
+        self.assertEqual(outcomes["beta"]["state"], "verified")
+        current_alpha, current_beta = store.read(alpha), store.read(beta)
+        self.assertEqual(current_alpha["checkpoint"], old_alpha["checkpoint"])
+        self.assertEqual(current_alpha["observed"], "active")
+        self.assertIn("invalid provider frame", current_alpha["checkpoint_attention"][0])
+        self.assertNotEqual(current_beta["checkpoint"], old_beta["checkpoint"])
+        self.assertEqual(store.recipe(beta, current_beta)["file_manager"]["windows"][0]["locations"],
+                         ["file:///example/reviewed"])
+        self.close.assert_not_called()
 
     def test_close_preserves_slots_and_unrelated_window_of_same_process(self):
         self.window(11)
@@ -373,6 +412,29 @@ class LifecycleSessionTests(unittest.TestCase):
         self.state["windows"].pop()
         session.close_workspace(entry, before_effect=self.before, record=self.record,
                                 close_safe_apps=["calculator"])
+        self.close.assert_called_once()
+
+    def test_viber_close_request_without_window_exit_keeps_the_archive(self):
+        app = social_apps.APP_BY_ID["viber"]
+        self.apps.return_value = [app]
+        self.window(12, app="viber")
+        captured = recipe()
+        records = {row.id: {"running": False, "mode": "stopped", "windows": []} for row in social_apps.APPS}
+        records[app.id] = {"running": True, "mode": "windowed", "windows": [
+            {"_native_id": 12, "workspace": 0, "workspace_name": "Alpha",
+             "monitor": 0, "monitor_identity": MONITOR["identity"], "state": "normal",
+             "geometry": FRAME, "geometry_relative": FRAME}]}
+        captured["social_apps"] = records
+        self.capture.side_effect = lambda **kwargs: copy.deepcopy(captured)
+        entry = session.prepare_park("Alpha", "token", close_safe_apps=["viber"])
+        self.close.side_effect = lambda *args, **kwargs: None
+        with patch.object(session.time, "monotonic", side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]):
+            with self.assertRaisesRegex(CommandError, "archived window is still open"):
+                session.close_workspace(entry, before_effect=self.before, record=self.record,
+                                        close_safe_apps=["viber"])
+        self.assertEqual(self.receipts["window-1"]["state"], "failed")
+        self.assertEqual(switch._native_ids(entry["snapshot"]), [12])
+        self.assertEqual([window["id"] for window in self.state["windows"]], [12])
         self.close.assert_called_once()
 
     def test_verified_first_item_survives_failure_and_retry_of_second(self):
