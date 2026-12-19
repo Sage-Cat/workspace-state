@@ -230,7 +230,9 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     # original windows are absent. Avoid closing other windows first.
     shell, _, windows = _remaining(entry)
     for wid, saved in records.items():
-        if wid in windows and "dashboard" in saved and lifecycle_kitty.matches(windows[wid]):
+        if wid in windows and "dashboard" in saved:
+            if not lifecycle_kitty.matches(windows[wid]):
+                raise CommandError("The saved Kitty dashboard identity changed; all windows were left open")
             scope = saved["dashboard"]
             detail = (f"Close the archived Kitty dashboard ({switch._text(scope['profile'])}/"
                       f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
@@ -556,8 +558,9 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             record(item_id, _receipt("restore", "requested", shell["enable_epoch"]))
             try:
                 before_effect()
-                evidence = _restore_item(snapshot, name, item, key, token=token,
-                                         shell=shell, excluded=claimed, before_effect=before_effect)
+                with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
+                    evidence = _restore_item(snapshot, name, item, key, token=token,
+                                             shell=shell, excluded=claimed, before_effect=before_effect)
                 if not _verified(evidence):
                     raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
                 shell, live, items = _observe(name, before_effect)

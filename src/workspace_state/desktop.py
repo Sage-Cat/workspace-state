@@ -5,6 +5,8 @@ import json
 import threading
 import time
 from functools import wraps
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from .util import CommandError, run
@@ -20,6 +22,19 @@ def serialized_identification():
                 return function(*args, **kwargs)
         return locked
     return decorate
+
+
+_saved_monitor_topology = ContextVar("saved_monitor_topology", default=None)
+
+
+@contextmanager
+def saved_monitor_scope(monitors: list[dict[str, Any]]):
+    """Carry the checkpoint topology through the existing provider call graph."""
+    token = _saved_monitor_topology.set(monitors)
+    try:
+        yield
+    finally:
+        _saved_monitor_topology.reset(token)
 
 
 DESKTOP_REQUIRED_CAPABILITIES = {
@@ -296,7 +311,11 @@ def remap_monitor(
         updated["monitor_intent"] = dict(saved_identity)
     current = capture_shell() if shell is None else shell
     candidates = current.get("monitors", [])
+    if saved_monitors is None:
+        saved_monitors = _saved_monitor_topology.get()
     if not candidates:
+        if require_identity and saved_monitors is not None:
+            raise CommandError("GNOME display state is unavailable")
         return updated
 
     # A fingerprint shared by multiple outputs at capture time cannot become
@@ -306,9 +325,12 @@ def remap_monitor(
     connector = saved_identity.get("connector")
     fingerprint = {key: value for key, value in saved_identity.items() if key != "connector"}
     eligible = candidates
-    if (require_identity and saved_monitors is not None and connector
-            and _monitor_for_identity(fingerprint, saved_monitors) is None):
-        eligible = [item for item in candidates if (item.get("identity") or {}).get("connector") == connector]
+    saved_match = _monitor_for_identity(fingerprint, saved_monitors) if saved_monitors is not None else None
+    if require_identity and saved_monitors is not None:
+        if connector and (not saved_match or (saved_match.get("identity") or {}).get("connector") != connector):
+            eligible = [item for item in candidates if (item.get("identity") or {}).get("connector") == connector]
+        elif not connector and not saved_match:
+            raise CommandError("saved physical display identity is ambiguous in the checkpoint topology")
     monitor = _monitor_for_identity(saved_identity, eligible) if saved_identity else None
     matched_identity = monitor is not None
     if require_identity and not saved_identity:
@@ -348,7 +370,15 @@ def remap_monitor(
         intent = dict(monitor.get("identity") or {})
     if intent:
         updated["monitor_identity"] = dict(intent)
-        updated["monitor_intent"] = dict(intent)
+        # GNOME WinCtl resolves intent again inside the compositor. Pin the
+        # already verified current connector there, since a shared serial or
+        # EDID could otherwise become falsely unique during a hotplug race.
+        if require_identity and saved_monitors is not None and matched_identity:
+            native_identity = monitor.get("identity") or {}
+            updated["monitor_intent"] = {key: native_identity[key] for key in ("connector", "vendor", "product")
+                                         if native_identity.get(key)} or dict(intent)
+        else:
+            updated["monitor_intent"] = dict(intent)
     old_monitor = placement.get("monitor_geometry") or {}
     geometry = placement.get("geometry") or {}
     if old_monitor and geometry:

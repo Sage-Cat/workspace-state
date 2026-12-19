@@ -1,4 +1,5 @@
 from __future__ import annotations
+import workspace_state.desktop as desktop
 
 import base64
 import copy
@@ -617,8 +618,15 @@ class MonitorIdentityTests(unittest.TestCase):
             remap_monitor(placement, require_identity=True, shell={"monitors": [a]}, saved_monitors=[a, b])
         with self.assertRaisesRegex(RuntimeError, "not connected"):
             remap_monitor(placement, require_identity=True, shell={"monitors": [a]}, saved_monitors=[])
-        self.assertEqual(remap_monitor(placement, require_identity=True, shell={"monitors": [a, b]},
-                                       saved_monitors=[a, b])["monitor"], 1)
+        with desktop.saved_monitor_scope([a]):
+            with self.assertRaisesRegex(RuntimeError, "not connected"):
+                remap_monitor(placement, require_identity=True, shell={"monitors": [a]})
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            remap_monitor({"monitor_identity": {"edid_hash": "same"}}, require_identity=True,
+                          shell={"monitors": [a]}, saved_monitors=[a, b])
+        matched = remap_monitor(placement, require_identity=True, shell={"monitors": [a, b]}, saved_monitors=[a, b])
+        self.assertEqual(matched["monitor"], 1)
+        self.assertEqual(matched["monitor_intent"], {"connector": "DP-2"})
         self.assertEqual(remap_monitor(placement, require_identity=True, shell={"monitors": [a]},
                                        saved_monitors=[b])["monitor"], 0)
 

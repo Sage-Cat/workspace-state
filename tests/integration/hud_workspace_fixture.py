@@ -61,7 +61,7 @@ def main() -> int:
         temporary.write_text(json.dumps(state))
         os.replace(temporary, path)
         (runtime / "profile-completed").touch()
-        print(json.dumps({id_: {"state": "verified"} for id_ in targets}))
+        print(json.dumps({id_: {"state": "verified", "desired": target} for id_, target in targets.items()}))
         return 0
     if argv == ["lifecycle", "set", "alpha", "active"]:
         # Return a real partial status and a still-valid lifecycle list. The

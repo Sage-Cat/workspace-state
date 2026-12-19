@@ -240,8 +240,14 @@ def verify_absent(workspace: Workspace, app_id: str, receipt: dict) -> None:
     group = receipt.get("control_group")
     if group is not None and (not isinstance(group, str) or not group.endswith(f"/{receipt['slice']}/{unit}")):
         raise StateError("invalid recorded cgroup for retirement")
-    if group and receipt.get("boot_id") == boot_id() and measure(group)["populated"]:
+    if group and measure(group)["populated"]:
         raise StateError("the recorded cgroup is still populated")
+    parent = _show(receipt["slice"]).get("ControlGroup")
+    if parent:
+        if not parent.endswith("/" + receipt["slice"]):
+            raise StateError("workspace slice cgroup cannot be verified")
+        if measure(parent + "/" + unit)["populated"]:
+            raise StateError("the absent unit still has a populated cgroup")
 
 
 def stop(workspace: Workspace, app: Application, receipt: dict, *, shell_supplier: Callable[[], dict],

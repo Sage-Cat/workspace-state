@@ -103,7 +103,8 @@ class LifecycleControllerTests(TestCase):
         before = self.store.read(self.beta)
         outcomes = self.controller.profile("focus")
         self.assertEqual(outcomes["beta"]["state"], "failed")
-        self.assertEqual(outcomes["alpha"]["state"], "verified")
+        self.assertEqual(outcomes["alpha"], {"state": "verified", "desired": "active"})
+        self.assertEqual(outcomes["beta"]["desired"], "parked")
         self.assertEqual(self.store.read(self.beta), before)
         self.assertEqual(json.loads((self.store.root / "profile.json").read_text())["outcomes"], outcomes)
 

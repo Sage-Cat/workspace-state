@@ -15,7 +15,7 @@ import subprocess
 import sys
 import uuid
 
-from . import desktop, operations, storage, workspace_switch
+from . import checkpoint, desktop, operations, storage, workspace_switch
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
@@ -295,8 +295,10 @@ class Controller:
                 if state_store.load_config() != self.config:
                     raise StateError("lifecycle configuration changed during checkpoint")
                 _check_slot(workspace, current)
+                stopped = []
                 for app, receipt in self._runtime_rows(workspace, state):
-                    runtime.verify_headless(workspace, app, receipt, current)
+                    if runtime.verify_headless(workspace, app, receipt, current)["state"] != "running":
+                        stopped.append(app.id)
                 if workspace.name in errors or workspace.name not in recipes:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
@@ -304,7 +306,8 @@ class Controller:
                     previous = self.store.recipe(workspace, state)
                     if not _retains_previous(previous, recipe, state=state, shell=current):
                         raise StateError("previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)")
-                state.update(observation=_observed(current), observed=state["desired"], attention=[],
+                state.update(observation=_observed(current), observed="partial" if stopped else state["desired"],
+                             attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
                              checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(recipe, current))
                 self.store.publish(workspace, state, recipe)
                 results[identifier] = {"state": "verified"}
@@ -432,7 +435,11 @@ class Controller:
                     current = runtime.launch(workspace, app, planned, before_effect=before)
                 state["runtime"][app.id] = current
                 state = self.store.write(workspace, state)
-                runtime.verify_headless(workspace, app, current, desktop.capture_shell())
+                observed = runtime.verify_headless(workspace, app, current, desktop.capture_shell())
+                if observed["state"] != "running":
+                    state["runtime"][app.id] = observed
+                    state = self.store.write(workspace, state)
+                    raise StateError(f"managed application {app.id} stopped during activation")
             priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired, before_effect=before)
             shell = desktop.capture_shell()
             witnesses = {str(receipt["witness"]["id"]): {"pid": receipt["witness"]["pid"],
@@ -538,10 +545,12 @@ class Controller:
         self.store.write_profile(plan)
         for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked"):
             try:
-                self.set(key, state)
-                plan["outcomes"][key] = {"state": "verified"}
+                observed = self.set(key, state)
+                if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
+                    raise StateError("requested lifecycle state was not verified")
+                plan["outcomes"][key] = {"state": "verified", "desired": state}
             except (OSError, ValueError, RuntimeError) as error:
-                plan["outcomes"][key] = {"state": "failed", "detail": _message(error)}
+                plan["outcomes"][key] = {"state": "failed", "desired": state, "detail": _message(error)}
             self.store.write_profile(plan)
         return plan["outcomes"]
 
@@ -549,7 +558,7 @@ class Controller:
         workspace = self.config.workspace(workspace_id)
         _check_slot(workspace, desktop.capture_shell())
         state = self.store.read(workspace)
-        if state["desired"] == "parked" or state["phase"] not in {"idle", "opening"} or state.get("migration_blocked"):
+        if state["desired"] == "parked" or state["phase"] not in {"idle", "opening", "prioritizing"} or state.get("migration_blocked"):
             raise StateError("cannot launch into a parked, parking or migration-fenced workspace")
         app = self._application(app_id, workspace)
         previous = state["runtime"].get(app_id)
@@ -568,7 +577,11 @@ class Controller:
         receipt = runtime.launch(workspace, app, plan, before_effect=before)
         state["runtime"][app_id] = receipt
         state = self.store.write(workspace, state)
-        runtime.verify_headless(workspace, app, receipt, desktop.capture_shell())
+        observed = runtime.verify_headless(workspace, app, receipt, desktop.capture_shell())
+        if observed["state"] != "running":
+            state["runtime"][app_id] = observed
+            self._retry_error(workspace, state, StateError(f"managed application {app_id} stopped during launch"))
+            raise StateError(f"managed application {app_id} stopped during launch")
         state["priority"] = runtime.priorities(workspace, self._runtime_rows(workspace, state), state["desired"], before_effect=before)
         self.store.write(workspace, state)
         return receipt
@@ -589,13 +602,19 @@ class Controller:
         from .lifecycle_migration import plan_migration
         manifest = plan_migration(source, {identifier: item.name for identifier, item in self.config.workspaces.items()})
         conflicts = []
-        for identifier in manifest["workspaces"]:
+        for identifier, entry in manifest["workspaces"].items():
             workspace = self.config.workspace(identifier)
             if self.store.exists(workspace):
                 try:
                     existing = self.store.read(workspace)
-                    if existing.get("migration") is not True or existing["revision"] != 1:
+                    expected = state_store.recipe_digest(checkpoint.migrate(entry["snapshot"])) if entry.get("snapshot") is not None else None
+                    blocked = bool(entry.get("transition") or entry.get("attention") or entry.get("snapshot") is None)
+                    if (existing.get("migration") is not True or existing["revision"] != 1
+                            or existing["checkpoint"] != expected or existing["desired"] != entry["desired"]
+                            or existing.get("migration_blocked") != blocked or existing["attention"] != entry.get("attention", [])):
                         conflicts.append(identifier)
+                    elif expected is not None:
+                        self.store.recipe(workspace, existing)
                 except (OSError, ValueError, RuntimeError):
                     conflicts.append(identifier)
         if apply:

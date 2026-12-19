@@ -90,9 +90,9 @@ def _run_client() -> int:
         client.register()
         # Login reconciliation must wait until the previous session marker has
         # been cleared and final-checkpoint ownership has been registered.
-        _notify_ready()
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, client.stop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, client.stop)
+        _notify_ready()
         loop.run()
     finally:
         client.unregister()
