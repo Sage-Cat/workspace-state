@@ -54,6 +54,84 @@ class VscodeTests(unittest.TestCase):
             self.assertEqual(vscode.restore_vscode(record(), timeout=.01), 0)
         launch.assert_not_called()
 
+    def test_codium_and_legacy_code_are_distinct_products(self):
+        code = project()
+        codium = {**code, "product": "codium"}
+        self.assertEqual(vscode._identity(code), vscode._identity({**code, "product": "code"}))
+        self.assertNotEqual(vscode._identity(code), vscode._identity(codium))
+        self.assertEqual(vscode._command(code)[0], "/usr/bin/code")
+        self.assertEqual(vscode._command(codium)[0], "/usr/bin/codium")
+        with self.assertRaises(ValueError):
+            vscode.validate_vscode(record(codium))
+        vscode.validate_vscode({**record(codium), "version": 2})
+        for bad in ("/tmp/custom", None, ["codium"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                vscode.validate_vscode({**record({**code, "product": bad}), "version": 2})
+
+    def test_native_product_binds_an_old_companion_to_a_verified_image(self):
+        window = {"id": 1, "pid": 123, "app_ids": ["com.visualstudio.codeoss"], "wm_class": "com.visualstudio.CodeOSS"}
+        self.assertEqual(vscode.matching_windows({"windows": [window]}), [window])
+        state = {"workspace_file": None, **project()}
+        with patch.object(vscode, "_verify_native_image") as verify:
+            bound = vscode._bound_project_state(state, window)
+            self.assertEqual(vscode._project(bound)["product"], "codium")
+            verify.assert_called_once_with(window, "codium")
+            with self.assertRaisesRegex(CommandError, "disagree"):
+                vscode._bound_project_state({**state, "product": "code"}, window)
+        with patch.object(vscode, "_verify_native_image", side_effect=CommandError("untrusted")):
+            with self.assertRaisesRegex(CommandError, "untrusted"):
+                vscode._bound_project_state(state, window)
+        with patch.object(vscode, "_trusted_executable", return_value=True), patch.object(Path, "samefile", return_value=False):
+            with self.assertRaisesRegex(CommandError, "executable"):
+                vscode._verify_native_image(window, "codium")
+
+    def test_codium_capture_uses_version_two_and_native_identity(self):
+        native = {**PLACEMENT, "id": 3, "pid": 123, "app_id": "com.visualstudio.CodeOSS"}
+        shell = {"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]}
+        state = {**project(), "instance": "one", "shell": native, "product": "codium"}
+        with patch.object(vscode._LiveWindows, "get", return_value=[state]):
+            saved = vscode.capture_vscode(shell, include_native_ids=True, native_window_ids=frozenset({3}))
+        self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["windows"][0]["product"], "codium")
+        self.assertEqual(saved["windows"][0]["_native_id"], 3)
+
+    def test_codium_does_not_launch_into_a_live_code_user_data_scope(self):
+        code = project()
+        codium = {**code, "product": "codium"}
+        live_code = {**code, "instance": "one", "endpoint": Path("/tmp/one.sock"), "shell": {"id": 1, "workspace": 0, "monitor": 0}}
+        with patch.object(vscode, "_LiveWindows") as live, patch.object(vscode, "launch_graphical_service") as launch:
+            live.return_value.get.return_value = [live_code]
+            with self.assertRaisesRegex(CommandError, "Another editor product"):
+                vscode.restore_vscode({**record(codium), "version": 2}, no_place=True)
+        launch.assert_not_called()
+
+    def test_codium_refuses_an_alias_of_a_live_code_user_data_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "profile"
+            root.mkdir()
+            alias = root.with_name("alias")
+            alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(CommandError, "Another editor product"):
+                vscode._check_product_scope({**project(user_data_dir=str(alias)), "product": "codium"},
+                                            [project(user_data_dir=str(root))])
+
+    def test_same_project_reuses_only_the_matching_product(self):
+        code = project()
+        codium = {**code, "product": "codium"}
+        live_code = {**code, "instance": "code", "endpoint": Path("/tmp/code.sock"), "shell": {"id": 1, "workspace": 0, "monitor": 0}}
+        live_codium = {**codium, "instance": "codium", "endpoint": Path("/tmp/codium.sock"),
+                      "shell": {"id": 2, "pid": 222, "workspace": 0, "monitor": 0, "app_id": "codium"}}
+        def request(endpoint, method, *args, **kwargs):
+            self.assertEqual(endpoint, live_codium["endpoint"])
+            return {"ready": True} if method == "probe" else codium
+        with patch.object(vscode, "_LiveWindows") as live, patch.object(vscode, "_request", side_effect=request), \
+                patch.object(vscode, "_verify_native_image"), patch.object(vscode, "launch_graphical_service") as launch:
+            live.return_value.get.return_value = [live_code, live_codium]
+            result = vscode.restore_vscode({**record(codium), "version": 2}, no_place=True)
+        self.assertEqual(result, 1)
+        self.assertEqual(result.results[0].native_window_id, 2)
+        launch.assert_not_called()
+
     def test_validation_rejects_control_credentials_and_dangerous_uri(self):
         for uri in ("file:///tmp/x?query", "file://user:password@host/x", "file:///tmp/x\n"):
             with self.subTest(uri=uri):
@@ -108,6 +186,20 @@ class VscodeTests(unittest.TestCase):
             settings.symlink_to(settings.parent / "missing.json")
             with self.assertRaisesRegex(CommandError, "Cannot verify VS Code window.restoreWindows"):
                 vscode._verify_scoped_cold_start(str(root))
+
+    def test_lifecycle_cold_start_requires_an_explicit_none_setting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = root / "User" / "settings.json"
+            settings.parent.mkdir()
+            with self.assertRaisesRegex(CommandError, "Lifecycle cold launch"):
+                vscode._verify_scoped_cold_start(str(root), strict=True)
+            for content in ('{}', '{"window.restoreWindows":"all"}', '{"window.restoreWindows":"none","window":{"restoreWindows":"one"}}'):
+                settings.write_text(content)
+                with self.subTest(content=content), self.assertRaisesRegex(CommandError, "Lifecycle cold launch"):
+                    vscode._verify_scoped_cold_start(str(root), strict=True)
+            settings.write_text('{"window.restoreWindows":"none"}')
+            vscode._verify_scoped_cold_start(str(root), strict=True)
 
     def test_preserve_setting_blocks_scoped_or_interrupted_cold_launch_before_effects(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -357,6 +449,39 @@ class SwitchPolicyTests(unittest.TestCase):
         for kind in ("unsaved", "untitled", "terminal"):
             with self.subTest(kind=kind), self.assertRaisesRegex(CommandError, "editors changed"):
                 self.close_check(self.state([{"kind": kind, "label": "x", "reason": ""}]), saved)
+
+    def lifecycle_state(self, **overrides):
+        return self.state([], **{"capabilities": ["workspace_switch", "switch_policy", "lifecycle_close"],
+                                "unsupported_editors": 0, "terminal_count": 0,
+                                "workspace_launch_markers": [], **overrides})
+
+    def test_strict_lifecycle_close_rejects_unverified_or_unrecorded_work(self):
+        native = {"id": 1, "pid": 123, "app_id": "code"}
+        saved = {**project(), "_native_id": 1, "_vscode_instance": "one"}
+        with patch.object(vscode, "capture_shell", return_value={"available": True, "windows": [native]}), \
+                patch.object(vscode, "_verify_native_image"), patch.object(vscode, "_request") as request:
+            request.return_value = self.lifecycle_state()
+            vscode.verify_switch_close(saved, strict=True)
+            for fields in ({"unsupported_editors": 1}, {"terminal_count": 1}, {"terminal_count": None},
+                           {"dirty_count": 1}, {"switch_blockers": [{"kind": "terminal", "label": "job"}]},
+                           {"capabilities": ["workspace_switch", "switch_policy"]}, {"workspace_launch_markers": ["marker"]}):
+                with self.subTest(fields=fields), self.assertRaises(vscode.UnsafeEditorState):
+                    request.return_value = self.lifecycle_state(**fields)
+                    vscode.verify_switch_close(saved, strict=True)
+
+    def test_strict_capture_blocks_before_a_close_recipe_is_published(self):
+        native = {**PLACEMENT, "id": 1, "pid": 123, "app_id": "code"}
+        shell = {"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]}
+        with patch.object(vscode._LiveWindows, "get") as live, patch.object(vscode, "_verify_native_image"):
+            live.return_value = [{**self.lifecycle_state(), "instance": "one", "shell": native}]
+            captured = vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
+            self.assertEqual(captured["windows"][0]["_native_id"], 1)
+            live.return_value = [{**self.lifecycle_state(terminal_count=1), "instance": "one", "shell": native}]
+            with self.assertRaisesRegex(vscode.UnsafeEditorState, "integrated terminals"):
+                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
+            live.return_value = [{**self.lifecycle_state(folders=[]), "instance": "one", "shell": native}]
+            with self.assertRaisesRegex(vscode.UnsafeEditorState, "folder or workspace"):
+                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
 
     def test_close_compares_text_files_while_editor_uris_may_hold_diff_operands(self):
         saved = {**project(), "editor_uris": ["file:///example/a.md"], "_text_editor_uris": ["file:///example/a.md"]}

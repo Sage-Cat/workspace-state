@@ -44,9 +44,15 @@ def make_vsix(destination=None):
             if p.is_file(): out.write(p, Path('extension') / p.relative_to(EXT))
     return destination
 
-def existing_profiles(user_data_dir):
+def existing_profiles(user_data_dir, *, product='code'):
     """Return verified named profiles; never infer/create unknown profiles."""
-    root = Path(user_data_dir) if user_data_dir else Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'Code'
+    if user_data_dir:
+        root = Path(user_data_dir)
+    else:
+        directories = {'code': 'Code', 'codium': 'VSCodium'}
+        if product not in directories:
+            raise RuntimeError('Specify --user-data-dir for a custom editor executable')
+        root = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / directories[product]
     candidates = [root / 'User' / 'globalStorage' / 'storage.json', root / 'storage.json']
     names = set()
     for registry in candidates:
@@ -84,8 +90,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     vsix = make_vsix(args.output)
     if not args.package_only:
-        profiles = [args.profile] if args.profile else ([None] + existing_profiles(args.user_data_dir) if args.all_profiles else [None])
-        if args.profile and args.profile not in existing_profiles(args.user_data_dir):
+        product = Path(args.code).name
+        named = existing_profiles(args.user_data_dir, product=product) if args.profile or args.all_profiles else []
+        profiles = [args.profile] if args.profile else ([None] + named if args.all_profiles else [None])
+        if args.profile and args.profile not in named:
             raise SystemExit(f'profile does not exist in the verified registry: {args.profile}')
         for profile in profiles:
             cmd = [args.code, '--install-extension', str(vsix)]

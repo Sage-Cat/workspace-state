@@ -47,6 +47,11 @@ function secureSocket(p) {
   if (!st.isSocket() || st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600) throw new Error('invalid socket');
 }
 function uriString(uri) { return uri ? uri.toString() : null; }
+function editorProduct() {
+  if (vscode.env.appName === 'Visual Studio Code') return 'code';
+  if (vscode.env.appName === 'VSCodium') return 'codium';
+  return null; // Python independently verifies the exact native executable.
+}
 function userDataDir() {
   const p = contextRef && contextRef.globalStorageUri && contextRef.globalStorageUri.fsPath;
   if (!p) return null;
@@ -177,7 +182,8 @@ function workspaceState() {
     .map(uriString).filter(Boolean);
   return {
     version: VERSION, instance: instanceId, pid: process.pid,
-    build: {revision: BUILD_REVISION}, capabilities: ['runtime_build', 'workspace_switch', 'switch_policy'],
+    build: {revision: BUILD_REVISION}, capabilities: ['runtime_build', 'workspace_switch', 'switch_policy', 'lifecycle_close'],
+    product: editorProduct(),
     workspace_file: uriString(vscode.workspace.workspaceFile), folders,
     window_key: windowKey,
     editor_uris: [...new Set(editorUris)],
@@ -189,6 +195,7 @@ function workspaceState() {
     dirty_count: Math.max(docs.filter(document => document.isDirty).length, tabs.filter(tab => tab.isDirty).length),
     unsupported_editors: tabs.filter(tab => !isTextTab(tab)).length,
     switch_blockers: switchBlockers(tabs, docs),
+    terminal_count: Array.isArray(vscode.window.terminals) ? vscode.window.terminals.length : null,
     focused: Boolean(vscode.window.state && vscode.window.state.focused),
     empty: !vscode.workspace.workspaceFile && folders.length === 0,
   };
