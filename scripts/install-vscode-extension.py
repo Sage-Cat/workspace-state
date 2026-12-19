@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Package and install the local workspace-state VS Code companion."""
-import argparse, json, os, subprocess, tempfile, zipfile
+import argparse, json, os, shutil, stat, subprocess, tempfile, zipfile
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 from pathlib import Path
@@ -41,7 +41,14 @@ def make_vsix(destination=None):
         out.writestr('[Content_Types].xml', '''<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="json" ContentType="application/json"/><Default Extension="js" ContentType="text/javascript"/><Override PartName="/extension.vsixmanifest" ContentType="text/xml"/></Types>''')
         out.writestr('extension.vsixmanifest', manifest)
         for p in EXT.rglob('*'):
-            if p.is_file(): out.write(p, Path('extension') / p.relative_to(EXT))
+            if p.is_file():
+                info = zipfile.ZipInfo.from_file(p, Path('extension') / p.relative_to(EXT))
+                # Code updates installed extension metadata, even when the VSIX
+                # was built from an immutable deployment source.
+                info.external_attr |= stat.S_IWUSR << 16
+                info.compress_type = out.compression
+                with p.open('rb') as source, out.open(info, 'w') as target:
+                    shutil.copyfileobj(source, target)
     return destination
 
 def existing_profiles(user_data_dir, *, product='code'):
