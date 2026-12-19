@@ -69,6 +69,22 @@ class ShutdownClientTests(unittest.TestCase):
                 lifecycle_shutdown._notify_ready()
             self.assertEqual(listener.recv(64), b"READY=1")
 
+    def test_client_registration_and_handlers_precede_systemd_ready(self):
+        events = []
+        client = Mock(exit_code=0)
+        client.register.side_effect = lambda: events.append("register")
+        client.unregister.side_effect = lambda: events.append("unregister")
+        loop = Mock()
+        loop.run.side_effect = lambda: events.append("run")
+        with patch.object(lifecycle_shutdown.GLib, "MainLoop", return_value=loop), \
+                patch.object(lifecycle_shutdown.Gio, "bus_get_sync"), \
+                patch.object(lifecycle_shutdown.session, "DelayInhibitor"), \
+                patch.object(lifecycle_shutdown, "LifecycleShutdownClient", return_value=client), \
+                patch.object(lifecycle_shutdown.GLib, "unix_signal_add", side_effect=lambda _priority, sig, _callback: events.append(sig)), \
+                patch.object(lifecycle_shutdown, "_notify_ready", side_effect=lambda: events.append("ready")):
+            self.assertEqual(lifecycle_shutdown._run_client(), 0)
+        self.assertEqual(events, ["register", signal.SIGTERM, signal.SIGINT, "ready", "run", "unregister"])
+
     def test_legacy_and_new_final_commands_are_distinct(self):
         legacy = gnome_session.GnomeSessionClient(self.connection, self.loop, Path("/tools"))
         self.assertEqual(legacy._final_save_command(), ["/tools/wsctl", "save", "--auto", "--final"])
@@ -186,6 +202,8 @@ class UnitTests(unittest.TestCase):
         self.assertIn("KillMode=mixed", units[SERVICE_NAMES[3]])
         self.assertIn("Type=notify", units[SERVICE_NAMES[3]])
         self.assertIn("Requires=wsctl-lifecycle-shutdown.service", units[SERVICE_NAMES[0]])
+        self.assertIn("ExecCondition=/usr/bin/systemctl --user --quiet is-active wsctl-lifecycle-shutdown.service",
+                      units[SERVICE_NAMES[0]])
         self.assertTrue(any(line.startswith("After=") and "wsctl-lifecycle-shutdown.service" in line for line in units[SERVICE_NAMES[0]].splitlines()))
         self.assertIn("TimeoutStopSec=30s", units[SERVICE_NAMES[3]])
 

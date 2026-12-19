@@ -108,6 +108,13 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(self.store.read(self.beta), before)
         self.assertEqual(json.loads((self.store.root / "profile.json").read_text())["outcomes"], outcomes)
 
+    def test_profile_never_claims_verified_for_partial_return(self):
+        with patch.object(self.controller, "set", return_value={"desired": "parked", "observed": "partial", "phase": "opening"}):
+            outcomes = self.controller.profile("focus")
+        self.assertEqual(outcomes["alpha"]["state"], "failed")
+        self.assertEqual(outcomes["beta"]["state"], "failed")
+        self.assertEqual(outcomes["beta"]["desired"], "parked")
+
     def test_background_and_active_only_change_priority(self):
         one = self.controller.set("alpha", "background")
         two = self.controller.set("alpha", "active")
