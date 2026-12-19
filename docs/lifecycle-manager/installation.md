@@ -282,6 +282,8 @@ recipes and migration/transition receipts. The legacy checkpoint and new
 lifecycle checkpoints are independent. The new manager does not write
 updates back to the old global snapshot. A rollback must account for work
 changed since migration, including parked workspaces with no running windows.
+Older lifecycle releases may not recognize pinned recovery checkpoints when
+pruning history. Keep the complete private backup when downgrading.
 
 Identify the previous configuration and verified release revision. At an
 authorized offline graphical-session boundary, disable the new restore
