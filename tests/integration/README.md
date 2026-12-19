@@ -11,8 +11,18 @@ guarded disposable VM.
 | Native placement | `python3 tests/integration/run_headless.py --run --output /tmp/window-test` |
 | Native workspace switch and checkpoint | `python3 tests/integration/run_headless.py --run --workspace-switch --output /tmp/workspace-switch-test` |
 | Installed application companions | `python3 tests/integration/run_headless.py --run --companions --output /tmp/companion-test` |
+| Native lifecycle Chrome with shared-profile isolation | `python3 tests/integration/run_headless.py --run --lifecycle-chrome --output /tmp/chrome-lifecycle-test` |
 | Native lifecycle editors and Kitty dashboards | `python3 tests/integration/run_headless.py --run --lifecycle-adapters --output "$HOME/local-test-evidence/native-adapters"` |
 | Real HUD startup behavior in isolated GNOME | `python3 tests/integration/run_hud_headless.py --run --output /tmp/hud-test` |
+
+The native Chrome lifecycle check uses a disposable profile and the real companion
+through a private DevTools pipe and native messaging host. Two windows with
+identical synthetic tabs share the browser process. Two complete park/activate
+cycles verify native recently closed session markers, pinned and grouped tabs,
+monitor placement, parked login/checkpoint fences, claim cleanup, duplicate
+prevention and preservation of the sibling window. The private GNOME fixture
+bridges the systemd session-readiness query and rejects unrelated graphical
+launches.
 
 The native lifecycle adapter check uses private HOME, XDG directories, D-Bus,
 tmux socket directory and GNOME session. VSCodium opens only a synthetic

@@ -84,7 +84,7 @@ def stop(process):
             process.wait(timeout=3)
 
 
-def chrome(root, output):
+def chrome(root, output, *, lifecycle_scenario=None):
     from workspace_state import browser, desktop, deployment
     executable = shutil.which('google-chrome')
     if not executable:
@@ -252,6 +252,9 @@ raise SystemExit(result)
                 browser.request_browser('release_window_identification', {**lease, 'focus': False}, profile='Default', timeout=1)
         assert len(set(mapping.values())) == 2, mapping
         assert set(mapping.values()) == {item['id'] for item in native}, (mapping, native)
+        if lifecycle_scenario is not None:
+            from run_chrome_closed_sessions import Chrome
+            return lifecycle_scenario(Chrome(process, input_write, output_read), loaded['result']['id'], page.as_uri(), mapping)
         switch = None
         if 'workspace_switch' in ping['capabilities'] and 'close_window' in desktop.capture_shell()['capabilities']:
             from run_chrome_closed_sessions import Chrome
@@ -301,10 +304,7 @@ raise SystemExit(result)
         stop(process)
 
 
-def chrome_workspace_switch(cdp, extension_id, fixture_url, mapping, output):
-    """Close the exact native Chrome window and restore it beside an identical sibling."""
-    from workspace_state import browser, desktop
-
+def chrome_worker_evaluator(cdp, extension_id):
     def evaluate(body):
         targets = cdp.call('Target.getTargets')['targetInfos']
         worker = next(item for item in targets if item['type'] == 'service_worker'
@@ -317,6 +317,10 @@ def chrome_workspace_switch(cdp, extension_id, fixture_url, mapping, output):
         finally:
             cdp.call('Target.detachFromTarget', {'sessionId': cdp.session})
 
+    return evaluate
+
+
+def seed_identical_tabs(evaluate, fixture_url, mapping):
     evaluate(f"""(async () => {{
         const page = {json.dumps(fixture_url)};
         for (const windowId of {json.dumps([int(key) for key in mapping])}) {{
@@ -335,6 +339,14 @@ def chrome_workspace_switch(cdp, extension_id, fixture_url, mapping, output):
             await chrome.tabGroups.update(id, {{title: 'Synthetic group', color: 'cyan', collapsed: true}});
         }}
     }})()""")
+
+
+def chrome_workspace_switch(cdp, extension_id, fixture_url, mapping, output):
+    """Close the exact native Chrome window and restore it beside an identical sibling."""
+    from workspace_state import browser, desktop
+
+    evaluate = chrome_worker_evaluator(cdp, extension_id)
+    seed_identical_tabs(evaluate, fixture_url, mapping)
 
     def shell_windows():
         shell = desktop.capture_shell()
