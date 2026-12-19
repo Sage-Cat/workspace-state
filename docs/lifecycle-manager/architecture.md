@@ -14,6 +14,27 @@ The existing wsctl has mature application-specific recipes, `workspace_switch.py
 
 One restoration owner per category: wsctl coordinates Chrome companion (Chrome owns content, native per-window reopen first; constrain Chrome whole-session auto-replay); wsctl coordinates editor companion and editor Hot Exit (editor owns content, suppress whole-session auto-replay when it would revive parked projects); wsctl coordinates Nemo state and known desktop applications; Kitty native snapshot is retained only when it can be filtered/reconciled and cannot race the wsctl owner, otherwise explicitly manage dashboards via Agent Deck's own APIs and predictable launcher; tmux structural recipe is owned by one checkpoint provider with command replay disabled, never by both Resurrect and wsctl; Agent Deck owns session/conversation catalog, automatic agent execution prohibited by default. AWSM may remain useful for audit or manual unrelated use, but its startup restore must be disabled when lifecycle mode is active; no generic unfiltered startup restore. Unsupported/unverified apps stay visible and block parking; do not close by fallback command. Login migration must validate this ownership agreement before enabling lifecycle startup.
 
+```mermaid
+flowchart TD
+    HUD[Login HUD / CLI] --> Controller[wsctl lifecycle]
+    Activities[Activity Workspaces] --> Slots[Permanent GNOME slots]
+    Controller --> Slots
+    Controller --> Store[(Per-workspace intent and checkpoints)]
+    Controller --> Session[Scoped native application providers]
+    Session --> WinCtl[GNOME WinCtl: placement and exact window identity]
+    WinCtl --> Slots
+    Controller --> Runtime[systemd user manager]
+    Runtime --> Slices[Verified dedicated units and workspace slices]
+    Session --> Shared[Shared application resources]
+```
+
+Placement uses captured physical display identities and the previous monitor
+topology. A fingerprint shared by two captured connectors stays ambiguous when
+one output disappears. Scoped providers carry that topology through their
+restoration calls and pin the verified connected output for the native placement
+request. A missing physical output pauses activation until reconnection or
+explicit repair.
+
 ## State and transitions
 
 ```mermaid
@@ -35,7 +56,7 @@ stateDiagram-v2
 
 Separate desired state (`active`, `background`, `parked`) from observed state (`active`, `background`, `parked`, `partial`, `unknown`) and phase (`idle`, `parking`, `opening`, etc.). Record desired intent durably before any action. A workspace checkpoint and transition journal are private atomic JSON with schema, stable ID, generation, operation token, recipe, content integrity and runtime evidence. Keep last verified checkpoint separately; on failure keep the authoritative recipe. A parked intent or incomplete transition fences ordinary restoration from the time durable intent is recorded; a corrupted state is unknown/fail-closed for that workspace. An incomplete live capture may not silently turn missing recipes into successful absence. Startup reconciles only active/background workspace recipes, without resetting intentional parked state. Avoid global checkpoint dependency. Use existing scoped capture/verification and provider contracts, split legacy `_off`/`_on` orchestration into reusable safe functions rather than duplicate application logic. Existing `wsctl workspace` compatibility must not bypass a lifecycle fence; explicit migration can retain legacy data read-only. A crash after an external effect and before persistence requires observing identity/content/placement before deciding whether to retry. Do not automatically close an unexpected new window. An abandoned `parking` intent remains fenced and partial until retry or explicit activation; rollback restores only the validated missing recipes.
 
-Profiles use config ID → desired state mappings. Apply one operation at a time with per-workspace journal receipts; record partial outcome. Capture and transition use a shared desktop mutation lock (browser native restore and compositor state are shared) with bounded acquisition, plus independently persisted workspace records. No per-workspace daemon or high-frequency polling; bounded state checks during operations. Use a timer/checkpoint on a bounded interval and a final bounded GNOME/logind save, checkpoint independently, skip writes while ending or transitioning; preserve last-good when a provider fails. Release a lock on process death; reconcile the durable journal before any external mutation.
+Profiles use config ID → desired state mappings. Apply one operation at a time with per-workspace journal receipts; record each target desired state and verified or failed outcome. Capture and transition use a shared desktop mutation lock (browser native restore and compositor state are shared) with bounded acquisition, plus independently persisted workspace records. No per-workspace daemon or high-frequency polling; bounded state checks during operations. Use a timer/checkpoint on a bounded interval and a final bounded GNOME/logind save, checkpoint independently, skip writes while ending or transitioning; preserve last-good when a provider fails. Release a lock on process death; reconcile the durable journal before any external mutation.
 
 ## Runtime and safety
 

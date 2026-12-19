@@ -1,5 +1,7 @@
 # Terminal restoration
 
+Lifecycle mode uses the scoped terminal provider and dashboard recipes while preserving shared tmux work and forbidding automatic replay of saved commands or agent turns. See [lifecycle application ownership](lifecycle-manager/architecture.md).
+
 Save captures window names, pane labels, rename policies, active panes and layouts.
 Fresh restoration appends panes in saved index order before applying their layout.
 Labels belong to a proven pane identity, not whichever process occupies an index.

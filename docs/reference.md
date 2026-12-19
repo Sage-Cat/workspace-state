@@ -1,5 +1,7 @@
 # Configuration and command reference
 
+For opt-in per-workspace lifecycle states, desktop profiles and resource ownership, see [the lifecycle configuration and command reference](lifecycle-manager/configuration.md).
+
 [Overview](../README.md) · [Visual guide](visual-guide.md)
 
 ## Install

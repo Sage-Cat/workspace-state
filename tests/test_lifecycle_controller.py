@@ -159,6 +159,27 @@ class LifecycleControllerTests(TestCase):
                 coordinator.migrate(source=Path(self.tmp.name), apply=True)
         self.assertFalse(coordinator.store.root.exists())
 
+    def test_repeat_migration_only_accepts_exact_initial_state(self):
+        from workspace_state.util import atomic_json
+        from test_lifecycle_migration import snapshot as legacy_snapshot
+        source = Path(self.tmp.name) / "legacy"
+        atomic_json(source / "snapshots/current.json", legacy_snapshot(["Alpha", "Beta"]))
+        coordinator = lifecycle.Controller(Configuration(self.config.workspaces, {}, {}, False),
+                                           Store(Path(self.tmp.name) / "migration"))
+        with patch.object(lifecycle.state_store, "load_config", return_value=coordinator.config):
+            coordinator.migrate(source=source, apply=True)
+            initial = coordinator.store.read(self.alpha)
+            neighbor = coordinator.store.read(self.beta)
+            coordinator.migrate(source=source, apply=True)
+            self.assertEqual(coordinator.store.read(self.alpha), initial)
+            self.assertEqual(coordinator.store.read(self.beta), neighbor)
+            modified = {**initial, "desired": "parked"}
+            atomic_json(coordinator.store._state_path(self.alpha), modified)
+            with self.assertRaisesRegex(StateError, "destination already has independent or invalid state"):
+                coordinator.migrate(source=source, apply=True)
+            self.assertEqual(coordinator.store.read(self.alpha), modified)
+            self.assertEqual(coordinator.store.read(self.beta), neighbor)
+
     def test_global_lock_rejects_concurrent_transition(self):
         with workspace_switch._switch_lock():
             with self.assertRaises(storage.StateBusy):
@@ -173,6 +194,16 @@ class LegacyFenceTests(TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(["lifecycle", "list", "--json"]), 0)
         self.assertFalse(json.loads(output.getvalue())["enabled"])
+
+    def test_missing_configuration_with_retained_intent_fences_legacy_and_ui(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "lifecycle").mkdir()
+            with patch.object(lifecycle_store, "data_home", return_value=root), \
+                    patch.object(lifecycle_store, "config_path", return_value=root / "absent.toml"), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["restore"]), 2)
+                self.assertEqual(cli.main(["lifecycle", "list", "--json"]), 2)
 
     def test_legacy_restore_and_switch_refused_when_enabled(self):
         with patch.object(lifecycle_store, "configured", return_value=True), \

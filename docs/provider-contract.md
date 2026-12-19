@@ -1,5 +1,7 @@
 # Provider evidence and safe retry
 
+The opt-in [Workspace Lifecycle Manager](lifecycle-manager/architecture.md) reuses these result contracts and adds independent durable intent, operation receipts and exact per-workspace ownership.
+
 `provider_results.py` is the application-independent result boundary. Each item
 reports identity, content, and placement separately. A phase is `unknown`,
 `waiting`, `verified`, `failed`, or `skipped`; detail and retryability accompany

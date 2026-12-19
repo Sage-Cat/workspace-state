@@ -55,3 +55,17 @@ JSON output is a single structured document; provider diagnostics go to stderr. 
 Under `XDG_DATA_HOME/workspace-state/lifecycle/` each configured ID has its own `state.json` and immutable checksummed `checkpoints/` generations. Files are private; updates are atomic, state revisions reject stale writes, and a checkpoint cannot change the desired intent of another workspace. Last-good is a reference in the state record, never an authority to replace a corrupted intent. Up to eight recent generations are retained plus protected references. The `migration.json` manifest preserves uncertain legacy source data; do not publish it. `profile.json` records the last profile request, target states and independent outcomes. Legacy global checkpoints and archives are retained separately, and their write/restore paths are fenced when lifecycle mode is enabled.
 
 Do not use the old `wsctl workspace off|on` commands while lifecycle mode is selected. The new mode keeps the existing GNOME slots permanently, independent of their lifecycle state. The old commands remain available for deployments that have explicitly disabled lifecycle mode. A missing configuration with existing lifecycle data fences the legacy owner. Keep the disabled configuration in place during a deliberate rollback.
+
+### Schema version 1
+
+| Record | Essential fields and invariant |
+|---|---|
+| Workspace state | `id`, `name`, `version`, `revision`, `desired`, `observed`, `phase`; revision advances on atomic replacement. Missing or invalid intent cannot authorize restoration. |
+| Recipe generation | `id`, `version`, `digest`, `snapshot`; filename and content digest must match, with the provider snapshot schema migrated and validated when read. `checkpoint` and `last_good` reference verified generations. |
+| Transition | Operation `token`, compositor `epoch`, `boot_id`, original window witnesses, approved close scope and action receipts; an incomplete operation retains the original recipe. |
+| Runtime receipt | `workspace`, `application`, `boot_id`, unit/slice, argv-policy digest, `invocation_id`, `control_group`, `state`, measured population and available accounting. Only a matching live invocation can be stopped. |
+| Profile | Profile ID and token, complete targets, outcome per workspace including its desired state; retry a partial application explicitly. |
+| Migration | Immutable `source_digests`, mapped workspaces, unassigned records, warnings; ambiguous or incomplete entries remain fenced. Keep legacy data and migration evidence private. |
+
+The lifecycle envelope starts at schema 1. The existing provider checkpoint
+schema migrations continue to apply; unsupported future envelopes are fenced.

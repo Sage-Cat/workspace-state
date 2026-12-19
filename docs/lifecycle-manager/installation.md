@@ -228,6 +228,14 @@ procedure is for a later authorized change.
    systemctl --user enable wsctl-lifecycle-restore.service
    ```
 
+   For an immutable release installation, check that the generated enablement
+   link resolves through the canonical user unit rather than a specific old
+   release. If it points to that release's unit file, replace only the verified
+   enablement link with a relative `../wsctl-lifecycle-restore.service` link
+   under `graphical-session.target.wants/` and reload the user manager. This
+   keeps activation valid when older immutable releases are pruned. The
+   canonical unit binding must continue to point through `current`.
+
    The unit is installed by the release. Its wants start the checkpoint timer
    and the checkpoint-only GNOME session client when the next graphical session
    starts.

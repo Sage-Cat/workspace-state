@@ -210,6 +210,22 @@ class LifecycleKittyTests(unittest.TestCase):
         self.assertEqual(switch._native_ids(entry["snapshot"]), [1])
         self.close.assert_not_called()
 
+    def test_manual_dashboard_preflight_precedes_other_provider_close(self):
+        from test_lifecycle_session import recipe
+        snapshot = recipe((2, 0, "file:///example"))
+        snapshot["kitty_dashboards"] = dashboard_record(item())
+        kitty_window, nemo_window = window(), native(2)
+        live = desktop(kitty_window, nemo_window)
+        originals = {str(w["id"]): {"pid": w["pid"], "workspace": w["workspace"]} for w in live["windows"]}
+        entry = {"name": "Alpha", "token": "token", "epoch": "current", "originals": originals,
+                 "snapshot": snapshot, "close_safe_apps": []}
+        with patch.object(session, "_remaining", return_value=(live, live["workspaces"][0],
+                          {1: kitty_window, 2: nemo_window})), patch.object(session, "_capture_scoped") as capture:
+            with self.assertRaisesRegex(CommandError, "manually"):
+                session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+        capture.assert_not_called()
+
     def test_restore_routes_to_dashboard_provider_and_reuses_exact_live_occurrence(self):
         snapshot = session.capture_workspace("Alpha")
         self.state["windows"] = []

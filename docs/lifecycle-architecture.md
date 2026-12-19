@@ -1,5 +1,7 @@
 # Lifecycle ownership and recovery
 
+This page describes the legacy global startup/shutdown coordinator. For the opt-in per-workspace lifecycle system, see [Workspace Lifecycle Manager](lifecycle-manager/architecture.md).
+
 See the [component diagram](architecture.svg) ([PlantUML](architecture.puml)) and
 [shutdown sequence](shutdown-flow.svg) ([PlantUML](shutdown-flow.puml)) for a visual
 overview. The [user guide](visual-guide.md) connects these contracts to the HUD.

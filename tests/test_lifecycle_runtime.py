@@ -69,6 +69,8 @@ class RuntimeTests(TestCase):
         with patch.object(runtime, "_show", return_value={"LoadState": "not-found"}):
             with self.assertRaises(StateError):
                 runtime.verify_absent(self.ws, self.app.id, self.receipt)
+            with self.assertRaises(StateError):
+                runtime.verify_absent(self.ws, self.app.id, {**self.receipt, "boot_id": "damaged"})
             (self.directory / "cgroup.events").write_text("populated 0\n")
             runtime.verify_absent(self.ws, self.app.id, self.receipt)
 

@@ -1,5 +1,7 @@
 # Workspace switches
 
+This page describes the legacy Off/On route available with lifecycle mode disabled. For permanent slots, Active/Background/Parked and desktop profiles, see [Workspace Lifecycle Manager](lifecycle-manager/configuration.md).
+
 **Workspaces** in the GNOME panel lists the unique, explicitly named slots in
 a static workspace configuration, in the canonical order, including the ones
 that are off. The same list is `wsctl workspace list --json`; switching is

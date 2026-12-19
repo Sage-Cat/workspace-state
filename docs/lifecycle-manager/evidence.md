@@ -35,8 +35,38 @@ The extended native GNOME fixture also verified the lifecycle's permanent slot l
   restored the active window and retained the background invocation. The final
   checkpoint recorded a successful 0.7-second capture before cold boot.
 
-Current limitations: shared Chrome/browser, editor and terminal server processes
-are not automatically stopped. A closed window does not prove GPU or memory
+Additional final candidate validation:
+
+- The integrated parent checks passed 2,234 Workspace State Python tests,
+  browser/editor protocol tests, 91 Login HUD tests and the other pinned
+  component suites. Private GNOME placement (6), switch (12), startup HUD (17),
+  extended HUD (22) and VSCodium/Kitty adapters (3) all passed.
+- A real Chrome companion test passed two complete park/activate cycles with
+  three synthetic tabs, tab/group and pinned state, native RecentlyClosed claim
+  consumption, exact placement and a shared same-process sibling unchanged.
+  Subsequent explicit set/reconcile/login did not duplicate the window.
+- Removing a logical monitor in the guest initially exposed shared EDID
+  ambiguity. The corrected candidate refused activation while that output was
+  absent, then restored one window on its original output after reconnection.
+  Concurrent activation requests returned success and a busy refusal with one
+  restored window. Exact synthetic GUI process termination and unexpected owned
+  unit stop were both reconciled without duplication.
+- The corrected candidate installed at an actual new graphical login. Its
+  notify-ready checkpoint client was active before login reconciliation. A
+  second real guest power-off/cold boot retained the three desired states and
+  exact active placement; final checkpoint rc=0 in 0.6 seconds. The idle
+  checkpoint client accounted for roughly 24.7 MB memory and 0.405 s cumulative
+  CPU at the post-login sample. These are point measurements, not full workload
+  benchmarks.
+- Migration plan/apply/reapply on a private legacy-source copy preserved source
+  checksums and fenced uncertain rows. Rollback by scheduling the original
+  immutable release, disabling only lifecycle enablement, and performing a new
+  graphical login verified the previous package and unchanged bytes of both
+  lifecycle and legacy checkpoint trees. The fixture left legacy restore owners
+  disabled for the rollback oracle, then powered off the disposable guest.
+
+Shared Chrome/browser, editor and terminal server processes remain running when
+needed by other workspaces. A closed window does not prove GPU or memory
 release for a shared app. Web form and authentication state are application-owned;
 URL/tab recipes cannot verify arbitrary site-local drafts. Browser and editor
 profile startup policy must be verified before opting into lifecycle. Kitty
