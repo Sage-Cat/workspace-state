@@ -582,7 +582,7 @@ class Controller:
         try:
             entry = {**state["transition"], "snapshot": self.store.recipe(workspace, state)}
             self._session().close_workspace(entry, before_effect=before, record=record,
-                                            close_safe_apps=workspace.close_safe_apps)
+                                            close_safe_apps=workspace.close_safe_apps, receipts=state["receipts"])
             for app, receipt in self._runtime_rows(workspace, state):
                 current = runtime.observe(workspace, app, receipt)
                 observation = _observed(desktop.capture_shell())
@@ -612,6 +612,9 @@ class Controller:
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
+        if any(receipt.get("method") == "viber-sigkill" or "viber_scope" in receipt
+               for receipt in state["receipts"].values()):
+            self._session().verify_viber_activation(workspace.name, state["receipts"])
         previous = state.get("transition") or {}
         if state["phase"] != "opening" and state["desired"] != "parked" and state["phase"] != "parking":
             # A normal active checkpoint has no original closing transaction.

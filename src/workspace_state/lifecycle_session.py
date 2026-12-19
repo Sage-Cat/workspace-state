@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 
-from . import browser, cli, desktop, lifecycle_kitty, operations, storage, workspace_switch as switch
+from . import browser, cli, desktop, lifecycle_kitty, lifecycle_viber, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
 from .provider_results import EvidenceState, ProviderEffectNotStarted, ProviderRestoreError, placement_frame_matches
 from .util import CommandError
@@ -245,7 +245,7 @@ def _clear_browser_marker(profile: str, token: str, before_effect: Callable[[], 
 
 
 def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: Record,
-                    close_safe_apps: Collection[str] = ()) -> None:
+                    close_safe_apps: Collection[str] = (), receipts: dict | None = None) -> None:
     """Close only archived windows in their original epoch, retaining the slot."""
     snapshot = _identify(copy.deepcopy(entry["snapshot"]))
     storage.validate(snapshot)
@@ -254,6 +254,8 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         raise CommandError("Park recipe does not match its original window witnesses")
     browser_windows = switch._browser_windows(cli, {**entry, "snapshot": snapshot})
     approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
+    receipts = receipts or {}
+    verified_scopes = []
     # Manual-only dashboards block the entire close sequence until their
     # original windows are absent. Avoid closing other windows first.
     shell, slot, windows = _remaining(entry)
@@ -271,8 +273,17 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     for wid, saved in records.items():
         shell, slot, windows = _remaining(entry, slot_index=slot_index)
         key = saved["_lifecycle_id"]
+        prior_scope = lifecycle_viber.receipt_scope(receipts.get(key, {}))
+        force_fields = {"method": "viber-sigkill", "viber_scope": prior_scope} if prior_scope is not None else {}
+
+        def verified(epoch: str) -> None:
+            if force_fields:
+                lifecycle_viber.require_empty(force_fields["viber_scope"])
+                verified_scopes.append(force_fields["viber_scope"])
+            record(key, _receipt("close", "verified", epoch, **force_fields))
+
         if wid not in windows:
-            record(key, _receipt("close", "verified", shell["enable_epoch"]))
+            verified(shell["enable_epoch"])
             continue
 
         _verify_safe_apps(snapshot, shell, slot, approved)
@@ -292,7 +303,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             raise CommandError("A window's provider identity changed after capture")
         shell, slot, candidates = _remaining(entry, slot_index=slot_index)
         if wid not in candidates:
-            record(key, _receipt("close", "verified", shell["enable_epoch"]))
+            verified(shell["enable_epoch"])
             continue
         witness = _window_witness(candidates[wid])
         if saved_key[0] == "kitty-dashboard":
@@ -305,7 +316,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                       f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
             record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=detail))
             raise CommandError(detail)
-        record(key, _receipt("close", "requested", entry["epoch"], witness=witness))
+        record(key, _receipt("close", "requested", entry["epoch"], witness=witness, **force_fields))
         try:
             if wid in browser_windows:
                 # Chrome verifies content in its native API immediately before
@@ -328,16 +339,36 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                 desktop.close_window(wid, workspace=slot["index"], name=slot["name"],
                                      pid=candidates[wid]["pid"], epoch=entry["epoch"])
             deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
+            escalated = False
             while True:
                 shell, _, candidates = _remaining(entry, slot_index=slot_index)
                 if wid not in candidates:
-                    record(key, _receipt("close", "verified", shell["enable_epoch"]))
+                    verified(shell["enable_epoch"])
                     break
                 if time.monotonic() >= deadline:
-                    raise CommandError("An archived window is still open; resolve its save prompt")
+                    if saved_key != ("desktop app", "viber") or "viber" not in approved or escalated:
+                        raise CommandError("An archived window is still open; resolve its save prompt")
+
+                    def inventory() -> dict:
+                        latest, target, _ = _remaining(entry, slot_index=slot_index)
+                        _verify_safe_apps(snapshot, latest, target, approved)
+                        return latest
+
+                    def record_scope(scope: dict) -> None:
+                        if force_fields and force_fields["viber_scope"] != scope:
+                            lifecycle_viber.require_empty(force_fields["viber_scope"])
+                        force_fields.update(method="viber-sigkill", viber_scope=scope)
+                        record(key, _receipt("close", "requested", entry["epoch"], witness=witness,
+                                             **force_fields))
+
+                    lifecycle_viber.force_close(witness, inventory=inventory, before_effect=before_effect,
+                                                record_scope=record_scope)
+                    escalated = True
+                    deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
                 time.sleep(.1)
         except (OSError, RuntimeError, ValueError) as error:
-            record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=str(error)))
+            record(key, _receipt("close", "failed", entry["epoch"], witness=witness, detail=str(error),
+                                 **force_fields))
             # A kept marker is recoverable on retry; never cancel a marker
             # whose original native window has moved elsewhere.
             if wid in browser_windows:
@@ -349,6 +380,33 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             raise
     if _remaining(entry, slot_index=slot_index)[2]:
         raise CommandError("Workspace still contains windows")
+    for scope in verified_scopes:
+        lifecycle_viber.require_empty(scope)
+
+
+def _verify_viber_replay(name: str, receipt: dict, shell: dict) -> None:
+    scope = lifecycle_viber.receipt_scope(receipt)
+    if scope is None:
+        return
+    witness = receipt.get("witness")
+    # A user explicitly returning to the still-live original can retain it.
+    # An absent original cannot authorize a new launch until the earlier scope
+    # is empty (or belongs to a positively known earlier boot).
+    if (isinstance(witness, dict) and scope["boot_id"] == operations.boot_id()
+            and shell.get("available") and receipt.get("epoch") == shell.get("enable_epoch")):
+        window = switch._everything(shell).get(witness.get("id"))
+        if (window is not None and window.get("pid") == witness.get("pid")
+                and any(slot.get("name") == name and slot.get("index") == window.get("workspace")
+                        for slot in shell["workspaces"])):
+            return
+    lifecycle_viber.require_empty(scope)
+
+
+def verify_viber_activation(name: str, receipts: dict) -> None:
+    """Keep a refused activation in parking so its exact close can be retried."""
+    shell = desktop.capture_shell()
+    for receipt in receipts.values():
+        _verify_viber_replay(name, receipt, shell)
 
 
 def _category(key: tuple) -> str:
@@ -576,6 +634,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
             provider=key[0], shell=shell, saved_monitors=snapshot.get("desktop", {}).get("monitors", []))
         receipt = receipts.get(item_id, {})
+        _verify_viber_replay(name, receipt, shell)
         original = originals.get(str(item["_native_id"]))
         close_proof = _original_close(receipt, epoch, original_boot_id) if original is not None else {}
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
