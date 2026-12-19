@@ -72,7 +72,9 @@ URL/tab recipes cannot verify arbitrary site-local drafts. Browser and editor
 profile startup policy must be verified before opting into lifecycle. Kitty
 requires manual dashboard closure. Uncertain same-boot provider launches are
 fenced until exact observation or a new login resolves them; a missing monitor
-requires reconnection or explicitly verified placement. A new external
+requires reconnection or explicitly verified placement. If a checkpoint only
+contains a connector-level monitor intent, future connector changes require
+explicit verification rather than guessing physical identity. A new external
 restoration owner or a same-user systemd mutation racing an operation cannot be
 atomically excluded by the compositor or manager APIs. The controller checks
 known owners, exact invocation IDs, cgroup membership, and immediate before/after

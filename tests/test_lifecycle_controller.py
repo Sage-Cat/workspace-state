@@ -122,6 +122,16 @@ class LifecycleControllerTests(TestCase):
         self.controller.reconcile("alpha")
         self.session.restore_workspace.assert_called_once()
 
+    def test_partial_idle_profile_does_not_implicitly_replay_closed_windows(self):
+        state = self.store.read(self.alpha)
+        state.update(observed="partial", attention=["missing managed process"])
+        self.store.write(self.alpha, state)
+        with self.assertRaisesRegex(StateError, "explicitly reconcile"):
+            self.controller.set("alpha", "active")
+        self.session.restore_workspace.assert_not_called()
+        self.controller.reconcile("alpha")
+        self.session.restore_workspace.assert_called_once()
+
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
         state = shell()
         state["workspaces"] = [item for item in state["workspaces"] if item["name"] != "Beta"]

@@ -490,6 +490,9 @@ class Controller:
                 raise StateError("workspace is migration-fenced; no windows were closed")
             return self._park(workspace, state)
         if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
+                and state["phase"] == "idle" and state["observed"] == "partial" and _same_observation(state, shell)):
+            raise StateError("workspace is partial in this session; explicitly reconcile or checkpoint reviewed live state")
+        if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
                 and _same_observation(state, shell)
                 and ((state["phase"] == "idle" and state["observed"] in {"active", "background"}
                       and state["desired"] != desired) or state["phase"] == "prioritizing")):
