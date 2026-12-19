@@ -145,7 +145,8 @@ def running_apps(proc_root: Path = Path("/proc"), *, apps: tuple[App, ...] | Non
     return result
 
 
-def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = False) -> dict[str, Any]:
+def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = False,
+                        native_window_ids: frozenset[int] | None = None) -> dict[str, Any]:
     if not shell.get("available"):
         raise CommandError("Cannot capture social apps: GNOME window state is unavailable")
     apps = configured_apps()
@@ -154,7 +155,9 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
     result = {}
     for app in apps:
         windows = matching_windows(app, shell)
-        displayed = [window for window in windows if window.get("state") != "minimized"]
+        scoped = (windows if native_window_ids is None else
+                  [window for window in windows if window["id"] in native_window_ids])
+        displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
         for window in displayed:
             placement = {key: window.get(key) for key in (
@@ -174,11 +177,12 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
             if include_native_ids:
                 placement["_native_id"] = window["id"]
             placements.append(placement)
-        active = bool(windows) or app.id in running
+        active = bool(scoped) or (not windows and app.id in running)
         result[app.id] = {"running": active,
                           "mode": "windowed" if placements else "background" if active else "stopped",
                           "windows": placements}
         if include_native_ids:
+            # The close verifier still needs the full app-wide native count.
             result[app.id]["_native_window_count"] = len(windows)
     validate_social_apps(result)
     return result
@@ -245,6 +249,16 @@ def trilium_notebook(pid: Any, proc_root: Path = Path("/proc")) -> str | None:
     return None
 
 
+def _valid_geometry(geometry: Any) -> bool:
+    return (isinstance(geometry, dict)
+            and all(type(geometry.get(field)) is int for field in ("x", "y", "width", "height"))
+            and geometry["width"] > 0 and geometry["height"] > 0)
+
+
+def _window_frame_ready(window: dict[str, Any]) -> bool:
+    return all(_valid_geometry(window.get(key)) for key in ("geometry", "geometry_relative"))
+
+
 def validate_social_apps(records: Any) -> None:
     if not isinstance(records, dict) or not set(APP_BY_ID).issubset(records) or any(
         not isinstance(identifier, str) or APP_ID.fullmatch(identifier) is None for identifier in records
@@ -271,10 +285,8 @@ def validate_social_apps(records: Any) -> None:
             notebook = placement.get("trilium_dir")
             if notebook is not None and (not isinstance(notebook, str) or not notebook.startswith("/") or "\0" in notebook):
                 raise ValueError(f"Invalid saved notebook directory: {app_id}")
-            for key in ("geometry", "geometry_relative"):
-                geometry = placement.get(key)
-                if not isinstance(geometry, dict) or any(type(geometry.get(field)) is not int for field in ("x", "y", "width", "height")) or geometry["width"] <= 0 or geometry["height"] <= 0:
-                    raise ValueError(f"Invalid social app window geometry: {app_id}")
+            if not _window_frame_ready(placement):
+                raise ValueError(f"Invalid social app window geometry: {app_id}")
 
 
 def _desktop_source(identifier: str) -> Path | None:
@@ -473,13 +485,21 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                 item.get("workspace") != target["workspace"],
                 item.get("monitor") != target["monitor"],
             ))
-            if candidates:
-                window = candidates[0]
-                window_id = window["id"]
-                candidate_since = time.monotonic()
-                if on_selected and not steam:
-                    on_selected(window_id)
-                notify(f"{app.label}: verifying window {window_id}")
+            window = candidates[0] if candidates else None
+        if window and not _window_frame_ready(window):
+            # A Wayland client can exist before it has a usable native frame.
+            # Do not select or relocate it until both rectangles are valid.
+            detail = f"window {window['id']} has no valid frame yet"
+            stable_since = None
+            candidate_since = time.monotonic()
+            time.sleep(.2)
+            continue
+        if window and window_id is None:
+            window_id = window["id"]
+            candidate_since = time.monotonic()
+            if on_selected and not steam:
+                on_selected(window_id)
+            notify(f"{app.label}: verifying window {window_id}")
         if window and steam:
             if time.monotonic() - candidate_since < settle_seconds:
                 time.sleep(.2)
@@ -525,7 +545,7 @@ def _place_social_window(app: App, window_id: int, target: dict[str, Any], activ
     if not shell.get("available"):
         raise CommandError(f"{app.label}: GNOME window state became unavailable")
     window = next((item for item in matching_windows(app, shell) if item["id"] == window_id), None)
-    if (window is None or _placement_matches(window, target)
+    if (window is None or not _window_frame_ready(window) or _placement_matches(window, target)
             or (app.id == "steam" and not _matches_steam_frame(window, target))):
         return False
     if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):

@@ -141,19 +141,40 @@ def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str,
         except (OSError, RuntimeError, ValueError) as error:
             capture_error = str(error)
     current = desktop.capture_shell()
+    retried = False
     for name, (slot, group) in targets.items():
         try:
             _check_capture(shell, slot, group, current)
             if group:
-                if captured is None:
-                    raise CommandError(capture_error or "Provider capture unavailable")
-                recipe = _project_capture(captured, slot, group, for_close=False)
-                _targets(recipe, name, shell)
+                try:
+                    if captured is None:
+                        raise CommandError(capture_error or "Provider capture unavailable")
+                    recipe = _project_capture(captured, slot, group, for_close=False)
+                    _targets(recipe, name, shell)
+                except (OSError, RuntimeError, ValueError):
+                    # A provider can fail for one window in a combined capture.
+                    # Retry once with the original verified workspace inventory
+                    # so its failure does not prevent healthy checkpoints.
+                    if len(targets) < 2 or (captured is not None and not captured.get("capture_errors")):
+                        raise
+                    retried = True
+                    recipe = _capture_scoped(shell, slot, group, for_close=False)
+                    _check_capture(shell, slot, group, desktop.capture_shell())
                 recipes[name] = recipe
             else:
                 recipes[name] = _empty_recipe(shell)
         except (OSError, RuntimeError, ValueError) as error:
             errors[name] = str(error)
+    if retried:
+        # A slow scoped retry can outlive another accepted inventory.
+        final = desktop.capture_shell()
+        for name in list(recipes):
+            slot, group = targets[name]
+            try:
+                _check_capture(shell, slot, group, final)
+            except (OSError, RuntimeError, ValueError) as error:
+                del recipes[name]
+                errors[name] = str(error)
     return recipes, errors
 
 

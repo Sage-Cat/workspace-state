@@ -28,8 +28,8 @@ class Provider:
     noun: str = ""
 
 
-def _capture_social(shell, exact_ids, _scoped_ids):
-    return social_apps.capture_social_apps(shell, **exact_ids)
+def _capture_social(shell, exact_ids, scoped_ids):
+    return social_apps.capture_social_apps(shell, **exact_ids, **scoped_ids)
 
 
 def _restore_social(snapshot, args, reporter, switch_options):
