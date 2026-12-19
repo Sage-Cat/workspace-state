@@ -21,6 +21,8 @@ Record = Callable[[str, dict], None]
 
 def _inventory(shell: dict, name: str) -> tuple[dict, dict[int, dict]]:
     slot = switch._slot(shell, name)
+    if slot["name"] != name:
+        raise CommandError("Workspace name changed")
     known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True)
     # Older WinCtl releases classify every closable window as known. Only
     # an actual supported provider can authorize parking it.
@@ -181,15 +183,20 @@ def prepare_park(name: str, token: str, *, close_safe_apps: Collection[str] = ()
             "boot_id": operations.boot_id(), "close_safe_apps": sorted(set(close_safe_apps))}
 
 
-def _remaining(entry: dict) -> tuple[dict, dict, dict[int, dict]]:
+def _remaining(entry: dict, *, slot_index: int | None = None) -> tuple[dict, dict, dict[int, dict]]:
     shell = desktop.capture_shell()
     slot, windows = _inventory(shell, entry["name"])
+    if slot_index is not None and slot["index"] != slot_index:
+        raise CommandError("Workspace index changed during close; retry parking")
     if shell["enable_epoch"] != entry["epoch"]:
         if windows or entry.get("boot_id") == operations.boot_id():
             raise CommandError("Workspace epoch changed; no window is authorized for close")
         return shell, slot, windows
     originals = entry["originals"]
-    if any(originals.get(str(wid)) != {"pid": window["pid"], "workspace": window["workspace"]}
+    # The durable witness index describes the earlier topology. The unique
+    # named slot selects current membership, including after a preceding edit.
+    if any(not isinstance(original := originals.get(str(wid)), dict)
+           or type(original.get("workspace")) is not int or original.get("pid") != window["pid"]
            for wid, window in windows.items()):
         raise CommandError("Workspace contains a changed or newly opened window")
     for wid, window in switch._everything(shell).items():
@@ -228,7 +235,8 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
     # Manual-only dashboards block the entire close sequence until their
     # original windows are absent. Avoid closing other windows first.
-    shell, _, windows = _remaining(entry)
+    shell, slot, windows = _remaining(entry)
+    slot_index = slot["index"]
     for wid, saved in records.items():
         if wid in windows and "dashboard" in saved:
             if not lifecycle_kitty.matches(windows[wid]):
@@ -240,7 +248,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                                                   witness=_window_witness(windows[wid]), detail=detail))
             raise CommandError(detail)
     for wid, saved in records.items():
-        shell, slot, windows = _remaining(entry)
+        shell, slot, windows = _remaining(entry, slot_index=slot_index)
         key = saved["_lifecycle_id"]
         if wid not in windows:
             record(key, _receipt("close", "verified", shell["enable_epoch"]))
@@ -261,7 +269,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         current_item, current_key, _ = next(switch._window_recipes(fresh))
         if not _matches(saved_item, saved_key, current_item, current_key):
             raise CommandError("A window's provider identity changed after capture")
-        shell, slot, candidates = _remaining(entry)
+        shell, slot, candidates = _remaining(entry, slot_index=slot_index)
         if wid not in candidates:
             record(key, _receipt("close", "verified", shell["enable_epoch"]))
             continue
@@ -292,7 +300,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                     for item in (fresh.get(field) or {}).get("windows", []):
                         before_effect()
                         provider.verify_switch_close(item, **({"strict": True} if provider is vscode else {}))
-            shell, slot, candidates = _remaining(entry)
+            shell, slot, candidates = _remaining(entry, slot_index=slot_index)
             if wid in candidates:
                 _verify_safe_apps(snapshot, shell, slot, approved)
                 before_effect()
@@ -300,7 +308,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                                      pid=candidates[wid]["pid"], epoch=entry["epoch"])
             deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
             while True:
-                shell, _, candidates = _remaining(entry)
+                shell, _, candidates = _remaining(entry, slot_index=slot_index)
                 if wid not in candidates:
                     record(key, _receipt("close", "verified", shell["enable_epoch"]))
                     break
@@ -313,12 +321,12 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             # whose original native window has moved elsewhere.
             if wid in browser_windows:
                 try:
-                    if wid in _remaining(entry)[2]:
+                    if wid in _remaining(entry, slot_index=slot_index)[2]:
                         _clear_browser_marker(profile, token, before_effect, browser_id=browser_saved["_browser_window_id"])
                 except (OSError, RuntimeError, ValueError):
                     pass
             raise
-    if _remaining(entry)[2]:
+    if _remaining(entry, slot_index=slot_index)[2]:
         raise CommandError("Workspace still contains windows")
 
 
@@ -367,7 +375,10 @@ def _native_receipt_window(receipt: dict, shell: dict, slot: dict) -> int | None
     window = switch._everything(shell).get(witness.get("id"))
     if window is None:
         return None
-    if _window_witness(window) != witness or window["workspace"] != slot["index"]:
+    # A receipt identifies the native window in the named logical workspace.
+    # Its old numeric index may shift between restoration attempts.
+    if (type(witness.get("workspace")) is not int or window["pid"] != witness.get("pid")
+            or window["workspace"] != slot["index"]):
         raise CommandError("A previously claimed window changed identity or moved elsewhere")
     return window["id"]
 

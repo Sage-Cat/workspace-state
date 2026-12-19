@@ -3,6 +3,9 @@
 # during migration. Never execute the example merely by installing the package.
 version = 1
 enabled = false
+# With static GNOME slots and no competing layout extension, remove empty
+# verified parked slots from the GNOME overview, then reinsert them on demand.
+compact_workspaces = false
 
 [workspaces.professional]
 name = "Professional"

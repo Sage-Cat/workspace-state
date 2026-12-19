@@ -62,6 +62,7 @@ class Configuration:
     profiles: dict[str, dict[str, str]]
     applications: dict[str, Application]
     enabled: bool = False
+    compact_workspaces: bool = False
 
     def workspace(self, identifier: str) -> Workspace:
         try:
@@ -99,8 +100,10 @@ def load_config(path: Path | None = None) -> Configuration:
             document = tomllib.load(stream)
     except (OSError, ValueError) as error:
         raise StateError(f"cannot read lifecycle configuration: {error}") from error
-    if document.get("version") != SCHEMA or type(document.get("enabled", False)) is not bool:
+    if (document.get("version") != SCHEMA or type(document.get("enabled", False)) is not bool
+            or type(document.get("compact_workspaces", False)) is not bool):
         raise StateError("unsupported lifecycle configuration version or enabled flag")
+    compact = document.get("compact_workspaces", False)
     rows = document.get("workspaces")
     if not isinstance(rows, dict) or not rows:
         raise StateError("configure at least one persistent workspace")
@@ -139,6 +142,8 @@ def load_config(path: Path | None = None) -> Configuration:
         if (not isinstance(mapping, dict) or set(mapping) != set(workspaces)
                 or any(not isinstance(value, str) or value not in STATES for value in mapping.values())):
             raise StateError(f"profile {identifier} must specify a valid state for every workspace ID")
+        if compact and all(value == "parked" for value in mapping.values()):
+            raise StateError(f"compact profile {identifier} must retain at least one workspace")
     applications = {}
     configured_apps = document.get("applications", {})
     if not isinstance(configured_apps, dict):
@@ -156,7 +161,7 @@ def load_config(path: Path | None = None) -> Configuration:
         if (type(stateless) is not bool or restart is not False or row.get("headless") is not True):
             raise StateError(f"application {identifier} has an invalid stop/restart policy")
         applications[identifier] = Application(identifier, row["workspace"], tuple(argv), stateless, restart)
-    return Configuration(workspaces, profiles, applications, document.get("enabled", False))
+    return Configuration(workspaces, profiles, applications, document.get("enabled", False), compact)
 
 
 def configured() -> bool:

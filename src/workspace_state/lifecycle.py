@@ -18,6 +18,7 @@ import uuid
 from . import checkpoint, desktop, operations, storage, workspace_switch
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
+from . import lifecycle_slots
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
 
 
@@ -66,7 +67,7 @@ COMPETING_UNITS = ("wsctl-gnome-session.service", "wsctl-checkpoint.timer", "wsc
                    "kitty-restore-prepare.service", "kitty-restore-place.service")
 
 
-def owner_conflicts() -> list[str]:
+def owner_conflicts(*, compact_workspaces: bool = False) -> list[str]:
     """Detect explicit competing login owners without changing the desktop."""
     conflicts = []
     for unit in COMPETING_UNITS:
@@ -94,6 +95,8 @@ def owner_conflicts() -> list[str]:
         enabled = _read_command(["/usr/bin/gnome-extensions", "list", "--enabled"]).splitlines()
         if "another-window-session-manager@gmail.com" in enabled:
             conflicts.append("AWSM is enabled; its restore owner must be disabled before lifecycle operations")
+        if compact_workspaces and "activity-workspaces@sagecat.local" in enabled:
+            conflicts.append("Activity Workspaces owns the GNOME slot layout; disable it before compact lifecycle operations")
     except StateError as error:
         conflicts.append(str(error))
     # A manual browser launch must not resurrect the last parked profile.
@@ -119,7 +122,7 @@ def owner_conflicts() -> list[str]:
 def _require_owner(config: Configuration) -> None:
     if not config.enabled:
         raise StateError("workspace lifecycle is disabled in lifecycle.toml")
-    if conflicts := owner_conflicts():
+    if conflicts := (owner_conflicts(compact_workspaces=True) if config.compact_workspaces else owner_conflicts()):
         raise StateError("restoration ownership is not exclusive: " + ", ".join(conflicts))
 
 
@@ -153,7 +156,11 @@ def _retains_previous(previous: dict, new: dict, *, state: dict, shell: dict) ->
     if (state.get("checkpoint_observation") == _observed(shell) and isinstance(witnesses, dict)
             and len(witnesses) == len(old_rows)):
         now = _checkpoint_witnesses(new, shell)
-        return all(now.get(identifier) == witness for identifier, witness in witnesses.items())
+        # Both captures are scoped to the same unique named workspace. GNOME
+        # renumbers its slots when an earlier empty workspace is removed.
+        slot = workspace_switch._slot(shell, state["name"])
+        return all(now.get(identifier) == {"pid": witness["pid"], "workspace": slot["index"]}
+                   for identifier, witness in witnesses.items())
     # Provider keys are tuples. Using repr makes a nested list/hashable value
     # comparison explicit without storing private application state in logs.
     return not (Counter(repr(key) for _, key, _ in old_rows)
@@ -172,6 +179,26 @@ class Controller:
     def _session(self):
         from . import lifecycle_session
         return lifecycle_session
+
+    def _slot(self, workspace: Workspace, shell: dict) -> dict | None:
+        if self.config.compact_workspaces:
+            return lifecycle_slots.slot(shell, workspace.name)
+        _check_slot(workspace, shell)
+        return workspace_switch._slot(shell, workspace.name)
+
+    def _finish_park(self, workspace: Workspace, state: dict) -> dict:
+        state = self._park(workspace, state)
+        if not self.config.compact_workspaces:
+            return state
+        # The durable parked intent and recipe must precede the slot removal.
+        # An interrupted edit can therefore be retried without closing windows.
+        try:
+            self._before_effect(workspace, state)
+            lifecycle_slots.remove(desktop.capture_shell(), workspace.name)
+            return state
+        except (OSError, ValueError, RuntimeError) as error:
+            self._retry_error(workspace, state, error)
+            raise
 
     def _application(self, identifier: str, workspace: Workspace):
         app = self.config.applications.get(identifier)
@@ -200,15 +227,21 @@ class Controller:
         for workspace in self.config.workspaces.values():
             try:
                 state = self.store.read(workspace)
-                slot = workspace_switch._slot(shell, workspace.name)
+                slot = self._slot(workspace, shell)
                 observed = state["observed"]
                 detail = list(state["attention"])
                 if not _same_observation(state, shell):
                     observed = "unknown" if state["phase"] == "idle" else "partial"
-                windows = workspace_switch._windows(shell, slot)
-                if state["desired"] == "parked" and (windows or slot.get("blocking_windows")):
+                windows = workspace_switch._windows(shell, slot) if slot is not None else {}
+                if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
+                    observed = "partial"
+                    detail.append("workspace slot is missing")
+                if slot is not None and state["desired"] == "parked" and (windows or slot.get("blocking_windows")):
                     observed = "partial"
                     detail.append("windows are present in the parked workspace; none were closed")
+                elif slot is not None and state["desired"] == "parked" and self.config.compact_workspaces:
+                    observed = "partial"
+                    detail.append("parked workspace slot is still visible")
                 unit_states = []
                 for identifier, receipt in state["runtime"].items():
                     try:
@@ -261,7 +294,6 @@ class Controller:
         results = {}
         for workspace in selected:
             try:
-                _check_slot(workspace, shell)
                 if not self.store.exists(workspace) and initialize:
                     state = state_store.initial_state(workspace)
                 else:
@@ -272,6 +304,7 @@ class Controller:
                 if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
                     results[workspace.id] = {"state": "skipped", "detail": "workspace is parked, transitioning or migration-fenced"}
                     continue
+                _check_slot(workspace, shell)
                 if final and not state["checkpoint"]:
                     results[workspace.id] = {"state": "skipped", "detail": "no prior verified checkpoint during session ending"}
                     continue
@@ -339,8 +372,8 @@ class Controller:
         if state["phase"] == "idle" and state["desired"] == "parked":
             self.store.recipe(workspace, state)
             shell = desktop.capture_shell()
-            slot = workspace_switch._slot(shell, workspace.name)
-            if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
+            slot = self._slot(workspace, shell)
+            if slot is not None and (workspace_switch._windows(shell, slot) or slot.get("blocking_windows")):
                 raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
             for app, receipt in self._runtime_rows(workspace, state):
                 if runtime.observe(workspace, app, receipt)["state"] != "stopped":
@@ -418,6 +451,12 @@ class Controller:
         def before() -> None:
             self._before_effect(workspace, state)
         try:
+            if self.config.compact_workspaces:
+                shell = desktop.capture_shell()
+                if self._slot(workspace, shell) is None:
+                    before()
+                    lifecycle_slots.insert(shell, workspace.name,
+                                           [item.name for item in self.config.workspaces.values()])
             self._session().restore_workspace(workspace.name, snapshot, previous["token"],
                                               originals=previous.get("originals"), epoch=previous.get("epoch"),
                                               receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
@@ -483,21 +522,28 @@ class Controller:
         workspace = self.config.workspace(workspace_id)
         _check_effects()
         shell = desktop.capture_shell()
-        _check_slot(workspace, shell)
         state = self.store.read(workspace)
+        slot = self._slot(workspace, shell)
         if desired == "parked":
             if state.get("migration_blocked"):
                 raise StateError("workspace is migration-fenced; no windows were closed")
-            return self._park(workspace, state)
+            if self.config.compact_workspaces:
+                if slot is not None and len(shell["workspaces"]) <= 1:
+                    raise StateError("cannot park the last GNOME workspace")
+                if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
+                    raise StateError("workspace slot is missing before parking")
+            return self._finish_park(workspace, state)
+        if slot is None and state["desired"] != "parked" and state["phase"] != "opening" and _same_observation(state, shell):
+            raise StateError("active workspace slot unexpectedly disappeared; explicitly reconcile it")
         if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
                 and state["phase"] == "idle" and state["observed"] == "partial" and _same_observation(state, shell)):
             raise StateError("workspace is partial in this session; explicitly reconcile or checkpoint reviewed live state")
-        if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
+        if (slot is not None and not state.get("migration_blocked") and state["desired"] in {"active", "background"}
                 and _same_observation(state, shell)
                 and ((state["phase"] == "idle" and state["observed"] in {"active", "background"}
                       and state["desired"] != desired) or state["phase"] == "prioritizing")):
             return self._priority_transition(workspace, state, desired)
-        if (not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
+        if (slot is not None and not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
                 and state["phase"] == "idle" and _same_observation(state, shell)):
             self.store.recipe(workspace, state)
             if state["runtime"]:
@@ -508,14 +554,24 @@ class Controller:
     def login(self) -> dict:
         """Reconcile the allowed workspaces. Never retry parking on login."""
         outcomes = {}
-        for workspace in self.config.workspaces.values():
+        workspaces = list(self.config.workspaces.values())
+        if self.config.compact_workspaces:
+            # Restore visible targets before pruning any left-over parked slots:
+            # the last physical GNOME slot cannot be removed.
+            def parked(workspace: Workspace) -> bool:
+                try:
+                    return self.store.read(workspace)["desired"] == "parked"
+                except (OSError, ValueError, RuntimeError):
+                    return False  # the normal loop will report the invalid state
+            workspaces.sort(key=parked)
+        for workspace in workspaces:
             try:
                 state = self.store.read(workspace)
                 if state.get("migration_blocked") or state["phase"] == "parking":
                     outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
                     continue
                 if state["desired"] == "parked":
-                    self._park(workspace, state)  # idle parked: verify only, never close
+                    self._finish_park(workspace, state)  # verify only; compact mode also removes an empty slot
                     outcomes[workspace.id] = {"state": "skipped", "detail": "verified parked workspace"}
                     continue
                 self.set(workspace.id, state["desired"])
@@ -546,7 +602,14 @@ class Controller:
         targets = self.config.profiles[identifier]
         plan = {"version": 1, "id": identifier, "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
         self.store.write_profile(plan)
-        for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked"):
+        # If switching between disjoint compact profiles, create a target
+        # workspace before removing the last visible GNOME slot.
+        park_first = True
+        if self.config.compact_workspaces:
+            shell = desktop.capture_shell()
+            park_first = any(self._slot(self.config.workspace(key), shell) is not None
+                             for key, target in targets.items() if target != "parked")
+        for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
             try:
                 observed = self.set(key, state)
                 if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
@@ -700,7 +763,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         _print(_operation(controller.list))
         return 0
     if command == "doctor":
-        _print({"enabled": config.enabled, "conflicts": owner_conflicts(), "workspaces": list(config.workspaces)})
+        conflicts = owner_conflicts(compact_workspaces=True) if config.compact_workspaces else owner_conflicts()
+        _print({"enabled": config.enabled, "conflicts": conflicts, "workspaces": list(config.workspaces)})
         return 0
     if command == "history":
         _print({"workspace": args.workspace, "generations": controller.store.history(config.workspace(args.workspace))})
