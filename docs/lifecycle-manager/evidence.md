@@ -86,3 +86,22 @@ known owners, exact invocation IDs, cgroup membership, and immediate before/afte
 evidence and leaves uncertain effects partial. GPU/VRAM and I/O throughput
 attribution, arbitrary browser site contents, real agent conversations and
 full-workload latency remain unverified.
+
+Profile-switch regression coverage includes all nine ordered pairs of
+individual states and all 25 ordered pairs of five compact profiles. The
+controller tests verify logical states, slot order, retained native identities
+and exact provider call counts with simulated compositor and application
+effects. Separate native GNOME tests exercise actual application and
+placement providers.
+
+A transitional Wayland window can temporarily report a zero-sized frame.
+Desktop-app restoration waits for valid geometry before claiming or placing
+the window. A temporary second candidate interrupts placement verification;
+persistent ambiguity leaves the restore incomplete. When a combined capture
+fails, affected workspaces get a bounded scoped retry and the accepted
+inventories are revalidated before their checkpoints are returned.
+
+In an isolated signed-out Viber 29.7.0.15 fixture, both compositor close
+and the application's tray Exit action left the window open. Parking keeps
+the durable recipe and reports partial until that exact window is closed.
+There is no automatic process-termination fallback for this app.
