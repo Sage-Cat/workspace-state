@@ -587,6 +587,21 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             if receipt.get("action") == "restore" and (receipt.get("epoch") == shell["enable_epoch"]
                     or receipt.get("boot_id") == operations.boot_id()):
                 raise CommandError("Previous restore attempt is unresolved; no duplicate window was launched")
+            if key[0] == "desktop app":
+                # These read-only provider preconditions can establish that
+                # no launch is possible before publishing an effect receipt.
+                # The provider repeats them on its fresh native observation.
+                from . import social_apps
+                app = next((app for app in cli.configured_apps() if app.id == key[1]), None)
+                if app is None:
+                    raise CommandError(f"{key[1]}: saved desktop app is not configured")
+                if not app.independent_windows:
+                    existing = social_apps.matching_windows(app, shell)
+                    reusable = social_apps.scoped_reusable_windows(app, existing, target["workspace"],
+                                                                   frozenset(claimed))
+                    if not reusable:
+                        social_apps.desktop_id(app)
+            before_effect()
             record(item_id, _receipt("restore", "requested", shell["enable_epoch"]))
             try:
                 before_effect()

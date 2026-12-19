@@ -182,6 +182,43 @@ def _message(error: Exception) -> str:
     return str(error)[:1000]
 
 
+def _complete_native_inventory(shell: dict) -> dict:
+    """Prove native window absence across both regular and other windows."""
+    if (shell.get("available") is not True or not isinstance(shell.get("windows"), list)
+            or not isinstance(shell.get("other_windows"), list)):
+        raise StateError("full native inventory is unavailable; restore window absence cannot be verified")
+    windows = [*shell["windows"], *shell["other_windows"]]
+    if any(not isinstance(window, dict) or type(window.get("id")) is not int or window["id"] <= 0
+           for window in windows):
+        raise StateError("full native inventory is invalid; restore window absence cannot be verified")
+    native = workspace_switch._everything(shell)
+    if len(native) != len(windows):
+        raise StateError("full native inventory is ambiguous; restore window absence cannot be verified")
+    return native
+
+
+def _missing_slot_checkpoint_ids(state: dict, snapshot: dict, shell: dict) -> frozenset[int]:
+    if not _same_observation(state, shell) or state.get("checkpoint_observation") != _observed(shell):
+        raise StateError("missing workspace slot has no current-session idle checkpoint; review recovery before reconciliation")
+    witnesses = state.get("checkpoint_windows")
+    if not isinstance(witnesses, dict) or len(witnesses) != len(_records(snapshot)):
+        raise StateError("missing workspace slot has incomplete native checkpoint witnesses")
+    ids = frozenset(int(wid) for wid in witnesses)
+    if len(ids) != len(witnesses) or any(wid <= 0 for wid in ids):
+        raise StateError("missing workspace slot has invalid native checkpoint witnesses")
+    if ids.intersection(_complete_native_inventory(shell)):
+        raise StateError("a checkpoint window is still present elsewhere; review its location before reconciliation")
+    return ids
+
+
+def _missing_slot_checkpoint_boot(state: dict) -> str:
+    observation = state.get("checkpoint_observation")
+    boot_id = observation.get("boot_id") if isinstance(observation, dict) else None
+    if not isinstance(boot_id, str) or not boot_id:
+        raise StateError("missing-slot reconciliation has no verified original boot")
+    return boot_id
+
+
 class Controller:
     def __init__(self, config: Configuration, store: Store):
         self.config = config
@@ -306,7 +343,8 @@ class Controller:
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
                              "phase": "idle", "detail": _message(error), "runtime": [], "checkpoint": False})
         return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
-                "enabled": self.config.enabled, "busy": workspace_switch._busy()}
+                "enabled": self.config.enabled, "busy": workspace_switch._busy(),
+                "compact_workspaces": self.config.compact_workspaces}
 
     def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
                    workspace_id: str | None = None) -> dict:
@@ -401,7 +439,7 @@ class Controller:
 
     def _rollback_opening(self, workspace: Workspace, state: dict) -> dict:
         """Park an empty interrupted opening without repeating uncertain effects."""
-        self.store.recipe(workspace, state)
+        snapshot = self.store.recipe(workspace, state)
         for app, receipt in self._runtime_rows(workspace, state):
             if runtime.observe(workspace, app, receipt)["state"] != "stopped":
                 raise StateError(f"owned application {app.id} remains running")
@@ -410,32 +448,39 @@ class Controller:
         if slot is not None and not workspace_switch._empty(shell, slot):
             raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
         receipts = state["receipts"]
-        if any(receipt.get("action") not in {"close", "restore", "stop"} or receipt.get("state") != "verified"
-               for receipt in receipts.values()):
-            raise StateError("opening has unresolved effect receipts; retry activation to reconcile existing windows or explicitly recover a reviewed checkpoint")
+        observation = _observed(shell)
+        old_effects = {key for key, receipt in receipts.items()
+                       if isinstance(receipt.get("boot_id"), str) and receipt["boot_id"]
+                       and receipt["boot_id"] != observation["boot_id"]}
+        if any(receipt.get("action") not in {"close", "restore", "stop"}
+               or receipt.get("state") not in {"requested", "failed", "verified"}
+               or (receipt.get("state") != "verified" and key not in old_effects)
+               for key, receipt in receipts.items()):
+            raise StateError("opening has unresolved effect receipts; retry the existing activation attempt or review the recovery instructions before parking")
 
         # An empty slot alone does not prove that a previously restored window
         # disappeared. In the same epoch it might have moved to another slot.
         # A verified restore receipt can be retired only with native absence
-        # across the complete inventory. Requested/failed receipts stay fenced.
-        completed = [receipt for receipt in receipts.values() if receipt["action"] == "restore"]
+        # across the complete inventory. Requested/failed receipts stay fenced
+        # unless they are explicitly identified with an earlier boot.
+        completed = {key: receipt for key, receipt in receipts.items()
+                     if receipt["action"] == "restore" and key not in old_effects}
         transition = state["transition"]
-        observation = _observed(shell)
-        originals = (transition.get("originals", {}) if transition.get("boot_id") == observation["boot_id"]
-                     and transition.get("epoch") == observation["epoch"] else {})
-        if originals or completed:
-            if not isinstance(shell.get("windows"), list) or not isinstance(shell.get("other_windows"), list):
-                raise StateError("full native inventory is unavailable; restore window absence cannot be verified")
-            windows = [*shell["windows"], *shell["other_windows"]]
-            if any(not isinstance(window, dict) or type(window.get("id")) is not int or window["id"] <= 0
-                   for window in windows):
-                raise StateError("full native inventory is invalid; restore window absence cannot be verified")
-            native = workspace_switch._everything(shell)
-            if len(native) != len(windows):
-                raise StateError("full native inventory is ambiguous; restore window absence cannot be verified")
+        if transition.get("missing_slot_reconcile") and _missing_slot_checkpoint_boot(state) == observation["boot_id"]:
+            _missing_slot_checkpoint_ids(state, snapshot, shell)
+        originals = transition.get("originals", {})
+        if originals:
+            if not transition.get("boot_id"):
+                raise StateError("original window witnesses have no verified boot; review recovery before parking")
+            if transition["boot_id"] != observation["boot_id"]:
+                originals = {}
+            elif transition.get("epoch") != observation["epoch"]:
+                raise StateError("original window witnesses are from a different compositor epoch in this boot; review recovery before parking")
+        if originals or completed or old_effects:
+            native = _complete_native_inventory(shell)
             if any(str(wid) in originals for wid in native):
                 raise StateError("an original window is still present; review its location before rolling back")
-            for receipt in completed:
+            for receipt in completed.values():
                 witness = receipt.get("witness")
                 if (receipt.get("boot_id") != observation["boot_id"] or receipt.get("epoch") != observation["epoch"]
                         or not isinstance(witness, dict) or type(witness.get("id")) is not int or witness["id"] <= 0
@@ -444,16 +489,18 @@ class Controller:
                 if witness["id"] in native:
                     raise StateError("a restored window is still present; review its location before rolling back")
 
-        if completed:
+        retired = old_effects | completed.keys()
+        if any(receipts[key]["action"] == "restore" for key in retired):
             # Completed provider claims may have consumed the old recovery
             # marker. Use a new token for the next explicit activation, and
             # retain verified tmux identities for any still-running sessions.
             trusted = state.setdefault("trusted_tmux", {})
-            for receipt in completed:
+            for receipt in completed.values():
                 if isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict):
                     trusted[receipt["tmux_session"]] = receipt["tmux_identity"]
             state["transition"] = {**transition, "token": uuid.uuid4().hex}
-            state["receipts"] = {key: receipt for key, receipt in receipts.items() if receipt["action"] != "restore"}
+        if retired:
+            state["receipts"] = {key: receipt for key, receipt in receipts.items() if key not in retired}
         self._before_effect(workspace, state)
         state.update(desired="parked", observed="parked", phase="idle", attention=[], observation=observation,
                      priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
@@ -535,7 +582,8 @@ class Controller:
             self._retry_error(workspace, state, error)
             raise
 
-    def _activate(self, workspace: Workspace, state: dict, desired: str) -> dict:
+    def _activate(self, workspace: Workspace, state: dict, desired: str, *,
+                  missing_slot_witnesses: frozenset[int] | None = None) -> dict:
         if state.get("migration_blocked"):
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         snapshot = self.store.recipe(workspace, state)
@@ -546,6 +594,16 @@ class Controller:
             state["receipts"] = {}
         elif not previous.get("token"):
             previous = {"token": uuid.uuid4().hex}
+        if missing_slot_witnesses is not None:
+            previous = {**previous, "missing_slot_reconcile": True}
+        elif previous.get("missing_slot_reconcile"):
+            # A failed reinsertion or restore must retain the same absence
+            # proof for a later retry; an empty replacement slot alone is
+            # not authority to duplicate windows moved to other workspaces.
+            if _missing_slot_checkpoint_boot(state) == operations.boot_id():
+                missing_slot_witnesses = _missing_slot_checkpoint_ids(state, snapshot, desktop.capture_shell())
+            else:
+                previous = {key: value for key, value in previous.items() if key != "missing_slot_reconcile"}
         state.update(desired=desired, observed="partial", phase="opening", transition=previous, attention=[])
         state = self.store.write(workspace, state)
         def record(key: str, value: dict) -> None:
@@ -554,6 +612,12 @@ class Controller:
             state = self.store.write(workspace, state)
         def before() -> None:
             self._before_effect(workspace, state)
+            if missing_slot_witnesses is not None:
+                current = desktop.capture_shell()
+                if not _same_observation(state, current):
+                    raise StateError("compositor changed during missing-slot reconciliation")
+                if missing_slot_witnesses.intersection(_complete_native_inventory(current)):
+                    raise StateError("a checkpoint window reappeared during missing-slot reconciliation; no further restore effects were requested")
         try:
             if self.config.compact_workspaces:
                 shell = desktop.capture_shell()
@@ -710,10 +774,19 @@ class Controller:
         """Explicitly recover missing applications in an unparked workspace."""
         workspace = self.config.workspace(workspace_id)
         _check_effects()
-        _check_slot(workspace, desktop.capture_shell())
         state = self.store.read(workspace)
         if state["desired"] == "parked" or state["phase"] == "parking":
             raise StateError("activate the parked workspace explicitly before reconciliation")
+        shell = desktop.capture_shell()
+        if self._slot(workspace, shell) is None:
+            # Mutter can move the vanished slot's windows onto a neighboring
+            # slot. Only a reviewed same-session checkpoint whose complete
+            # native witnesses are all absent authorizes explicit reinsertion.
+            if state["phase"] != "idle":
+                raise StateError("missing workspace slot has no current-session idle checkpoint; review recovery before reconciliation")
+            snapshot = self.store.recipe(workspace, state)
+            ids = _missing_slot_checkpoint_ids(state, snapshot, shell)
+            return self._activate(workspace, state, state["desired"], missing_slot_witnesses=ids)
         return self._activate(workspace, state, state["desired"])
 
     def profile(self, identifier: str) -> dict:
@@ -729,11 +802,23 @@ class Controller:
             shell = desktop.capture_shell()
             park_first = any(self._slot(self.config.workspace(key), shell) is not None
                              for key, target in targets.items() if target != "parked")
+        verified_incoming = {}
         for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
             try:
+                if not park_first and state == "parked":
+                    shell = desktop.capture_shell()
+                    if not any(_same_observation(verified, shell)
+                               and self._slot(self.config.workspace(incoming), shell) is not None
+                               for incoming, verified in verified_incoming.items()):
+                        raise StateError("no incoming profile workspace is verified and visible; existing workspaces were left open")
                 observed = self.set(key, state, profile_switch=True)
                 if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
                     raise StateError("requested lifecycle state was not verified")
+                if not park_first and state != "parked":
+                    shell = desktop.capture_shell()
+                    if not _same_observation(observed, shell) or self._slot(self.config.workspace(key), shell) is None:
+                        raise StateError("incoming profile workspace is no longer verified and visible")
+                    verified_incoming[key] = observed
                 plan["outcomes"][key] = {"state": "verified", "desired": state}
             except (OSError, ValueError, RuntimeError) as error:
                 plan["outcomes"][key] = {"state": "failed", "desired": state, "detail": _message(error)}
@@ -874,7 +959,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
     path = state_store.config_path()
     if args.lifecycle_command == "list" and not path.exists() and not path.is_symlink():
         state_store.configured()  # A missing config with retained intent must remain fenced.
-        _print({"version": 1, "workspaces": [], "profiles": [], "enabled": False, "busy": False})
+        _print({"version": 1, "workspaces": [], "profiles": [], "enabled": False, "busy": False,
+                "compact_workspaces": False})
         return 0
     config = state_store.load_config()
     controller = Controller(config, Store())

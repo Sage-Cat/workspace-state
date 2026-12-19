@@ -128,6 +128,16 @@ def matching_windows(app: App, shell: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(matches, key=lambda window: int(window.get("id", 0)))
 
 
+def scoped_reusable_windows(app: App, existing: list[dict[str, Any]], workspace: int,
+                            excluded: frozenset[int]) -> frozenset[int]:
+    reusable = frozenset(window["id"] for window in existing
+                         if window["workspace"] == workspace and window["id"] not in excluded
+                         and not window.get("sticky"))
+    if not reusable and existing:
+        raise CommandError(f"{app.label}: no independent launch is available while another window is open")
+    return reusable
+
+
 def running_apps(proc_root: Path = Path("/proc"), *, apps: tuple[App, ...] | None = None) -> set[str]:
     """Inspect exact executable names for this user, not arbitrary argv text."""
     apps = configured_apps() if apps is None else apps
@@ -157,6 +167,8 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
         windows = matching_windows(app, shell)
         scoped = (windows if native_window_ids is None else
                   [window for window in windows if window["id"] in native_window_ids])
+        if native_window_ids is not None and any(_discord_updater(app, window) for window in scoped):
+            raise CommandError("Discord Updater is present; cannot verify the scoped main window")
         displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
         for window in displayed:
@@ -446,6 +458,8 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
     detail = "no matching window appeared"
     steam = app.id == "steam"
     candidate_since = 0.0
+    tray_open_requested = False
+    tray_check_at = 0.0
 
     def eligible_windows(shell: dict[str, Any]) -> list[dict[str, Any]]:
         return [item for item in matching_windows(app, shell)
@@ -456,6 +470,17 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
                  or (unmarked_ok and workspace_launch_unmarked(item["pid"])))
                 and (accept is None or accept(item))]
 
+    def no_app_window(shell: dict[str, Any]) -> bool:
+        if (not shell.get("available") or not shell.get("enable_epoch")
+                or not isinstance(shell.get("windows"), list) or not isinstance(shell.get("other_windows"), list)):
+            return False
+        windows = shell["windows"] + shell["other_windows"]
+        if any(not isinstance(window, dict) or type(window.get("id")) is not int or window["id"] <= 0
+               for window in windows):
+            return False
+        return (len({window["id"] for window in windows}) == len(windows)
+                and not matching_windows(app, {"windows": windows}))
+
     while time.monotonic() < deadline:
         shell = capture_shell()
         if not shell.get("available"):
@@ -463,6 +488,26 @@ def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
         if time.monotonic() >= deadline:
             break
         candidates = eligible_windows(shell)
+        if (scoped and app.id == "discord" and launch_token and not candidates
+                and not tray_open_requested and time.monotonic() >= tray_check_at
+                and no_app_window(shell)):
+            from . import discord_tray
+
+            epoch = shell["enable_epoch"]
+
+            def can_open_tray(pid: int) -> bool:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (_launched_by(pid, launch_token)
+                                          or (unmarked_ok and workspace_launch_unmarked(pid))):
+                    return False
+                fresh = capture_shell(timeout=min(1, remaining))
+                return fresh.get("enable_epoch") == epoch and no_app_window(fresh)
+
+            tray_open_requested = discord_tray.show_window(deadline=deadline, before_effect=can_open_tray)
+            tray_check_at = time.monotonic() + 1
+            if tray_open_requested:
+                notify(f"{app.label}: requested the existing tray window")
+                continue
         if steam and (not pending or all(item["id"] != window_id for item in candidates)):
             matches = [item for item in candidates if _matches_steam_frame(item, target)
                        or (item["id"] == window_id and _is_saved_steam_window(item, target)
@@ -728,11 +773,8 @@ def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False
             if app.independent_windows:
                 return restore_independent(app, targets)
             existing = matching_windows(app, capture_shell())
-            reusable = frozenset(window["id"] for window in existing
-                                 if window["workspace"] == targets[0]["workspace"]
-                                 and window["id"] not in excluded_windows and not window.get("sticky"))
-            if workspace_switch and not reusable and existing:
-                raise CommandError(f"{app.label}: no independent launch is available while another window is open")
+            reusable = (scoped_reusable_windows(app, existing, targets[0]["workspace"], excluded_windows)
+                        if workspace_switch else frozenset())
             launched = (len(reusable) if workspace_switch else len(existing)) < len(targets)
             launch_token = None
             # The main process of snap Slack and Discord reads as an empty
