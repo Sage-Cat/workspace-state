@@ -56,10 +56,11 @@ def stop(process):
 
 def inside(root: Path, output: Path, companions: bool = False,
            workspace_switch: bool = False, wsctl_source: Path | None = None,
-           lifecycle_adapters: bool = False, kitty_executable: Path | None = None) -> int:
+           lifecycle_adapters: bool = False, kitty_executable: Path | None = None,
+           lifecycle_chrome: bool = False) -> int:
     if Path(os.environ['XDG_RUNTIME_DIR']) != root / 'runtime' or str(root / 'runtime') not in os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''):
         raise RuntimeError('private runtime and private session bus are required')
-    if workspace_switch or lifecycle_adapters:
+    if workspace_switch or lifecycle_adapters or lifecycle_chrome:
         # Shell's login manager requires a bus connection even without logind.
         # The private bus has no activatable services or system manager.
         os.environ['DBUS_SYSTEM_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS']
@@ -124,6 +125,14 @@ def inside(root: Path, output: Path, companions: bool = False,
             assert len(desktop['workspaces']) == 3, desktop['workspaces']
             assert desktop['build']['revision'] == 'headless-integration', desktop['build']
             results.append({'case': 'private-gnome-three-monitors', 'passed': True, 'build': desktop['build']})
+            if lifecycle_chrome:
+                from lifecycle_chrome_fixture import run
+                with (output / 'tmux.log').open('w') as tmux_log:
+                    tmux = subprocess.Popen(['tmux', '-D', '-f', '/dev/null'], stdout=tmux_log, stderr=subprocess.STDOUT)
+                    processes.append(tmux)
+                    results.extend(run(root, output, wsctl_source, call))
+                (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
+                return int(any(item.get('passed') is False for item in results))
             if lifecycle_adapters:
                 from lifecycle_adapter_fixture import run
                 results.extend(run(root, output, wsctl_source, kitty_executable, call))
@@ -224,6 +233,7 @@ def main() -> int:
     parser.add_argument('--companions', action='store_true', help='also test installed apps with disposable profiles')
     parser.add_argument('--workspace-switch', action='store_true', help='exercise the workspace Off/On lifecycle with native GTK windows')
     parser.add_argument('--lifecycle-adapters', action='store_true', help='exercise VSCodium and Kitty lifecycle with disposable native windows')
+    parser.add_argument('--lifecycle-chrome', action='store_true', help='exercise native Chrome lifecycle with a disposable shared profile')
     parser.add_argument('--kitty-executable', type=Path, help='installed native Kitty binary for --lifecycle-adapters')
     parser.add_argument('--winctl-source', type=Path, default=Path(__file__).resolve().parents[3] / 'gnome-winctl')
     parser.add_argument('--wsctl-source', type=Path, default=Path(__file__).resolve().parents[2])
@@ -232,16 +242,18 @@ def main() -> int:
     args = parser.parse_args()
     if args.inside:
         return inside(args.inside, args.output, args.companions, args.workspace_switch, args.wsctl_source,
-                      args.lifecycle_adapters, args.kitty_executable)
+                      args.lifecycle_adapters, args.kitty_executable, args.lifecycle_chrome)
     if not args.run:
         parser.error('--run is required; this is not part of ordinary unit discovery')
-    if sum((args.workspace_switch, args.companions, args.lifecycle_adapters)) > 1:
+    if sum((args.workspace_switch, args.companions, args.lifecycle_adapters, args.lifecycle_chrome)) > 1:
         parser.error('select only one specialized integration scenario')
     if args.lifecycle_adapters and args.kitty_executable is None and (kitty_path := shutil.which('kitty')):
         args.kitty_executable = Path(kitty_path).resolve()
     prereqs = ('gnome-shell', 'dbus-run-session', 'gdbus', 'glib-compile-schemas')
     if args.workspace_switch:
         prereqs += ('gnome-calculator', 'gtk-launch', 'tmux', 'alacritty')
+    elif args.lifecycle_chrome:
+        prereqs += ('tmux',)
     for command in prereqs:
         if not shutil.which(command, path='/usr/bin:/bin' if args.workspace_switch else None):
             raise RuntimeError(f'missing prerequisite: {command}')
@@ -294,7 +306,7 @@ workspace-names=['Integration One','Integration Two','Integration Three']
             GNOME_SHELL_SESSION_MODE='gnome', XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='GNOME')
         for key in ('DBUS_SESSION_BUS_ADDRESS', 'GNOME_SETUP_DISPLAY', 'SESSION_MANAGER', 'DESKTOP_AUTOSTART_ID'):
             env.pop(key, None)
-        if args.workspace_switch or args.lifecycle_adapters:
+        if args.workspace_switch or args.lifecycle_adapters or args.lifecycle_chrome:
             for name in ('home', 'tmp'):
                 (root / name).mkdir(mode=0o700)
             env = {key: value for key, value in env.items() if key in {
@@ -313,11 +325,12 @@ workspace-names=['Integration One','Integration Two','Integration Three']
                 '--wsctl-source', str(args.wsctl_source.resolve()),
                 *(['--workspace-switch'] if args.workspace_switch else []),
                 *(['--lifecycle-adapters'] if args.lifecycle_adapters else []),
+                *(['--lifecycle-chrome'] if args.lifecycle_chrome else []),
                 *(['--kitty-executable', str(args.kitty_executable.resolve())] if args.kitty_executable else []),
                 *(['--companions'] if args.companions else [])],
                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                return_code = process.wait(timeout=240 if args.lifecycle_adapters else 180 if args.companions or args.workspace_switch else 100)
+                return_code = process.wait(timeout=240 if args.lifecycle_adapters or args.lifecycle_chrome else 180 if args.companions or args.workspace_switch else 100)
             except subprocess.TimeoutExpired:
                 return_code = 124
                 (output / 'results.json').write_text(json.dumps({'isolated': True, 'cases': [
