@@ -39,7 +39,12 @@ _serialized_identification = serialized_identification()
 CLOSING_SECONDS = 6
 MAX_WINDOWS = 32
 MAX_MESSAGE = 1024 * 1024
-ALIASES = {"code", "code.desktop", "visual-studio-code", "com.visualstudio.code", "com.microsoft.vscode"}
+PRODUCT_ALIASES = {
+    "code": {"code", "code.desktop", "visual-studio-code", "com.visualstudio.code", "com.microsoft.vscode"},
+    "codium": {"codium", "codium.desktop", "vscodium", "com.visualstudio.codeoss", "com.vscodium.codium"},
+}
+ALIASES = set().union(*PRODUCT_ALIASES.values())
+PRODUCT_IMAGES = {"code": Path("/usr/share/code/code"), "codium": Path("/usr/share/codium/codium")}
 Reporter = Callable[[str, str, int, int], None]
 
 
@@ -129,6 +134,9 @@ def _text(value: Any, label: str, maximum: int = 512) -> None:
 def _validate_project(item: dict) -> None:
     if not isinstance(item, dict) or item.get("kind") not in {"folder", "workspace", "untitled", "empty"}:
         raise ValueError("Invalid VS Code window kind")
+    product = item.get("product", "code")
+    if not isinstance(product, str) or product not in PRODUCT_IMAGES:
+        raise ValueError("Invalid editor product")
     folders = item.get("folders")
     if not isinstance(folders, list) or len(folders) > 64:
         raise ValueError("Invalid VS Code folders")
@@ -182,13 +190,16 @@ def _validate_project(item: dict) -> None:
 
 
 def validate_vscode(record: Any) -> None:
-    if not isinstance(record, dict) or record.get("provider") != "vscode" or record.get("version", 1) != 1:
+    if (not isinstance(record, dict) or record.get("provider") != "vscode"
+            or type(record.get("version", 1)) is not int or record.get("version", 1) not in (1, 2)):
         raise ValueError("Unsupported VS Code checkpoint")
     windows = record.get("windows")
     if not isinstance(windows, list) or len(windows) > MAX_WINDOWS:
         raise ValueError("Invalid VS Code window list")
     for item in windows:
         _validate_project(item)
+        if item.get("product", "code") != "code" and record.get("version", 1) < 2:
+            raise ValueError("VSCodium requires a version 2 editor checkpoint")
         placement = item.get("placement")
         if not isinstance(placement, dict):
             raise ValueError("Missing VS Code placement")
@@ -219,12 +230,53 @@ def needs_storage(record: dict | None) -> bool:
     return False
 
 
+def _window_aliases(window: dict) -> set[str]:
+    values = set(str(item).lower() for item in window.get("app_ids", []))
+    values.update(str(window.get(key) or "").lower() for key in ("app_id", "wm_class", "wm_class_instance"))
+    return values
+
+
 def matching_windows(shell: dict) -> list[dict]:
-    def matches(window):
-        values = set(str(item).lower() for item in window.get("app_ids", []))
-        values.update(str(window.get(key) or "").lower() for key in ("app_id", "wm_class", "wm_class_instance"))
-        return bool(values & ALIASES)
-    return [window for window in shell.get("windows", []) if matches(window)]
+    return [window for window in shell.get("windows", []) if _window_aliases(window) & ALIASES]
+
+
+def _trusted_executable(path: Path) -> bool:
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+            and not info.st_mode & 0o022 and bool(info.st_mode & 0o111))
+
+
+def _verify_native_image(window: dict, product: str) -> None:
+    """An app class and a same-user companion alone cannot select a binary."""
+    pid = window.get("pid")
+    expected = PRODUCT_IMAGES[product]
+    if type(pid) is int and pid > 0 and _trusted_executable(expected):
+        try:
+            if Path(f"/proc/{pid}/exe").samefile(expected):
+                return
+        except OSError:
+            pass
+    raise CommandError("The native editor executable could not be verified")
+
+
+def _bound_project_state(state: dict, window: dict, *, require_proof: bool = False) -> dict:
+    """Bind a companion's project to the exact identified native editor product."""
+    products = {name for name, aliases in PRODUCT_ALIASES.items() if _window_aliases(window) & aliases}
+    if len(products) != 1:
+        raise CommandError("The native editor product is ambiguous")
+    product = products.pop()
+    advertised = state.get("product")
+    if advertised is not None and advertised != product:
+        raise CommandError("The editor companion and native product disagree")
+    # An old Code companion keeps the original Code-only behavior. Codium and
+    # lifecycle close always require an observed executable, even for old companions.
+    if product == "codium" or advertised is not None or require_proof:
+        _verify_native_image(window, product)
+        return {**state, "product": product}
+    return state
 
 
 def _check_private(path: Path, *, directory: bool = False) -> None:
@@ -357,6 +409,8 @@ def _project(state: dict) -> dict:
     )}
     item.update(kind=kind, workspace_file=workspace, folders=folders,
                 editor_uris=state.get("editor_uris", []), dirty_count=state.get("dirty_count", 0))
+    if state.get("product") is not None:
+        item["product"] = state["product"]
     if isinstance(state.get("text_editor_uris"), list):
         item["_text_editor_uris"] = list(state["text_editor_uris"])
     _validate_project(item)
@@ -376,6 +430,10 @@ def _identity(item: dict, *, wide: bool = False) -> tuple:
         # companion still reports, so `wide` compares that on both sides.
         editors = item.get("editor_uris", []) if wide else saved_text_editors(item)
         identity += (tuple(sorted(editors)), item.get("dirty_count", 0))
+    # Preserve the existing Code pending keys. A Codium window cannot satisfy
+    # a legacy Code recipe, even with the same user data and project URI.
+    if item.get("product", "code") != "code":
+        identity += (("product", item["product"]),)
     return identity
 
 
@@ -406,6 +464,13 @@ def _profile_registry(user_data_dir: str) -> list[dict]:
 def _verify_profile(item: dict) -> None:
     profile = item["profile"]
     root = Path(item["user_data_dir"])
+    if item.get("product") is not None:
+        product = item["product"]
+        expected = PRODUCT_IMAGES[product]
+        launcher = Path("/usr/bin") / product
+        if (not _trusted_executable(expected) or not _trusted_executable(launcher)
+                or launcher.resolve() != expected.parent / "bin" / product):
+            raise CommandError("The saved editor product is not installed at its trusted native path")
     if not root.is_dir():
         raise CommandError("Saved VS Code user-data directory is missing; refusing to create an empty replacement")
     if profile["id"] == "default":
@@ -413,6 +478,24 @@ def _verify_profile(item: dict) -> None:
     matches = [entry for entry in _profile_registry(str(root)) if entry == profile]
     if len(matches) != 1 or not (root / "User/profiles" / profile["id"]).is_dir():
         raise CommandError("Saved VS Code profile is missing or renamed; refusing to create a new profile")
+
+
+def _check_product_scope(item: dict, current: list[dict]) -> None:
+    """Electron may forward a launch to another product sharing its data dir."""
+    scope = Path(item["user_data_dir"])
+    for window in current:
+        if window.get("product", "code") == item.get("product", "code"):
+            continue
+        other = Path(window["user_data_dir"])
+        try:
+            shared = scope == other or scope.samefile(other)
+        except FileNotFoundError:
+            # The profile verification still refuses to create a missing root.
+            shared = False
+        except OSError as error:
+            raise CommandError("Cannot verify that the other editor product uses a separate user data directory") from error
+        if shared:
+            raise CommandError("Another editor product is using the saved user data directory; no new process was launched")
 
 
 _JSONC_STRING = r'"(?:[^"\\]|\\.)*"'
@@ -457,7 +540,7 @@ def _read_user_settings(path: Path) -> dict:
     return settings
 
 
-def _verify_scoped_cold_start(scope: str) -> None:
+def _verify_scoped_cold_start(scope: str, *, strict: bool = False) -> None:
     # Application-scoped settings remain in the default profile even when
     # this particular window opens under a different editor profile.
     unverified = "Cannot verify VS Code window.restoreWindows; scoped cold launch was deferred"
@@ -467,6 +550,8 @@ def _verify_scoped_cold_start(scope: str) -> None:
     except FileNotFoundError as error:
         if path.is_symlink():
             raise CommandError(unverified) from error
+        if strict:
+            raise CommandError("Lifecycle cold launch requires verified window.restoreWindows='none'") from error
         return  # VS Code's default is "all".
     except (OSError, ValueError, RecursionError) as error:
         raise CommandError(unverified) from error
@@ -478,6 +563,8 @@ def _verify_scoped_cold_start(scope: str) -> None:
         raise CommandError("VS Code window.restoreWindows is 'preserve'; a scoped cold launch could reopen other workspaces")
     if any(not isinstance(value, str) or value not in {"all", "folders", "one", "none"} for value in values):
         raise CommandError(unverified)
+    if strict and (not values or any(value != "none" for value in values)):
+        raise CommandError("Lifecycle cold launch requires verified window.restoreWindows='none'")
 
 
 class _LiveWindows:
@@ -505,12 +592,19 @@ class _LiveWindows:
                         raise
                     continue
                 self.ids[instance] = native["id"]
-            item = _project(state)
+            try:
+                item = _project(_bound_project_state(state, native))
+            except CommandError:
+                if strict:
+                    raise
+                continue
             result.append({**item, "instance": instance, "endpoint": state["endpoint"], "shell": native,
                            "unsupported_editors": state.get("unsupported_editors"),
                            "switch_blockers": switch_blockers(state),
                            "text_editor_uris": state.get("text_editor_uris"),
                            "capabilities": state.get("capabilities", []),
+                           "terminal_count": state.get("terminal_count"),
+                           "lifecycle_close_problem": _strict_close_problem(state),
                            "workspace_launch_markers": state.get("workspace_launch_markers", [])})
         if len({item["shell"]["id"] for item in result}) != len(result):
             raise CommandError("Several VS Code companions identified the same native window")
@@ -615,7 +709,8 @@ def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True
 
 
 def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = False,
-                   native_window_ids: frozenset[int] | None = None) -> dict:
+                   native_window_ids: frozenset[int] | None = None, strict_close: bool = False) -> dict:
+    """Capture projects. Strict close additionally proves there is no unrecorded work."""
     shell = shell if shell is not None else capture_shell()
     if not shell.get("available"):
         raise CommandError("Cannot capture VS Code without GNOME window state")
@@ -638,7 +733,15 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
     originals = {window["id"]: window for window in before}
     for live in captured:
         window = originals[live["shell"]["id"]]
+        if strict_close:
+            problem = live.get("lifecycle_close_problem") or _strict_close_problem(live)
+            if problem:
+                raise UnsafeEditorState(problem)
+            # Recheck the native image even when using an older Code companion.
+            live = _bound_project_state(live, window, require_proof=True)
         item = _project(live)
+        if strict_close and item["kind"] not in {"folder", "workspace"}:
+            raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
         if live.get("workspace_launch_markers"):
             raise CommandError("A scoped VS Code restoration is still in progress")
         item["placement"] = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}
@@ -646,7 +749,11 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
         if item["dirty_count"] and item.get("hot_exit") not in {"onExit", "onExitAndWindowClose"}:
             raise UnsafeEditorState("VS Code has unsaved edits without verified Hot Exit recovery; save them or enable native recovery before shutdown")
         if volatile_project(item):
+            if strict_close:
+                raise UnsafeEditorState("A volatile editor project has no recoverable lifecycle recipe")
             continue
+        if item.get("product", "code") != "code":
+            record["version"] = 2
         if include_native_ids:
             item["_native_id"] = window["id"]
             blockers = live.get("switch_blockers")
@@ -682,9 +789,49 @@ def _unsafe_to_reuse(state: dict) -> bool:
     return any(item["kind"] != "terminal" for item in blockers)
 
 
-def verify_switch_close(saved: dict) -> None:
+def _strict_close_problem(state: dict) -> str | None:
+    """Lifecycle never assumes a clean preview, webview or terminal is recoverable."""
+    capabilities = state.get("capabilities")
+    if not isinstance(capabilities, (tuple, list)) or "lifecycle_close" not in capabilities:
+        return "Editor lifecycle close requires an updated companion"
+    counts = (state.get("dirty_count"), state.get("unsupported_editors"), state.get("terminal_count"))
+    if any(type(value) is not int or value < 0 for value in counts):
+        return "Editor lifecycle close state could not be verified"
+    dirty, unsupported, terminals = counts
+    blockers = switch_blockers(state)
+    if dirty or blockers != []:
+        return "The editor has unsaved edits, active tasks or unverified state"
+    if unsupported:
+        return "The editor has tabs whose state cannot be restored"
+    # No integrated terminal is recreated by the editor recipe. Even a tmux
+    # client may destroy a session when it is the last attachment.
+    if terminals:
+        return "Detach or close integrated terminals before parking this editor"
+    if state.get("workspace_launch_markers") != []:
+        return "Editor launch verification is incomplete"
+    return None
+
+
+def _selected_project_state(state: dict, selected: dict, *, require_proof: bool = False) -> dict:
+    require_proof = require_proof or selected.get("product") is not None
+    if require_proof or state.get("product") is not None:
+        state = _bound_project_state(state, selected["shell"], require_proof=require_proof)
+    return state
+
+
+def verify_switch_close(saved: dict, *, strict: bool = False) -> None:
     endpoint = runtime_root() / (saved["_vscode_instance"] + ".sock")
     state = _request(endpoint, "state")
+    if strict or state.get("product") is not None or saved.get("product") is not None:
+        shell = capture_shell()
+        matches = [window for window in matching_windows(shell) if window.get("id") == saved.get("_native_id")]
+        if not shell.get("available") or len(matches) != 1:
+            raise CommandError("The native editor window could no longer be verified")
+        state = _bound_project_state(state, matches[0], require_proof=strict or saved.get("product") is not None)
+    if strict and (problem := _strict_close_problem(state)):
+        raise UnsafeEditorState(problem)
+    if strict and saved.get("kind") not in {"folder", "workspace"}:
+        raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
     blockers = switch_blockers(state)
     blocked = (state.get("dirty_count") != 0 or state.get("unsupported_editors") != 0) if blockers is None else bool(blockers)
     if (_identity(_project(state)) != _identity(saved) or blocked
@@ -720,7 +867,10 @@ def _check_resource(uri: str, *, folder: bool, deadline: float | None = None) ->
 
 
 def _command(item: dict, *, native: bool = False, wide: bool = False) -> list[str]:
-    argv = ["/usr/bin/code", "--user-data-dir", item["user_data_dir"]]
+    product = item.get("product", "code")
+    if not isinstance(product, str) or product not in PRODUCT_IMAGES:
+        raise CommandError("Unknown editor product; no command was launched")
+    argv = [f"/usr/bin/{product}", "--user-data-dir", item["user_data_dir"]]
     profile = item["profile"]
     if profile["id"] != "default":
         argv += ["--profile", profile["name"]]
@@ -888,7 +1038,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                    workspace: str | None = None, reporter: Reporter | None = None,
                    timeout: float = 30, workspace_switch: bool = False,
                    excluded_windows: frozenset[int] = frozenset(), switch_token: str = "",
-                   blocked_native_scopes: frozenset[str] = frozenset()) -> int:
+                   blocked_native_scopes: frozenset[str] = frozenset(), strict: bool = False) -> int:
     if record is not None:
         validate_vscode(record)
     windows = [item for item in (record or {}).get("windows", []) if not workspace or item["placement"]["workspace_name"] == workspace]
@@ -951,6 +1101,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
         try:
             if not slot.identified:
                 state = _request(endpoint, "state", timeout=_remaining(deadline, 1))
+                state = _selected_project_state(state, slot.selected, require_proof=strict)
                 if _identity(_project(state), wide=slot.wide) != slot.identity:
                     raise CommandError("VS Code project changed before placement; window left untouched")
                 slot.identity_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Exact project/profile and companion instance")
@@ -983,6 +1134,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
             # Keep the last observed busy reason; without one, say what happened.
             slot.reason = slot.reason or str(error)
             return False
+        latest = _selected_project_state(latest, slot.selected, require_proof=strict)
         if _identity(_project(latest), wide=slot.wide) != slot.identity:
             raise CommandError("VS Code project changed during restoration")
         # A workspace switch reopens plain text files only; diffs, previews and
@@ -1050,7 +1202,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
             identity = slot.identity
             target = slot.target
             scope = item["user_data_dir"]
-            block_native = scope in blocked_native_scopes
+            block_native = strict or scope in blocked_native_scopes
             label = item["workspace_file"] or (item["folders"][0]["uri"] if item["folders"] else "empty editor")
             report("running", f"VS Code window {index + 1}: checking {label}", index)
             # A folder alone identifies its window, so Code restores that
@@ -1086,9 +1238,13 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                                  and _live_text_editors(window) == set(saved_text_editors(item))
                                  and window.get("dirty_count") == 0))))]
             matches = candidates()
+            if not matches:
+                _check_product_scope(item, current)
             if (not workspace_switch and not block_native and not matches and scope not in started
                     and not any(window["user_data_dir"] == scope for window in current)):
-                bootstrap = next((saved for saved in windows if saved["user_data_dir"] == scope and saved["kind"] in {"empty", "untitled"}), item)
+                bootstrap = next((saved for saved in windows if saved["user_data_dir"] == scope
+                                  and saved.get("product", "code") == item.get("product", "code")
+                                  and saved["kind"] in {"empty", "untitled"}), item)
                 _verify_profile(bootstrap)
                 for folder in bootstrap["folders"]:
                     _check_resource(folder["uri"], folder=True, deadline=deadline)
@@ -1116,6 +1272,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
             if not matches:
                 if block_native and item["kind"] not in {"folder", "workspace"}:
                     raise CommandError("VS Code needs native recovery for this window; enable the parked workspace or finish its pending switch first")
+                _check_product_scope(item, current)
                 _verify_profile(item)
                 argv = _command(item, wide=slot.wide)  # the list that found no window
                 for folder in item["folders"]:
@@ -1123,7 +1280,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                 if item["kind"] == "workspace":
                     _check_resource(item["workspace_file"], folder=False, deadline=deadline)
                 if (workspace_switch or block_native) and not any(window["user_data_dir"] == scope for window in current):
-                    _verify_scoped_cold_start(scope)
+                    _verify_scoped_cold_start(scope, **({"strict": True} if strict else {}))
                 if slot.native_folder:
                     # `code --folder-uri` focuses a window that already shows
                     # the folder, and the switch would then move that window.

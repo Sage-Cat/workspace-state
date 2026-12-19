@@ -45,6 +45,14 @@ assert.equal(state.remote_name, 'ssh-remote');
 assert.equal(state.empty, false);
 assert.equal(state.build.revision, 'test-release');
 assert.ok(state.capabilities.includes('runtime_build'));
+assert.ok(state.capabilities.includes('lifecycle_close'));
+assert.equal(state.terminal_count, null); // no terminal inventory in this mock
+vscode.env.appName = 'VSCodium';
+assert.equal(api.workspaceState.call(null).product, 'codium');
+vscode.env.appName = 'Visual Studio Code';
+assert.equal(api.workspaceState.call(null).product, 'code');
+vscode.env.appName = 'Other editor';
+assert.equal(api.workspaceState.call(null).product, null);
 
 const identified = api.handle({version: 1, method: 'identify', token: 'a'.repeat(32)});
 assert.equal(identified.ok, true);
@@ -180,6 +188,7 @@ const plain = terminal('plain', 4, {shellIntegration: undefined});
 const extensionTerminal = terminal('task', undefined);
 const running = terminal('running', 5);  // execution event, no visible child
 vscode.window.terminals = [idle, job, ssh, plain, extensionTerminal, running];
+assert.equal(api.workspaceState.call(null).terminal_count, 6);
 api.watchTerminals({subscriptions: []});
 await new Promise(resolve => setImmediate(resolve));
 const blockers = () => api.workspaceState.call(null).switch_blockers.filter(item => item.kind === 'terminal')
