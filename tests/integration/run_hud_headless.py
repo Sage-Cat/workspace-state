@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Opt-in real GNOME HUD startup tests on a private bus and headless display.
+"""Opt-in native GNOME startup and workspace-lifecycle HUD tests.
 
-The HUD presents startup only; GNOME power-off stays native and a status
-document of any other mode must be ignored.
+The private Shell uses a disposable home, bus and display. The optional
+lifecycle scenario submits only synthetic commands to a private wsctl fixture.
 """
 from __future__ import annotations
 
@@ -39,10 +39,14 @@ loop.run()
 '''
 
 
-def inside(root: Path, output: Path) -> int:
+def inside(root: Path, output: Path, workspace_lifecycle: bool = False) -> int:
     if (Path(os.environ['XDG_RUNTIME_DIR']) != root / 'runtime'
+            or Path.home() != root / 'home' or root.parent != Path('/tmp')
+            or not root.name.startswith('wsctl-hud-headless-')
             or str(root / 'runtime') not in os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')):
-        raise RuntimeError('private runtime and private bus are required')
+        raise RuntimeError('private home, runtime and bus are required')
+    # Avoid reaching the host logind or user systemd when testing controls.
+    os.environ['DBUS_SYSTEM_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS']
     results = []
     processes = []
     began = time.monotonic()
@@ -65,7 +69,7 @@ def inside(root: Path, output: Path) -> int:
         return json.loads(ast.literal_eval(reply.stdout)[0])['build']
 
     def until(predicate, timeout=6):
-        deadline = min(began + 85, time.monotonic() + timeout)
+        deadline = min(began + (115 if workspace_lifecycle else 85), time.monotonic() + timeout)
         last = None
         while time.monotonic() < deadline:
             try:
@@ -98,9 +102,9 @@ def inside(root: Path, output: Path) -> int:
                                      stdout=log, stderr=subprocess.STDOUT)
             processes.append(shell)
             until(lambda state: state['ready'], timeout=30)
-            control('setup', sessionId=session_id)
+            control('setup', sessionId=session_id, workspaceLifecycle=workspace_lifecycle)
             until(lambda state: not state['overviewVisible'] and state['modalCount'] == 0)
-            control('setup', sessionId=session_id)  # Capture the baseline after overview animation releases its grab.
+            control('setup', sessionId=session_id, workspaceLifecycle=workspace_lifecycle)  # Capture the baseline after overview animation releases its grab.
             initial = until(lambda state: state['baseline'] is not None)
             baseline = initial['baseline']
             assert isinstance(baseline, int), initial
@@ -214,6 +218,9 @@ def inside(root: Path, output: Path) -> int:
             assert not stopped['startupAbortPending'], stopped
             record('backend-cancelled-startup-is-stopped', stopped)
 
+            if workspace_lifecycle:
+                run_workspace_lifecycle(root, control, until, record)
+
             (output / 'final-hud.json').write_text(json.dumps(control(), indent=2))
     except Exception as error:
         results.append({'case': 'integration-error', 'passed': False, 'error': f'{type(error).__name__}: {error}'})
@@ -223,7 +230,8 @@ def inside(root: Path, output: Path) -> int:
     finally:
         for process in reversed(processes):
             stop(process)
-        messages = (output / 'gnome-shell.log').read_text().splitlines()
+        log_path = output / 'gnome-shell.log'
+        messages = log_path.read_text().splitlines() if log_path.exists() else []
         diagnostic_terms = ('needs an allocation', 'st_widget_get_theme_node',
                             'invalid (NULL) pointer instance', 'g_signal_connect_object: assertion', 'JS ERROR')
         diagnostics = {term: sum(term in line for line in messages) for term in diagnostic_terms}
@@ -237,38 +245,178 @@ def inside(root: Path, output: Path) -> int:
     return return_code
 
 
+
+def setup_workspace_fixture(root: Path) -> None:
+    binary = root / 'home/.local/bin/wsctl'
+    binary.parent.mkdir(parents=True, mode=0o700)
+    shutil.copyfile(Path(__file__).with_name('hud_workspace_fixture.py'), binary)
+    binary.chmod(0o700)
+
+    def row(identifier, name, desired, **overrides):
+        return {'id': identifier, 'name': name, 'desired': desired, 'observed': desired,
+                'phase': 'idle', 'detail': '', 'windows': 0, 'runtime': [],
+                'checkpoint': True, **overrides}
+
+    state = {'version': 1, 'enabled': True, 'busy': False, 'profiles': ['professional', 'gaming'],
+             'workspaces': [row('alpha', 'Alpha', 'active', windows=1,
+                               runtime=[{'id': 'worker', 'state': 'running', 'measured': {'populated': True}}]),
+                            row('bravo', 'Bravo', 'background'),
+                            row('charlie', 'Charlie', 'parked', observed='partial', phase='parking',
+                                detail='Synthetic pending window')]}
+    (root / 'runtime/lifecycle-state.json').write_text(json.dumps(state))
+
+
+def run_workspace_lifecycle(root, control, until, record) -> None:
+    runtime = root / 'runtime'
+    ledger = runtime / 'lifecycle-requests.jsonl'
+
+    def commands():
+        return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+
+    def reported(state, *, open_=True):
+        manage = state['workspaceManage']
+        return (manage.get('open') is open_ and manage.get('mode') == 'lifecycle'
+                and not manage.get('loading') and not manage.get('job') and len(manage.get('rows', [])) == 3)
+
+    def selected(state, identifier, target):
+        return any(choice['target'] == target and choice['selected']
+                   for row in state['workspaceManage']['rows'] if row['id'] == identifier
+                   for choice in row['choices'])
+
+    control('dismiss')
+    until(lambda state: not state['visible'] and state['modalCount'] == 0)
+    initial = control()
+    names = initial['workspaceNames']
+    slots = initial['workspaceSlots']
+    assert slots == 3 and names == ['Alpha', 'Bravo', 'Charlie'], initial
+    control('workspace-manage')
+    ready = until(lambda state: reported(state) and state['workspaceManage']['mapped']
+                  and all(choice['mapped'] and choice['allocated']
+                          for row in state['workspaceManage']['rows'] for choice in row['choices']))
+    view = ready['workspaceManage']
+    assert [row['id'] for row in view['rows']] == ['alpha', 'bravo', 'charlie'], view
+    assert all([choice['label'] for choice in row['choices']] == ['Active', 'Background', 'Parked']
+               for row in view['rows']), view
+    assert any('Desired: Active · Observed: Active' in label['label'] for label in view['rows'][0]['labels']), view
+    assert any('Owned units: 1 running' in label['label'] for label in view['rows'][0]['labels']), view
+    assert any('Desired: Parked · Observed: Partial · Parking' in label['label'] for label in view['rows'][2]['labels']), view
+    assert any('Synthetic pending window' in label['label'] for label in view['rows'][2]['labels']), view
+    assert not view['apply']['reactive'] and commands() == [['lifecycle', 'list', '--json']], view
+    record('native-lifecycle-manage-renders-three-states-and-verified-observation', ready)
+
+    control('workspace-click', control='choice', id='alpha', target='background')
+    chosen = until(lambda state: selected(state, 'alpha', 'background') and state['workspaceManage']['apply']['reactive'])
+    assert commands() == [['lifecycle', 'list', '--json']], chosen
+    control('workspace-click', control='profile', id='gaming')
+    profile = until(lambda state: (state['workspaceManage']['apply']['reactive']
+                    and any(item['id'] == 'gaming' and item['selected'] for item in state['workspaceManage']['profileControls'])))
+    assert all(not choice['reactive'] for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
+    control('workspace-click', control='apply')
+    busy = until(lambda state: state['workspaceManage']['job'] and ['lifecycle', 'profile', 'gaming'] in commands())
+    assert busy['workspaceManage']['progressMapped'] and 'Applying desktop profile gaming' in busy['workspaceManage']['progress'], busy
+    assert not busy['workspaceManage']['apply']['reactive'], busy
+    assert not (runtime / 'profile-release').exists()
+    start = time.monotonic()
+    during = control()
+    elapsed = time.monotonic() - start
+    assert during['workspaceManage']['job'] and elapsed < 2, during
+    record('native-shell-responds-during-gated-profile-subprocess', during, query_seconds=elapsed)
+    (runtime / 'profile-release').touch()
+    verifying = until(lambda state: state['workspaceManage']['open'] and state['workspaceManage']['loading']
+                      and not state['workspaceManage']['job']
+                      and commands().count(['lifecycle', 'list', '--json']) >= 2)
+    assert not (runtime / 'verification-release').exists() and not verifying['workspaceManage']['apply']['reactive'], verifying
+    (runtime / 'verification-release').touch()
+    complete = until(lambda state: reported(state, open_=False) and state['workspaceSlots'] == slots
+                     and commands().count(['lifecycle', 'list', '--json']) >= 2)
+    assert commands().count(['lifecycle', 'profile', 'gaming']) == 1, commands()
+    record('native-profile-completes-after-observed-state-verification', complete, awaited_list=verifying)
+
+    control('workspace-manage')
+    reopened = until(lambda state: reported(state) and selected(state, 'alpha', 'parked')
+                     and all(choice['mapped'] for choice in state['workspaceManage']['rows'][0]['choices']))
+    assert any('Desired: Parked · Observed: Parked' in label['label']
+               for label in reopened['workspaceManage']['rows'][0]['labels']), reopened
+    control('workspace-click', control='choice', id='alpha', target='active')
+    until(lambda state: selected(state, 'alpha', 'active') and state['workspaceManage']['apply']['reactive'])
+    control('workspace-click', control='apply')
+    partial = until(lambda state: reported(state) and 'incomplete' in state['workspaceManage']['message'])
+    assert any('Observed: Partial · Opening' in label['label'] for label in partial['workspaceManage']['rows'][0]['labels']), partial
+    assert commands().count(['lifecycle', 'set', 'alpha', 'active']) == 1, commands()
+    assert not any(argv[0] == 'workspace' for argv in commands()), commands()
+    record('native-partial-lifecycle-transition-retains-manage-without-legacy-fallback', partial)
+
+    control('workspace-click', control='close')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    (runtime / 'lifecycle-mode').write_text('list-failure')
+    control('workspace-manage')
+    failed = until(lambda state: state['workspaceManage']['open'] and not state['workspaceManage']['loading']
+                   and 'synthetic lifecycle report unavailable' in state['workspaceManage']['message'])
+    assert not failed['workspaceManage']['apply']['reactive'] and not failed['workspaceManage']['rows'], failed
+    assert not any(argv[0] == 'workspace' for argv in commands()), commands()
+    assert failed['workspaceSlots'] == slots and failed['workspaceNames'] == names, failed
+    record('native-failed-enabled-lifecycle-list-does-not-fallback', failed, commands=commands())
+
+
 def first_context(publication):
     return {key: publication[key] for key in ('context', 'startedAt')}
+
+
+
+def source_evidence(source: Path, files: tuple[str, ...]) -> dict:
+    hashes = {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in files}
+    # The contents are the authoritative input. A Git revision adds useful
+    # provenance when the explicit checkout has repository metadata.
+    revision = None
+    if shutil.which('git'):
+        result = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'],
+                                capture_output=True, text=True, timeout=3)
+        if result.returncode == 0:
+            revision = result.stdout.strip()
+    return {'revision': revision, 'sha256': hashes}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--workspace-lifecycle', action='store_true', help='also exercise native Manage against a private synthetic wsctl')
+    workspace = Path(__file__).resolve().parents[3]
+    parser.add_argument('--winctl-source', type=Path, default=workspace / 'gnome-winctl')
+    parser.add_argument('--hud-source', type=Path, default=workspace / 'login-hud')
     parser.add_argument('--inside', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        return inside(args.inside, args.output)
+        return inside(args.inside, args.output, args.workspace_lifecycle)
     if not args.run:
         parser.error('--run is required; native integration is opt-in')
     for command in ('gnome-shell', 'dbus-run-session', 'gdbus', 'glib-compile-schemas'):
         if not shutil.which(command):
             raise RuntimeError(f'missing prerequisite: {command}')
-    outer_deadline = time.monotonic() + 95
+    budget = 130 if args.workspace_lifecycle else 95
+    outer_deadline = time.monotonic() + budget
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
     (output / 'results.json').write_text(json.dumps({'isolated':True, 'running':True, 'cases':[]}))
     (output / 'final-hud.json').unlink(missing_ok=True)
-    workspace = Path(__file__).resolve().parents[3]
     with tempfile.TemporaryDirectory(prefix='wsctl-hud-headless-', dir='/tmp') as temporary:
         root = Path(temporary)
-        for name in ('runtime', 'config', 'data', 'cache', 'state', 'schemas'):
+        for name in ('home', 'tmp', 'runtime', 'config', 'data', 'cache', 'state', 'schemas'):
             (root / name).mkdir(mode=0o700)
+        hud_files = ('extension.js', 'reports.js', 'hudView.js', 'stylesheet.css', 'metadata.json', 'buildInfo.js')
+        evidence = {
+            'winctl': source_evidence(args.winctl_source.resolve(), (f'extension/{WINCTL_UUID}/extension.js',)),
+            'hud': source_evidence(args.hud_source.resolve(), hud_files),
+            'workspace_lifecycle': args.workspace_lifecycle,
+        }
+        (output / 'source-evidence.json').write_text(json.dumps(evidence, indent=2))
         winctl = root / 'data/gnome-shell/extensions' / WINCTL_UUID
-        shutil.copytree(workspace / 'gnome-winctl/extension' / WINCTL_UUID, winctl)
+        shutil.copytree(args.winctl_source.resolve() / 'extension' / WINCTL_UUID, winctl)
         shutil.copyfile(Path(__file__).with_name('hud_fixture.js'), winctl / 'hudFixture.js')
         extension = winctl / 'extension.js'
+        if hashlib.sha256(extension.read_bytes()).hexdigest() != evidence['winctl']['sha256'][f'extension/{WINCTL_UUID}/extension.js']:
+            raise RuntimeError('WinCtl source changed during isolated staging')
         source = extension.read_text()
         assert source.count('<method name="GetCapabilities">') == 1
         assert source.count('    GetCapabilities() {') == 1
@@ -278,8 +426,10 @@ def main() -> int:
         extension.write_text(source)
         hud = root / 'data/gnome-shell/extensions' / HUD_UUID
         hud.mkdir()
-        for name in ('extension.js', 'reports.js', 'hudView.js', 'stylesheet.css', 'metadata.json', 'buildInfo.js'):
-            shutil.copyfile(workspace / 'login-hud' / name, hud / name)
+        for name in hud_files:
+            shutil.copyfile(args.hud_source.resolve() / name, hud / name)
+            if hashlib.sha256((hud / name).read_bytes()).hexdigest() != evidence['hud']['sha256'][name]:
+                raise RuntimeError(f'HUD source changed during isolated staging: {name}')
         metadata = json.loads((hud / 'metadata.json').read_text())
         session_modes = metadata.get('session-modes')
         if session_modes != ['user', 'unlock-dialog']:
@@ -288,6 +438,8 @@ def main() -> int:
         (hud / 'metadata.json').write_text(json.dumps(metadata))
         for installed in (winctl, hud):
             (installed / 'buildInfo.js').write_text(f"export const BUILD_REVISION = '{REVISION}';\n")
+        if args.workspace_lifecycle:
+            setup_workspace_fixture(root)
         for schema in Path('/usr/share/glib-2.0/schemas').iterdir():
             if schema.name.endswith(('.xml', '.override')):
                 (root / 'schemas' / schema.name).symlink_to(schema)
@@ -297,14 +449,17 @@ disable-user-extensions=false
 [org.gnome.mutter]
 dynamic-workspaces=false
 [org.gnome.desktop.wm.preferences]
-num-workspaces=1
+num-workspaces={3 if args.workspace_lifecycle else 1}
+workspace-names={['Alpha', 'Bravo', 'Charlie'] if args.workspace_lifecycle else ['Alpha']}
 ''')
         subprocess.run(['glib-compile-schemas', '--strict', str(root / 'schemas')], check=True, timeout=10)
         bus = root / 'session-bus.conf'
         bus.write_text(f'''<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>session</type><listen>unix:tmpdir={root / 'runtime'}</listen><auth>EXTERNAL</auth>
 <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>''')
-        env = dict(os.environ, XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_CONFIG_HOME=str(root / 'config'),
+        env = dict(HOME=str(root / 'home'), PATH='/usr/bin:/bin', LANG='C.UTF-8',
+                   TMPDIR=str(root / 'tmp'), TMUX_TMPDIR=str(root / 'tmp'),
+                   XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_CONFIG_HOME=str(root / 'config'),
                    XDG_DATA_HOME=str(root / 'data'), XDG_CACHE_HOME=str(root / 'cache'), XDG_STATE_HOME=str(root / 'state'),
                    XDG_CONFIG_DIRS=str(root / 'config'), XDG_DATA_DIRS='/usr/local/share:/usr/share',
                    WAYLAND_DISPLAY='wsctl-hud-integration', DISPLAY='', GDK_BACKEND='wayland',
@@ -313,18 +468,17 @@ num-workspaces=1
                    IBUS_ADDRESS='unix:path=' + str(root / 'runtime/no-ibus'), GTK_IM_MODULE='gtk-im-context-simple',
                    LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe', GNOME_SHELL_SESSION_MODE='gnome',
                    XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='GNOME')
-        for key in ('DBUS_SESSION_BUS_ADDRESS', 'GNOME_SETUP_DISPLAY', 'SESSION_MANAGER', 'DESKTOP_AUTOSTART_ID', 'WSCTL_OPERATION_CONTEXT'):
-            env.pop(key, None)
         with (output / 'driver.log').open('w') as log:
             process = subprocess.Popen(['dbus-run-session', '--config-file', str(bus), '--', sys.executable,
-                                        str(Path(__file__).resolve()), '--inside', str(root), '--output', str(output)],
+                                        str(Path(__file__).resolve()), '--inside', str(root), '--output', str(output),
+                                        *(['--workspace-lifecycle'] if args.workspace_lifecycle else [])],
                                        env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 return_code = process.wait(timeout=max(1, outer_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 return_code = 124
                 (output / 'results.json').write_text(json.dumps({'isolated':True, 'cases':[
-                    {'case':'outer-deadline', 'passed':False, 'error':'private HUD integration exceeded 95 seconds'}]}, indent=2))
+                    {'case':'outer-deadline', 'passed':False, 'error':f'private HUD integration exceeded {budget} seconds'}]}, indent=2))
             finally:
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
