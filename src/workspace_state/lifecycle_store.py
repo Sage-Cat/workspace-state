@@ -253,6 +253,14 @@ def _validate_state(workspace: Workspace, state: dict) -> None:
         digest = state.get(field)
         if digest is not None and (not isinstance(digest, str) or not DIGEST.fullmatch(digest)):
             raise StateError(f"invalid {field} reference for {workspace.id}")
+    checkpoint_attention = state.get("checkpoint_attention", [])
+    if not isinstance(checkpoint_attention, list) or any(not isinstance(item, str) for item in checkpoint_attention):
+        raise StateError(f"invalid checkpoint attention for {workspace.id}")
+    pinned = state.get("recovery_checkpoints", [])
+    if (not isinstance(pinned, list)
+            or any(not isinstance(digest, str) or not DIGEST.fullmatch(digest) for digest in pinned)
+            or len(set(pinned)) != len(pinned)):
+        raise StateError(f"invalid recovery checkpoint references for {workspace.id}")
     transition = state.get("transition")
     if transition is not None and (not isinstance(transition, dict) or not isinstance(transition.get("token"), str)
                                    or not transition["token"]):
@@ -360,17 +368,23 @@ class Store:
 
     def history(self, workspace: Workspace) -> list[dict]:
         directory = self._workspace_dir(workspace) / "checkpoints"
+        try:
+            pinned = set(self.read(workspace).get("recovery_checkpoints", []))
+        except (OSError, ValueError, RuntimeError):
+            # Even damaged intent must allow inspection of independent generations.
+            pinned = set()
+        digests = {path.stem for path in directory.glob("*.json") if DIGEST.fullmatch(path.stem)} | pinned
         rows = []
-        for path in sorted(directory.glob("*.json")):
-            if not DIGEST.fullmatch(path.stem):
-                continue
+        for digest in sorted(digests):
             state = initial_state(workspace)
-            state["checkpoint"] = path.stem
+            state["checkpoint"] = digest
+            row = {"digest": digest, "pinned": digest in pinned}
             try:
                 snapshot = self.recipe(workspace, state)
-                rows.append({"digest": path.stem, "valid": True, "created_at": snapshot.get("created_at")})
+                row.update(valid=True, created_at=snapshot.get("created_at"))
             except (OSError, ValueError, RuntimeError):
-                rows.append({"digest": path.stem, "valid": False})
+                row["valid"] = False
+            rows.append(row)
         return rows
 
     def recover(self, workspace: Workspace, digest: str) -> dict:
@@ -397,6 +411,9 @@ class Store:
                 atomic_json(recovery, {"version": SCHEMA, "data_base64": base64.b64encode(raw).decode("ascii")})
                 state["revision"] = 1
                 state["migration_blocked"] = True
+                # The damaged intent cannot tell us which generations were
+                # pinned. Keep every existing content address for inspection.
+                state["recovery_checkpoints"] = [row["digest"] for row in self.history(workspace)]
                 state["attention"] = ["Damaged intent was retained; explicitly review the parked workspace before activation"]
                 atomic_json(path, state)
                 return state
@@ -408,7 +425,8 @@ class Store:
                 state["migration_blocked"] = True
             # Preserve the existing intent and previous reference for inspection.
             state["revision"] = current["revision"]
-            for field in ("migration", "migration_blocked", "retained_conversations", "retired_runtime"):
+            for field in ("migration", "migration_blocked", "retained_conversations", "retired_runtime",
+                          "checkpoint_attention", "recovery_checkpoints"):
                 if field in current and field != "migration_blocked":
                     state[field] = current[field]
             if current.get("migration_blocked"):
@@ -476,7 +494,7 @@ class Store:
 
     def _prune(self, workspace: Workspace, state: dict) -> None:
         directory = self._workspace_dir(workspace) / "checkpoints"
-        protected = {state.get("checkpoint"), state.get("last_good")}
+        protected = {state.get("checkpoint"), state.get("last_good"), *state.get("recovery_checkpoints", [])}
         paths = [path for path in directory.glob("*.json") if DIGEST.fullmatch(path.stem) and not path.is_symlink()]
         paths.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
         for path in paths[HISTORY_LIMIT:]:

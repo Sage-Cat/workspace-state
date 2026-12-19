@@ -21,6 +21,10 @@ from . import lifecycle_runtime as runtime
 from . import lifecycle_slots
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
 
+MISSING_CHECKPOINT_WINDOWS = (
+    "previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)"
+)
+
 
 @contextmanager
 def operation_lock(*, final: bool = False):
@@ -134,6 +138,13 @@ def _same_observation(state: dict, shell: dict) -> bool:
     return state.get("observation") == _observed(shell)
 
 
+def _legacy_checkpoint_drift(state: dict, shell: dict) -> bool:
+    """Previous releases stored this specific capture warning as lifecycle partial."""
+    return (state["phase"] == "idle" and state["desired"] in {"active", "background"}
+            and state["observed"] == "partial" and not state.get("migration_blocked")
+            and state["attention"] == [MISSING_CHECKPOINT_WINDOWS] and _same_observation(state, shell))
+
+
 def _records(snapshot: dict) -> list:
     return list(workspace_switch._window_recipes(snapshot))
 
@@ -186,8 +197,8 @@ class Controller:
         _check_slot(workspace, shell)
         return workspace_switch._slot(shell, workspace.name)
 
-    def _finish_park(self, workspace: Workspace, state: dict) -> dict:
-        state = self._park(workspace, state)
+    def _finish_park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
+        state = self._park(workspace, state, accept_live_departure=accept_live_departure)
         if not self.config.compact_workspaces:
             return state
         # The durable parked intent and recipe must precede the slot removal.
@@ -209,6 +220,18 @@ class Controller:
     def _runtime_rows(self, workspace: Workspace, state: dict):
         return [(self._application(identifier, workspace), receipt) for identifier, receipt in state["runtime"].items()]
 
+    def _verify_retained(self, workspace: Workspace, state: dict, shell: dict, slot: dict | None) -> None:
+        """Verify a retained workspace without capturing, restoring or changing its priority."""
+        self.store.recipe(workspace, state)
+        if state["desired"] == "parked" and slot is not None:
+            if not workspace_switch._empty(shell, slot):
+                raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
+        expected = "stopped" if state["desired"] == "parked" else "running"
+        for app, receipt in self._runtime_rows(workspace, state):
+            current = runtime.verify_headless(workspace, app, receipt, shell)
+            if current["state"] != expected:
+                raise StateError(f"owned application {app.id} is not {expected}")
+
     def _before_effect(self, workspace: Workspace, state: dict) -> None:
         _check_effects()
         if state_store.load_config() != self.config:
@@ -229,10 +252,13 @@ class Controller:
                 state = self.store.read(workspace)
                 slot = self._slot(workspace, shell)
                 observed = state["observed"]
-                detail = list(state["attention"])
+                detail = [*state["attention"], *state.get("checkpoint_attention", [])]
                 if not _same_observation(state, shell):
                     observed = "unknown" if state["phase"] == "idle" else "partial"
                 windows = workspace_switch._windows(shell, slot) if slot is not None else {}
+                legacy_drift = slot is not None and _legacy_checkpoint_drift(state, shell)
+                if legacy_drift:
+                    observed = state["desired"]
                 if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
                     observed = "partial"
                     detail.append("workspace slot is missing")
@@ -246,7 +272,8 @@ class Controller:
                 for identifier, receipt in state["runtime"].items():
                     try:
                         app = self._application(identifier, workspace)
-                        current = runtime.observe(workspace, app, receipt)
+                        current = (runtime.verify_headless(workspace, app, receipt, shell)
+                                   if legacy_drift else runtime.observe(workspace, app, receipt))
                         unit_states.append({"id": identifier, "state": current["state"], "measured": current["measured"]})
                         if state["desired"] == "parked" and current["state"] != "stopped":
                             observed = "partial"
@@ -262,11 +289,15 @@ class Controller:
                         recipe = self.store.recipe(workspace, state)
                         if (state["phase"] == "idle" and state["desired"] != "parked"
                                 and len(_records(recipe)) != len(windows)):
-                            observed = "partial"
-                            detail.append("window inventory differs from the last verified checkpoint")
+                            detail.append("live windows differ from the saved checkpoint")
                     except (OSError, ValueError, RuntimeError) as error:
                         observed = "unknown"
                         detail.append(_message(error))
+                elif observed in STATES:
+                    observed = "unknown"
+                    detail.append("no verified checkpoint is available")
+                if state.get("recovery_checkpoints"):
+                    detail.append("earlier session checkpoint retained for manual recovery")
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": state["desired"],
                              "observed": observed, "phase": state["phase"], "detail": "; ".join(detail),
                              "windows": len(windows), "runtime": unit_states, "checkpoint": bool(state["checkpoint"]),
@@ -324,30 +355,43 @@ class Controller:
             _check_effects()
         for identifier, state in states.items():
             workspace = self.config.workspace(identifier)
+            runtime_checked = False
+            stopped = []
             try:
                 if state_store.load_config() != self.config:
                     raise StateError("lifecycle configuration changed during checkpoint")
                 _check_slot(workspace, current)
-                stopped = []
                 for app, receipt in self._runtime_rows(workspace, state):
                     if runtime.verify_headless(workspace, app, receipt, current)["state"] != "running":
                         stopped.append(app.id)
+                runtime_checked = True
                 if workspace.name in errors or workspace.name not in recipes:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
                 if state["checkpoint"] and not accept_closed:
                     previous = self.store.recipe(workspace, state)
                     if not _retains_previous(previous, recipe, state=state, shell=current):
-                        raise StateError("previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)")
-                state.update(observation=_observed(current), observed="partial" if stopped else state["desired"],
-                             attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
-                             checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(recipe, current))
-                self.store.publish(workspace, state, recipe)
+                        raise StateError(MISSING_CHECKPOINT_WINDOWS)
+                next_state = dict(state, observation=_observed(current), observed="partial" if stopped else state["desired"],
+                                  attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
+                                  checkpoint_attention=[], checkpoint_observation=_observed(current),
+                                  checkpoint_windows=_checkpoint_witnesses(recipe, current))
+                self.store.publish(workspace, next_state, recipe)
                 results[identifier] = {"state": "verified"}
             except (OSError, ValueError, RuntimeError) as error:
                 results[identifier] = {"state": "failed", "detail": _message(error)}
                 if self.store.exists(workspace):
-                    state.update(observed="partial", attention=[_message(error)])
+                    if runtime_checked:
+                        # A failed capture must retain the previous recipe, but
+                        # does not by itself mean that a live workspace failed.
+                        state["checkpoint_attention"] = [_message(error)]
+                        if stopped:
+                            state.update(observed="partial", attention=[
+                                f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped])
+                        elif _legacy_checkpoint_drift(state, current):
+                            state.update(observed=state["desired"], attention=[])
+                    else:
+                        state.update(observed="partial", attention=[_message(error)])
                     try:
                         self.store.write(workspace, state)
                     except (OSError, ValueError, RuntimeError):
@@ -355,7 +399,7 @@ class Controller:
                         pass
         return results
 
-    def _park(self, workspace: Workspace, state: dict) -> dict:
+    def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
         if state["phase"] == "opening":
             self.store.recipe(workspace, state)
             # Roll back an opening only when it is demonstrably empty. No
@@ -395,9 +439,18 @@ class Controller:
             shell = desktop.capture_shell()
             if state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
                                                             state=state, shell=shell):
-                raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
+                if not (accept_live_departure and _same_observation(state, shell)
+                        and state.get("checkpoint_observation") == _observed(shell)
+                        and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == operations.boot_id()):
+                    raise StateError("a previous recipe is missing; review it before parking or accept a deliberate close")
+                # Explicit profile departure saves only the fully verified live
+                # windows. The older generation is pinned for manual recovery:
+                # absence alone cannot distinguish deliberate close from crash.
+                pins = state.setdefault("recovery_checkpoints", [])
+                if state["checkpoint"] not in pins:
+                    pins.append(state["checkpoint"])
             state.update(desired="parked", observed="partial", phase="parking", transition=entry,
-                         receipts={}, attention=[], observation=_observed(shell),
+                         receipts={}, attention=[], checkpoint_attention=[], observation=_observed(shell),
                          checkpoint_observation=_observed(shell), checkpoint_windows=_checkpoint_witnesses(snapshot, shell))
             state = self.store.publish(workspace, state, snapshot)
         def record(key: str, value: dict) -> None:
@@ -490,7 +543,7 @@ class Controller:
                     if receipt.get("action") == "restore" and receipt.get("state") == "verified"
                     and isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict)}
             state.update(priority=priority, observed=desired, phase="idle", transition=None, receipts={}, trusted_tmux=tmux,
-                         observation=_observed(shell), attention=[], checkpoint_observation=_observed(shell),
+                         observation=_observed(shell), attention=[], checkpoint_attention=[], checkpoint_observation=_observed(shell),
                          checkpoint_windows=witnesses)
             return self.store.write(workspace, state)
         except (OSError, ValueError, RuntimeError) as error:
@@ -516,7 +569,7 @@ class Controller:
             self._retry_error(workspace, state, error)
             raise
 
-    def set(self, workspace_id: str, desired: str) -> dict:
+    def set(self, workspace_id: str, desired: str, *, profile_switch: bool = False) -> dict:
         if desired not in STATES:
             raise StateError("invalid workspace state")
         workspace = self.config.workspace(workspace_id)
@@ -524,6 +577,18 @@ class Controller:
         shell = desktop.capture_shell()
         state = self.store.read(workspace)
         slot = self._slot(workspace, shell)
+        if slot is not None and _legacy_checkpoint_drift(state, shell):
+            self._verify_retained(workspace, state, shell, slot)
+            self._before_effect(workspace, state)
+            state.update(observed=state["desired"], checkpoint_attention=state["attention"], attention=[])
+            state = self.store.write(workspace, state)
+        visible_required = desired != "parked" or not self.config.compact_workspaces
+        if (profile_switch and not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
+                and state["phase"] == "idle" and _same_observation(state, shell)
+                and (slot is not None) == visible_required):
+            self._verify_retained(workspace, state, shell, slot)
+            self._before_effect(workspace, state)
+            return state
         if desired == "parked":
             if state.get("migration_blocked"):
                 raise StateError("workspace is migration-fenced; no windows were closed")
@@ -532,7 +597,10 @@ class Controller:
                     raise StateError("cannot park the last GNOME workspace")
                 if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
                     raise StateError("workspace slot is missing before parking")
-            return self._finish_park(workspace, state)
+            accept_departure = (profile_switch and state["desired"] in {"active", "background"}
+                                and state["observed"] == state["desired"] and state["phase"] == "idle"
+                                and _same_observation(state, shell))
+            return self._finish_park(workspace, state, accept_live_departure=accept_departure)
         if slot is None and state["desired"] != "parked" and state["phase"] != "opening" and _same_observation(state, shell):
             raise StateError("active workspace slot unexpectedly disappeared; explicitly reconcile it")
         if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}
@@ -611,7 +679,7 @@ class Controller:
                              for key, target in targets.items() if target != "parked")
         for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
             try:
-                observed = self.set(key, state)
+                observed = self.set(key, state, profile_switch=True)
                 if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
                     raise StateError("requested lifecycle state was not verified")
                 plan["outcomes"][key] = {"state": "verified", "desired": state}
@@ -728,7 +796,7 @@ class Controller:
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during capture")
         state.update(desired="active", observed="active", observation=_observed(current),
-                     migration_blocked=False, attention=[], receipts={}, transition=None,
+                     migration_blocked=False, attention=[], checkpoint_attention=[], receipts={}, transition=None,
                      checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(result, current))
         self.store.publish(workspace, state, result)
         return {"id": workspace_id, "observed": "active", "migration_manifest_retained": True}
@@ -774,6 +842,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         return 0
     if command == "checkpoint" and args.initialize and (args.auto or args.final or args.accept_closed):
         raise StateError("initialization is an explicit operation and cannot be combined with auto/final/accept-closed")
+    if command == "checkpoint" and args.auto and args.accept_closed:
+        raise StateError("automatic checkpoints cannot accept closed windows")
     if command == "checkpoint" and args.final:
         if not config.enabled:
             raise StateError("lifecycle mode is disabled")
