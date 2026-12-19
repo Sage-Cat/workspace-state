@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import copy
+import unittest
+from unittest.mock import Mock, patch
+
+from workspace_state import cli, desktop, lifecycle_session as session, social_apps, workspace_switch as switch
+from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderCount, ProviderItemResult
+from workspace_state.util import CommandError
+
+NAMES = ["Alpha", "Beta"]
+MONITOR = {"index": 0, "connector": "HDMI-1", "identity": {"connector": "HDMI-1"},
+           "x": 0, "y": 0, "width": 1000, "height": 700, "primary": True}
+FRAME = {"x": 20, "y": 40, "width": 400, "height": 300}
+
+
+def native(wid, space=0, *, pid=None, app="nemo"):
+    return {"id": wid, "pid": pid or wid * 100, "workspace": space,
+            "sticky": False, "close_blocker": None, "monitor": 0, "state": "normal",
+            "title": app, "app_id": app, "wm_class": app, "geometry": FRAME,
+            "monitor_identity": MONITOR["identity"]}
+
+
+def shell(*windows, epoch="current"):
+    return {"available": True, "enable_epoch": epoch, "capabilities": ["close_window"],
+            "dynamic_workspaces": False, "screen_unavailable": False, "monitors": [MONITOR],
+            "workspaces": [{"index": index, "name": name, "named": True, "blocking_windows": 0}
+                           for index, name in enumerate(NAMES)], "windows": list(windows)}
+
+
+def recipe(*windows):
+    result = []
+    for wid, index, uri in windows:
+        result.append({"_native_id": wid, "locations": [uri], "active_tab": 0,
+                       "placement": {"workspace": index, "workspace_name": NAMES[index],
+                                     "monitor": 0, "monitor_identity": MONITOR["identity"],
+                                     "state": "normal", "geometry": FRAME, "geometry_relative": FRAME}})
+    return {"version": 7, "name": "current", "created_at": "fictional",
+            "desktop": {"workspace_names": NAMES, "shell_companion": True},
+            "sessions": [], "terminals": [],
+            "file_manager": {"provider": "nemo", "desktop_id": "nemo.desktop", "windows": result}}
+
+
+def good_evidence(wid):
+    verified = PhaseEvidence(EvidenceState.VERIFIED)
+    return ProviderCount(1, [ProviderItemResult("nemo", "example", verified, verified, verified,
+                                              native_window_id=wid)])
+
+
+class LifecycleSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.state = shell()
+        self.content = {}
+        self.receipts = {}
+        self.enterContext(patch.object(desktop, "capture_shell", side_effect=lambda: copy.deepcopy(self.state)))
+        self.capture = self.enterContext(patch.object(cli, "_capture_all", side_effect=self.capture_live))
+        self.close = self.enterContext(patch.object(desktop, "close_window", side_effect=self.close_live))
+        self.enterContext(patch.object(switch, "_verify_close_recipes"))
+        self.enterContext(patch("workspace_state.file_manager.verify_switch_close"))
+        self.apps = self.enterContext(patch.object(cli, "configured_apps", return_value=[]))
+        self.before = Mock()
+
+    def capture_live(self, **kwargs):
+        wanted = kwargs["native_window_ids"]
+        return recipe(*[(w["id"], w["workspace"], self.content[w["id"]])
+                        for w in self.state["windows"] if w["id"] in wanted and w["id"] in self.content])
+
+    def close_live(self, wid, **kwargs):
+        self.state["windows"] = [w for w in self.state["windows"] if w["id"] != wid]
+
+    def record(self, key, receipt):
+        self.receipts[key] = receipt
+
+    def window(self, wid, index=0, *, uri=None, app="nemo", pid=None):
+        self.state["windows"].append(native(wid, index, app=app, pid=pid))
+        if app == "nemo":
+            self.content[wid] = uri or f"file:///example/{wid}"
+
+    def park(self):
+        entry = session.prepare_park("Alpha", "token")
+        session.close_workspace(entry, before_effect=self.before, record=self.record)
+        return entry
+
+    def restore(self, snapshot, **kwargs):
+        return session.restore_workspace("Alpha", snapshot, "token", before_effect=self.before,
+                                         record=self.record, **kwargs)
+
+    def test_unknown_blocks_park_without_closing_anything(self):
+        self.window(11)
+        self.window(12, app="unknown-app")
+        with self.assertRaisesRegex(CommandError, "recovery provider"):
+            self.park()
+        self.close.assert_not_called()
+
+    def test_known_window_without_recipe_is_refused(self):
+        self.state["windows"].append(native(11))
+        with self.assertRaisesRegex(CommandError, "archive it"):
+            session.capture_workspace("Alpha")
+        self.close.assert_not_called()
+
+    def test_independent_capture_uses_one_provider_pass(self):
+        self.window(11)
+        self.window(22, 1)
+        recipes, errors = session.capture_workspaces(NAMES)
+        self.assertEqual(errors, {})
+        self.assertEqual(self.capture.call_count, 1)
+        self.assertEqual(switch._native_ids(recipes["Alpha"]), [11])
+        self.assertEqual(switch._native_ids(recipes["Beta"]), [22])
+        self.content.pop(11)
+        recipes, errors = session.capture_workspaces(NAMES)
+        self.assertEqual(set(recipes), {"Beta"})
+        self.assertIn("Alpha", errors)
+
+    def test_close_preserves_slots_and_unrelated_window_of_same_process(self):
+        self.window(11)
+        self.window(22, 1, pid=1100)
+        previous_slots = copy.deepcopy(self.state["workspaces"])
+
+        def close(wid, **kwargs):
+            self.assertEqual(self.receipts["window-1"]["state"], "requested")
+            self.assertEqual(kwargs["pid"], 1100)
+            self.close_live(wid)
+
+        self.close.side_effect = close
+        entry = self.park()
+        self.assertEqual(self.state["workspaces"], previous_slots)
+        self.assertEqual([w["id"] for w in self.state["windows"]], [22])
+        self.assertEqual(switch._native_ids(entry["snapshot"]), [11])
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_close_partial_retry_never_repeats_closed_item(self):
+        self.window(11)
+        self.window(12)
+        entry = session.prepare_park("Alpha", "token")
+
+        def close(wid, **kwargs):
+            if wid == 12:
+                raise RuntimeError("close interrupted")
+            self.close_live(wid)
+
+        self.close.side_effect = close
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+        self.close.side_effect = self.close_live
+        self.close.reset_mock()
+        session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_called_once()
+        self.assertEqual(self.close.call_args.args, (12,))
+
+    def test_new_window_or_new_epoch_never_authorizes_close(self):
+        self.window(11)
+        entry = session.prepare_park("Alpha", "token")
+        self.window(12)
+        with self.assertRaisesRegex(CommandError, "changed or newly"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.state["windows"].pop()
+        self.state["enable_epoch"] = "new"
+        with self.assertRaisesRegex(CommandError, "epoch"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+
+    def test_content_change_after_park_checkpoint_refuses_close(self):
+        self.window(11)
+        entry = session.prepare_park("Alpha", "token")
+        self.content[11] = "file:///example/changed"
+        with self.assertRaisesRegex(CommandError, "changed"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+
+    def test_restore_missing_monitor_does_not_launch(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.state["monitors"] = [{"index": 0, "identity": {"connector": "Other"}, "primary": True}]
+        with patch.object(cli, "_restore") as restore:
+            with self.assertRaisesRegex(CommandError, "display is not connected"):
+                self.restore(snapshot)
+            restore.assert_not_called()
+
+    def test_imported_recipe_gets_stable_synthetic_occurrence_and_verified_receipt(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        snapshot["file_manager"]["windows"][0].pop("_native_id")
+
+        def restore(one, args):
+            self.assertTrue(args.lifecycle)
+            self.assertEqual(args.switch_token, "token")
+            self.assertEqual(switch._native_ids(one), [-1])
+            self.assertEqual(self.receipts["window-1"]["state"], "requested")
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        with patch.object(cli, "_restore", side_effect=restore) as effect:
+            self.restore(snapshot)
+            self.assertEqual(self.receipts["window-1"]["state"], "verified")
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            effect.assert_called_once()
+
+    def test_failed_provider_attempt_is_retained_and_not_relaunched_blindly(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        with patch.object(cli, "_restore", side_effect=RuntimeError("failed provider")) as restore:
+            with self.assertRaisesRegex(RuntimeError, "failed provider"):
+                self.restore(snapshot)
+            self.assertEqual(self.receipts["window-1"]["state"], "failed")
+            with self.assertRaisesRegex(CommandError, "unresolved"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            restore.assert_called_once()
+
+    def test_existing_ambiguous_or_unmatched_windows_are_preserved(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.window(12, uri="file:///example/11")
+        self.window(13, uri="file:///example/11")
+        with patch.object(cli, "_restore") as restore:
+            with self.assertRaisesRegex(CommandError, "ambiguous"):
+                self.restore(snapshot)
+            self.content[12] = self.content[13] = "file:///example/unrelated"
+            with self.assertRaisesRegex(CommandError, "not accounted"):
+                self.restore(snapshot)
+            restore.assert_not_called()
+
+    def test_receipt_window_moved_elsewhere_is_not_recreated(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.window(21, 1, uri="file:///example/11")
+        receipt = {"window-1": {"action": "restore", "state": "verified", "epoch": "current",
+                                "witness": {"id": 21, "pid": 2100, "workspace": 0}}}
+        with patch.object(cli, "_restore") as restore:
+            with self.assertRaisesRegex(CommandError, "moved elsewhere"):
+                self.restore(snapshot, receipts=receipt)
+            restore.assert_not_called()
+
+    def test_generic_app_requires_explicit_stateless_approval(self):
+        app = social_apps.App("calculator", "Calculator", ("calc",), ("calc",), ("calc",))
+        self.apps.return_value = [app]
+        self.window(12, app="calc")
+
+        def capture_app(**kwargs):
+            captured = recipe()
+            records = {row.id: {"running": False, "mode": "stopped", "windows": []}
+                       for row in social_apps.APPS}
+            records[app.id] = {"running": True, "mode": "windowed", "windows": [
+                {"_native_id": 12, "workspace": 0, "workspace_name": "Alpha",
+                 "monitor": 0, "monitor_identity": MONITOR["identity"], "state": "normal",
+                 "geometry": FRAME, "geometry_relative": FRAME}]}
+            captured["social_apps"] = records
+            return captured
+
+        self.capture.side_effect = capture_app
+        with self.assertRaisesRegex(CommandError, "explicit stateless"):
+            session.prepare_park("Alpha", "token")
+        self.close.assert_not_called()
+        entry = session.prepare_park("Alpha", "token", close_safe_apps=["calculator"])
+        with self.assertRaisesRegex(CommandError, "explicit stateless"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+        self.window(22, 1, app="calc")
+        with self.assertRaisesRegex(CommandError, "outside"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record,
+                                    close_safe_apps=["calculator"])
+        self.close.assert_not_called()
+        self.state["windows"].pop()
+        session.close_workspace(entry, before_effect=self.before, record=self.record,
+                                close_safe_apps=["calculator"])
+        self.close.assert_called_once()
+
+    def test_verified_first_item_survives_failure_and_retry_of_second(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+
+        def effect(one, args):
+            if switch._native_ids(one) == [12]:
+                raise RuntimeError("second failed")
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaisesRegex(RuntimeError, "second failed"):
+                self.restore(snapshot)
+            self.assertEqual(self.receipts["window-1"]["state"], "verified")
+            self.assertEqual(self.receipts["window-2"]["state"], "failed")
+            self.window(22, uri="file:///example/12")
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            self.assertEqual(restore.call_count, 2)
+            self.assertEqual(self.receipts["window-2"]["state"], "verified")
+
+    def test_foreign_tmux_name_or_unreadable_identity_is_refused(self):
+        identity = {"server_pid": "111", "server_start_tick": "22", "session_id": "$1", "boot_id": "old"}
+        foreign = {**identity, "session_id": "$2"}
+        with patch("workspace_state.agent_deck.enabled", return_value=False), \
+             patch("workspace_state.restore.tmux_runtime_identity", return_value=foreign) as observed, \
+             patch("workspace_state.restore._tmux_exists", return_value=True):
+            with self.assertRaisesRegex(CommandError, "without verified ownership"):
+                session._tmux_identity({}, {"session": "example"}, [identity])
+            observed.return_value = None
+            with self.assertRaisesRegex(CommandError, "Cannot verify"):
+                session._tmux_identity({}, {"session": "example"}, [identity])
+            observed.return_value = identity
+            self.assertEqual(session._tmux_identity({}, {"session": "example"}, [identity]), identity)
+
+    def test_same_boot_new_epoch_cannot_claim_an_empty_workspace_closed(self):
+        self.window(11)
+        entry = session.prepare_park("Alpha", "token")
+        self.state["windows"].clear()
+        self.state["enable_epoch"] = "new"
+        with self.assertRaisesRegex(CommandError, "epoch"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
