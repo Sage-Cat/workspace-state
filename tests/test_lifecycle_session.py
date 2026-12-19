@@ -437,6 +437,83 @@ class LifecycleSessionTests(unittest.TestCase):
         self.assertEqual([window["id"] for window in self.state["windows"]], [12])
         self.close.assert_called_once()
 
+    def test_existing_discord_updater_cannot_be_adopted_as_saved_main_window(self):
+        self.apps.return_value = list(social_apps.APPS)
+        self.enterContext(patch.object(social_apps, "configured_apps", return_value=social_apps.APPS))
+        self.enterContext(patch.object(social_apps, "running_apps", return_value={"discord"}))
+        self.window(12, app="discord")
+        self.state["windows"][0].update(title="Discord", geometry_relative=FRAME)
+
+        def capture(**kwargs):
+            captured = recipe()
+            captured["social_apps"] = social_apps.capture_social_apps(
+                self.state, include_native_ids=True, native_window_ids=kwargs["native_window_ids"])
+            return captured
+
+        self.capture.side_effect = capture
+        saved = session.capture_workspace("Alpha")
+        self.state["windows"][0]["title"] = "Discord Updater"
+        with patch.object(cli, "_restore") as restore:
+            with self.assertRaisesRegex(CommandError, "Discord Updater"):
+                self.restore(saved)
+            restore.assert_not_called()
+        self.assertEqual(self.receipts, {})
+        self.close.assert_not_called()
+
+    def test_foreign_social_window_refusal_does_not_leave_an_uncertain_launch_receipt(self):
+        self.apps.return_value = list(social_apps.APPS)
+        self.enterContext(patch.object(social_apps, "configured_apps", return_value=social_apps.APPS))
+        self.enterContext(patch.object(social_apps, "running_apps", return_value=set()))
+        self.window(12, app="slack")
+        self.state["windows"][0].update(geometry_relative=FRAME)
+
+        def capture(**kwargs):
+            captured = recipe()
+            captured["social_apps"] = social_apps.capture_social_apps(
+                self.state, include_native_ids=True, native_window_ids=kwargs["native_window_ids"])
+            return captured
+
+        self.capture.side_effect = capture
+        saved = session.capture_workspace("Alpha")
+
+        def launch(*args):
+            self.window(23, app="slack")
+            self.state["windows"][0].update(geometry_relative=FRAME)
+            return {"social-apps": good_evidence(23)}
+
+        from workspace_state import lifecycle, lifecycle_store
+        alpha = lifecycle_store.Workspace("alpha", "Alpha", close_safe_apps=("slack",))
+        config = lifecycle_store.Configuration({"alpha": alpha}, {}, {}, enabled=True)
+        directory = self.enterContext(TemporaryDirectory())
+        store = lifecycle_store.Store(Path(directory) / "lifecycle")
+        controller = lifecycle.Controller(config, store)
+        self.enterContext(patch.object(lifecycle, "_ending", return_value=None))
+        self.enterContext(patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"))
+        self.enterContext(patch.object(lifecycle_store, "load_config", return_value=config))
+        self.state["other_windows"] = []
+        state = lifecycle_store.initial_state(alpha)
+        state.update(observed="active", observation={"boot_id": "fixture-boot", "epoch": "current"})
+        store.publish(alpha, state, saved)
+        parked = controller.set("alpha", "parked")
+        self.window(22, 1, app="slack")
+        self.state["windows"][0].update(geometry_relative=FRAME)
+        with patch.object(cli, "_restore", side_effect=launch) as restore, \
+                patch.object(social_apps, "desktop_id", return_value="slack"):
+            with self.assertRaisesRegex(CommandError, "no independent launch"):
+                controller.set("alpha", "active")
+            failed = store.read(alpha)
+            self.assertEqual(failed["phase"], "opening")
+            self.assertFalse(any(r["action"] == "restore" for r in failed["receipts"].values()))
+            restore.assert_not_called()
+            rolled_back = controller.set("alpha", "parked")
+            self.assertEqual(rolled_back["observed"], "parked")
+            self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+            self.state["windows"].clear()
+            restored = controller.set("alpha", "active")
+            restore.assert_called_once()
+        self.assertEqual(restored["observed"], "active")
+        self.assertEqual([w["id"] for w in self.state["windows"]], [23])
+
     def test_verified_first_item_survives_failure_and_retry_of_second(self):
         snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
 

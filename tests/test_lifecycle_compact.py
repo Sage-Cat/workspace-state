@@ -305,6 +305,34 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.session.restore_workspace.call_args.args[2], parked["transition"]["token"])
         self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
 
+    def test_opening_rollback_refuses_original_witnesses_after_same_boot_epoch_change(self):
+        parked = self.controller.set("beta", "parked")
+        self.insert.side_effect = CommandError("synthetic insertion refusal")
+        with self.assertRaisesRegex(CommandError, "synthetic insertion refusal"):
+            self.controller.set("beta", "active")
+        before = self.store.read(self.workspaces["beta"])
+        self.topology["enable_epoch"] = "new-epoch"
+        with self.assertRaisesRegex(StateError, "different compositor epoch in this boot"):
+            self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        self.assertNotIn("Beta", self.names())
+        self.session.restore_workspace.assert_not_called()
+        original_boot = before["transition"]["boot_id"]
+        before["transition"]["boot_id"] = ""
+        before = self.store.write(self.workspaces["beta"], before)
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            with self.assertRaisesRegex(StateError, "no verified boot"):
+                self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        before["transition"]["boot_id"] = original_boot
+        self.store.write(self.workspaces["beta"], before)
+        # A definitive later boot cannot contain those original native IDs.
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            rolled_back = self.controller.set("beta", "parked")
+        self.assertEqual(rolled_back["observed"], "parked")
+        self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+        self.assertEqual(rolled_back["transition"], parked["transition"])
+
     def test_empty_opening_with_no_provider_effect_can_roll_back_and_retry(self):
         parked = self.controller.set("beta", "parked")
         self.session.restore_workspace.side_effect = CommandError("provider preflight failed before effects")
@@ -373,6 +401,49 @@ class CompactLifecycleTests(TestCase):
                 with self.assertRaisesRegex(StateError, "Previous restore attempt is unresolved"):
                     self.controller.set("beta", "active")
                 self.assertEqual(self.session.restore_workspace.call_args.kwargs["receipts"], before["receipts"])
+
+        before = self.store.read(self.workspaces["beta"])
+        before["receipts"]["window-20"].pop("boot_id")
+        before = self.store.write(self.workspaces["beta"], before)
+        self.topology["enable_epoch"] = "new-epoch"
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            with self.assertRaisesRegex(StateError, "unresolved effect receipts"):
+                self.controller.set("beta", "parked")
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+
+    def test_empty_opening_can_retire_definitively_old_boot_effects(self):
+        self.topology["windows"].extend([native(21, 1), native(22, 1)])
+        self.controller.checkpoint()
+        parked = self.controller.set("beta", "parked")
+
+        def interrupted(name, snapshot, token, *, before_effect, record, **kwargs):
+            before_effect()
+            for wid, receipt_state in ((20, "verified"), (21, "failed"), (22, "requested")):
+                receipt = {"action": "restore", "state": receipt_state,
+                           "boot_id": "fixture-boot", "epoch": "current"}
+                if receipt_state == "verified":
+                    receipt["witness"] = {"id": 40, "pid": 1040, "workspace": 1}
+                record(f"window-{wid}", receipt)
+            raise CommandError("opening interrupted")
+
+        self.session.restore_workspace.side_effect = interrupted
+        with self.assertRaisesRegex(CommandError, "opening interrupted"):
+            self.controller.set("beta", "active")
+        self.topology["enable_epoch"] = "new-epoch"
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            # A reused numeric ID in the later boot belongs to a different
+            # native window. It must remain untouched in its own workspace.
+            self.topology["windows"].append(native(40, 0))
+            rolled_back = self.controller.set("beta", "parked")
+            self.assertEqual(rolled_back["checkpoint"], parked["checkpoint"])
+            self.assertNotEqual(rolled_back["transition"]["token"], parked["transition"]["token"])
+            self.assertFalse(rolled_back["receipts"])
+            self.assertNotIn("Beta", self.names())
+            self.session.restore_workspace.side_effect = self.restore_workspace
+            self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+            self.assertEqual(self.session.restore_workspace.call_args.args[2], rolled_back["transition"]["token"])
+            self.assertEqual([window["id"] for window in self.windows("Beta")], [20, 21, 22])
+            self.assertEqual([window["id"] for window in self.windows("Alpha")], [40])
 
     def test_empty_opening_cannot_roll_back_verified_window_moved_elsewhere(self):
         self.controller.set("beta", "parked")
@@ -449,6 +520,38 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.names(), ["Alpha", "Gamma"])
         self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
 
+    def test_disjoint_profile_keeps_original_when_incoming_restores_fail_after_insertion(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+        before = self.store.read(self.workspaces["beta"])
+        self.session.reset_mock()
+        self.remove.reset_mock()
+        self.session.restore_workspace.side_effect = CommandError("incoming restore failed")
+        outcomes = self.controller.profile("focus")
+        self.assertEqual([outcomes[key]["state"] for key in ("alpha", "gamma", "beta")], ["failed"] * 3)
+        self.assertIn("no incoming profile workspace is verified and visible", outcomes["beta"]["detail"])
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([w["id"] for w in self.windows("Beta")], [20])
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        self.session.close_workspace.assert_not_called()
+        self.remove.assert_not_called()
+
+    def test_disjoint_profile_can_park_original_after_one_incoming_workspace_is_verified(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+
+        def restore(name, *args, **kwargs):
+            if name == "Gamma":
+                raise CommandError("incoming restore failed")
+            return self.restore_workspace(name, *args, **kwargs)
+
+        self.session.restore_workspace.side_effect = restore
+        outcomes = self.controller.profile("focus")
+        self.assertEqual(outcomes["alpha"]["state"], "verified")
+        self.assertEqual(outcomes["gamma"]["state"], "failed")
+        self.assertEqual(outcomes["beta"]["state"], "verified")
+        self.assertEqual(self.names(), ["Alpha", "Gamma"])
+
     def test_failed_window_close_keeps_the_native_slot_and_does_not_remove_it(self):
         self.session.close_workspace.side_effect = CommandError("synthetic unsaved document")
         with self.assertRaises(CommandError):
@@ -491,10 +594,107 @@ class CompactLifecycleTests(TestCase):
         # falsely suggest that this saved application needs launching again.
         self.topology["workspaces"].pop(2)
         next(window for window in self.topology["windows"] if window["id"] == 30)["workspace"] = 0
-        with self.assertRaises(CommandError):
+        with self.assertRaisesRegex(StateError, "checkpoint window is still present elsewhere"):
             self.controller.reconcile("gamma")
         self.assertEqual(self.names(), ["Alpha", "Beta"])
         self.assertEqual([window["id"] for window in self.windows("Alpha")], [30])
         self.assertEqual(self.store.read(gamma), before)
         self.insert.assert_not_called()
         self.session.restore_workspace.assert_not_called()
+
+    def test_explicit_reconcile_reinserts_missing_slot_when_every_checkpoint_witness_is_absent(self):
+        before = self.store.read(self.workspaces["gamma"])
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        with self.assertRaisesRegex(StateError, "unexpectedly disappeared"):
+            self.controller.set("gamma", "active")
+        self.assertEqual(self.store.read(self.workspaces["gamma"]), before)
+        self.assertEqual(self.controller.reconcile("gamma")["observed"], "active")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+        self.insert.assert_called_once_with(2, "Gamma", "current")
+        self.session.restore_workspace.assert_called_once()
+
+    def test_missing_slot_reconcile_requires_current_complete_witnesses_and_inventory(self):
+        gamma = self.workspaces["gamma"]
+        before = self.store.read(gamma)
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        changed = self.store.write(gamma, {**before, "checkpoint_observation": {"boot_id": "fixture-boot", "epoch": "old"}})
+        with self.assertRaisesRegex(StateError, "no current-session idle checkpoint"):
+            self.controller.reconcile("gamma")
+        changed = self.store.write(gamma, {**changed, "checkpoint_observation": before["checkpoint_observation"],
+                                         "checkpoint_windows": {}})
+        with self.assertRaisesRegex(StateError, "incomplete native checkpoint witnesses"):
+            self.controller.reconcile("gamma")
+        self.store.write(gamma, {**changed, "checkpoint_windows": before["checkpoint_windows"]})
+        self.topology.pop("other_windows")
+        with self.assertRaisesRegex(StateError, "full native inventory is unavailable"):
+            self.controller.reconcile("gamma")
+        self.topology["other_windows"] = [native(30, 0)]
+        with self.assertRaisesRegex(StateError, "checkpoint window is still present elsewhere"):
+            self.controller.reconcile("gamma")
+        self.insert.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_missing_slot_reconcile_uses_verified_restore_witnesses_when_recipe_ids_are_historical(self):
+        gamma = self.workspaces["gamma"]
+        self.controller.set("gamma", "parked")
+
+        native_ids = iter((40, 41))
+
+        def restore_with_new_id(name, snapshot, token, *, before_effect, record, **kwargs):
+            before_effect()
+            window = native(next(native_ids), self.names().index(name))
+            self.topology["windows"].append(window)
+            record("window-30", {"action": "restore", "state": "verified",
+                                 "boot_id": "fixture-boot", "epoch": "current",
+                                 "witness": {key: window[key] for key in ("id", "pid", "workspace")}})
+
+        self.session.restore_workspace.side_effect = restore_with_new_id
+        restored = self.controller.set("gamma", "active")
+        self.assertEqual(list(restored["checkpoint_windows"]), ["40"])
+        self.assertEqual(self.store.recipe(gamma, restored)["file_manager"]["windows"][0]["_native_id"], 30)
+        self.topology["workspaces"].pop(2)
+        window = next(window for window in self.topology["windows"] if window["id"] == 40)
+        window["workspace"] = 0
+        with self.assertRaisesRegex(StateError, "checkpoint window is still present elsewhere"):
+            self.controller.reconcile("gamma")
+        self.topology["windows"].remove(window)
+        self.assertEqual(self.controller.reconcile("gamma")["observed"], "active")
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [41])
+
+    def test_missing_slot_reconcile_keeps_absence_guard_if_window_reappears_after_insertion(self):
+        gamma = self.workspaces["gamma"]
+        self.topology["workspaces"].pop(2)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+
+        def insert(index, name, epoch):
+            receipt = self.insert_slot(index, name, epoch)
+            self.topology["windows"].append(native(30, 0))
+            return receipt
+
+        self.insert.side_effect = insert
+        with self.assertRaisesRegex(StateError, "checkpoint window reappeared"):
+            self.controller.reconcile("gamma")
+        after = self.store.read(gamma)
+        self.assertEqual(after["phase"], "opening")
+        self.assertTrue(after["transition"]["missing_slot_reconcile"])
+        self.assertEqual(self.windows("Gamma"), [])
+        self.assertEqual([window["id"] for window in self.windows("Alpha")], [30])
+        with self.assertRaisesRegex(StateError, "checkpoint window is still present elsewhere"):
+            self.controller.set("gamma", "active")
+        with self.assertRaisesRegex(StateError, "checkpoint window is still present elsewhere"):
+            self.controller.set("gamma", "parked")
+        self.assertEqual(self.store.read(gamma), after)
+        self.session.restore_workspace.assert_called_once()
+        # Once the native witness is genuinely absent, the same interrupted
+        # operation can verify and restore the space without another insertion.
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        self.assertEqual(self.controller.set("gamma", "active")["observed"], "active")
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+        self.insert.assert_called_once()
+
+    def test_compact_list_report_exposes_boolean_mode(self):
+        self.assertIs(self.controller.list()["compact_workspaces"], True)

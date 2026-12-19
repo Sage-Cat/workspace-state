@@ -12,7 +12,7 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import cli, login_status, providers, social_apps as social, storage, util
+from workspace_state import cli, discord_tray, login_status, providers, social_apps as social, storage, util
 from workspace_state.util import CommandError
 
 REAL_RUNNING_APPS = social.running_apps
@@ -49,12 +49,15 @@ class SocialAppTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(redirect_stdout(io.StringIO()))
-        self.shell = {"available": True, "active_workspace": 0, "capabilities": ["staged_placement_handoff"],
+        self.shell = {"available": True, "active_workspace": 0, "enable_epoch": "fixture",
+                      "other_windows": [], "capabilities": ["staged_placement_handoff"],
                       "workspaces": [{"index": 1, "name": "Work"}],
                       "monitors": [{"index": 2}], "windows": []}
         self.stack.enter_context(patch.object(social, "capture_shell", side_effect=lambda **_kwargs: self.shell))
         self.running = self.stack.enter_context(patch.object(social, "running_apps", return_value=set()))
         self.launch = self.stack.enter_context(patch.object(social, "launch_graphical_service"))
+        # The test process must never invoke the host's real tray menu.
+        self.tray = self.stack.enter_context(patch.object(discord_tray, "show_window", return_value=False))
         self.desktop = self.stack.enter_context(patch.object(social, "desktop_id", return_value="slack_slack"))
         self.expect = self.stack.enter_context(patch.object(social, "expect_window", return_value="token"))
         # The host's own snap launchers must never decide a test's outcome.
@@ -151,6 +154,50 @@ class SocialAppTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.assertTrue(all(item["workspace"] == 4 for item in windows))
 
+    def test_scoped_hidden_discord_opens_existing_tray_window_once(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        main = dict(visible("discord", 20), workspace=0, title="Discord")
+
+        def show(*, deadline, before_effect):
+            self.assertTrue(before_effect(main["pid"]))
+            self.shell["windows"].append(main)
+            return True
+
+        def move(window_id, target):
+            self.assertEqual(window_id, 20)
+            main.update(target)
+            return {"status": "verified"}
+
+        self.tray.side_effect = show
+        with patch.object(social, "workspace_launch_matches", return_value=True), \
+                patch.object(social, "move_window_result", side_effect=move) as moved:
+            result = social.restore_social_apps(saved, timeout=8, workspace="Work", workspace_switch=True)
+        self.assertEqual([item.native_window_id for item in result.results], [20])
+        self.tray.assert_called_once()
+        self.launch.assert_called_once()
+        moved.assert_called_once()
+
+    def test_scoped_tray_request_without_window_is_not_repeated(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        self.tray.return_value = True
+        with patch.object(social, "move_window_result") as moved:
+            with self.assertRaisesRegex(social.ProviderRestoreError, "no matching window"):
+                social.restore_social_apps(saved, timeout=4, workspace="Work", workspace_switch=True)
+        self.tray.assert_called_once()
+        self.launch.assert_called_once()
+        moved.assert_not_called()
+
+    def test_scoped_tray_action_requires_complete_native_inventory(self):
+        saved = records()
+        saved["discord"] = {"running": True, "mode": "windowed", "windows": [placement()]}
+        del self.shell["other_windows"]
+        with self.assertRaisesRegex(social.ProviderRestoreError, "no matching window"):
+            social.restore_social_apps(saved, timeout=2, workspace="Work", workspace_switch=True)
+        self.tray.assert_not_called()
+        self.launch.assert_called_once()
+
     def test_scoped_fresh_capture_ambiguity_prevents_move_until_resolved(self):
         main = dict(visible("discord", 20), workspace=4, title="Discord")
         updater = dict(visible("discord", 19), workspace=4, title="Discord Updater")
@@ -240,6 +287,15 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual(restored, 20)
         moved.assert_called_once()
         self.assertTrue(all(w["workspace"] == 4 for w in (excluded, foreign, rejected)))
+
+    def test_scoped_fresh_capture_rejects_changed_pid_for_same_window_id(self):
+        app = social.APP_BY_ID["discord"]
+        self.shell["windows"] = [dict(visible("discord", 20), workspace=4, pid=201)]
+        with patch.object(social, "move_window_result") as moved:
+            self.assertFalse(social._place_social_window(app, 20, placement(), 0,
+                             deadline=3, scoped=True, expected_pid=200,
+                             eligible_windows=lambda shell: social.matching_windows(app, shell)))
+        moved.assert_not_called()
 
     def test_scoped_sole_discord_updater_cannot_settle_as_main(self):
         for no_place in (False, True):
@@ -430,6 +486,24 @@ class SocialAppTests(unittest.TestCase):
             provider.capture(self.shell, {"include_native_ids": True}, {})
         with self.assertRaisesRegex(ValueError, "Invalid social app window geometry: discord"):
             provider.capture(self.shell, {"include_native_ids": True}, {"native_window_ids": frozenset({13})})
+
+    def test_scoped_capture_refuses_in_scope_discord_updater_without_omitting_foreign_inventory(self):
+        self.shell["workspaces"].append({"index": 4, "name": "Neighbor"})
+        main = dict(visible("discord", 20), title="Discord")
+        updater = dict(visible("discord", 19), title="Discord Updater", workspace=4)
+        self.shell["windows"] = [main, updater]
+        original = copy.deepcopy(self.shell["windows"])
+        captured = social.capture_social_apps(self.shell, include_native_ids=True,
+                                              native_window_ids=frozenset({20}))["discord"]
+        self.assertEqual([item["_native_id"] for item in captured["windows"]], [20])
+        self.assertEqual(captured["_native_window_count"], 2)
+        for selected in (frozenset({19}), frozenset({19, 20})):
+            with self.subTest(selected=selected), self.assertRaisesRegex(CommandError, "Discord Updater"):
+                social.capture_social_apps(self.shell, include_native_ids=True, native_window_ids=selected)
+        legacy = social.capture_social_apps(self.shell, include_native_ids=True)["discord"]
+        self.assertEqual([item["_native_id"] for item in legacy["windows"]], [19, 20])
+        self.assertEqual(legacy["_native_window_count"], 2)
+        self.assertEqual(self.shell["windows"], original)
 
     def test_process_probe_uses_executable_not_bot_name_or_arguments(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -257,7 +257,8 @@ def setup_workspace_fixture(root: Path) -> None:
                 'phase': 'idle', 'detail': '', 'windows': 0, 'runtime': [],
                 'checkpoint': True, **overrides}
 
-    state = {'version': 1, 'enabled': True, 'busy': False, 'profiles': ['professional', 'gaming'],
+    state = {'version': 1, 'enabled': True, 'busy': False, 'compact_workspaces': True,
+             'profiles': ['professional', 'gaming'],
              'workspaces': [row('alpha', 'Alpha', 'active', windows=1,
                                runtime=[{'id': 'worker', 'state': 'running', 'measured': {'populated': True}}]),
                             row('bravo', 'Bravo', 'background'),
@@ -422,7 +423,11 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     until(lambda state: slider(state, 'alpha')['dragging'])
     control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
     until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == 1)
-    control('workspace-slider-close-during-drag')
+    cancelled = control('workspace-slider-close-during-drag')
+    expected_cancel = {'dragging': False, 'grab': False, 'value': 0, 'touched': [], 'desired': 'active'}
+    assert cancelled == expected_cancel, cancelled
+    released_drag = control('workspace-slider-release-after-close')
+    assert released_drag == expected_cancel, released_drag
     until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
     assert commands() == ledger_before_drag
     control('workspace-manage')

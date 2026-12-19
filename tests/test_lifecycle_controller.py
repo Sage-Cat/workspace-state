@@ -409,6 +409,7 @@ class LegacyFenceTests(TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(["lifecycle", "list", "--json"]), 0)
         self.assertFalse(json.loads(output.getvalue())["enabled"])
+        self.assertIs(json.loads(output.getvalue())["compact_workspaces"], False)
 
     def test_missing_configuration_with_retained_intent_fences_legacy_and_ui(self):
         with TemporaryDirectory() as directory:

@@ -257,11 +257,22 @@ export function hudControl(requestJson) {
             throw new Error('Native slider is unavailable');
         slider.get_accessible().emit('set-current-value', request.value);
     } else if (request.action === 'workspace-slider-close-during-drag') {
-        const manage = instance._workspaceSwitches._manage;
-        if (!manage?.controls.some(row => row.dragging))
+        const menu = instance._workspaceSwitches;
+        const control = menu._manage?.controls.find(row => row.dragging);
+        if (!control)
             throw new Error('No native slider drag to cancel');
-        manage.dialog.close();
+        menu._hideManage();
+        fixture.cancelledSlider = control;
+        return JSON.stringify({dragging: control.dragging, grab: Boolean(control.slider._grab),
+            value: control.slider.value, touched: [...menu._touched], desired: menu._desired.get(control.workspace.id)});
+    } else if (request.action === 'workspace-slider-release-after-close') {
+        const menu = instance._workspaceSwitches;
+        const control = fixture.cancelledSlider;
+        if (!control)
+            throw new Error('No cancelled slider to observe');
         fixture.pointer.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+        return JSON.stringify({dragging: control.dragging, grab: Boolean(control.slider._grab),
+            value: control.slider.value, touched: [...menu._touched], desired: menu._desired.get(control.workspace.id)});
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);
