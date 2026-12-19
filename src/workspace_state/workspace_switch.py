@@ -239,18 +239,22 @@ def _identity_ids(window: dict) -> set[str]:
     return values
 
 
-def _provider_identity(window: dict) -> bool:
+def _provider_identity(window: dict, *, lifecycle: bool = False) -> bool:
     """Alacritty, Chrome, VS Code or Nemo, by the identity their providers match."""
     from .browser import _chrome_shell_windows
     from .file_manager import matching_windows as nemo_windows
     from .vscode import matching_windows as code_windows
     target = {"windows": [window]}
+    if lifecycle:
+        from . import lifecycle_kitty
+        if lifecycle_kitty.matches(window):
+            return True
     return ("alacritty" in _identity_ids(window) or bool(_chrome_shell_windows([], target))
             or bool(nemo_windows(target)) or bool(code_windows(target)))
 
 
-def _known_identity(cli, apps, window: dict) -> bool:
-    return _provider_identity(window) or any(cli.matching_social_windows(app, {"windows": [window]}) for app in apps)
+def _known_identity(cli, apps, window: dict, *, lifecycle: bool = False) -> bool:
+    return _provider_identity(window, lifecycle=lifecycle) or any(cli.matching_social_windows(app, {"windows": [window]}) for app in apps)
 
 
 def _family_root(everything: dict[int, dict], wid: int) -> int:
@@ -325,7 +329,7 @@ def _stray_family_problems(shell: dict, slot: dict, unknown: dict, baseline: fro
 
 
 def _classify(cli, shell: dict, slot: dict,
-              baseline: frozenset | None = None) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
+              baseline: frozenset | None = None, *, lifecycle: bool = False) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
     """Split a workspace's windows into known (archived, restored) and unknown
     (closed without a recipe), with every reason Off cannot go on.
 
@@ -371,11 +375,11 @@ def _classify(cli, shell: dict, slot: dict,
             problems.append(f"{name}: {_describe(window)} has no valid process ID")
             continue
         # An X11 window is never archived, whatever configured app it shows.
-        recognized = _provider_identity(window) or (not _x11(window) and _known_identity(cli, apps, window))
+        recognized = _provider_identity(window, lifecycle=lifecycle) or (not _x11(window) and _known_identity(cli, apps, window, lifecycle=lifecycle))
         if blocker == "transient":
             transient[wid] = (window, recognized)
         elif _x11(window):
-            if _provider_identity(window):
+            if _provider_identity(window, lifecycle=lifecycle):
                 # A built-in provider never archives an X11 window; it must not
                 # be closed in silence either.
                 problems.append(f"{name}: {_describe(window)} {CLOSE_BLOCKERS['unsupported_client']}")
@@ -458,7 +462,7 @@ def _records(snapshot: dict):
     from .browser import browser_windows
     yield from _terminal_records(snapshot)
     yield from (window for _, window in browser_windows(_browser_state(snapshot)))
-    for key in ("file_manager", "vscode"):
+    for key in ("file_manager", "vscode", "kitty_dashboards"):
         yield from (snapshot.get(key) or {}).get("windows", [])
     for record in (snapshot.get("social_apps") or {}).values():
         yield from record.get("windows", [])
@@ -509,7 +513,7 @@ def _project(snapshot: dict, select, *, include_detached: bool) -> dict:
         if changed:
             chrome = {key: value for key, value in chrome.items() if key != "latest_observation"}
             _set_browser_state(result, {**chrome, "profiles": profiles})
-    for key in ("file_manager", "vscode"):
+    for key in ("file_manager", "vscode", "kitty_dashboards"):
         if key in result:
             result[key]["windows"] = [item for item in result[key]["windows"]
                                      if select(item, item.get("placement"))]
@@ -1158,6 +1162,9 @@ def _window_recipes(snapshot: dict):
 
     for item in snapshot["terminals"]:
         yield item, ("terminal", item["session"]), item["placement"]
+    for item in (snapshot.get("kitty_dashboards") or {}).get("windows", []):
+        recipe = item["dashboard"]
+        yield item, ("kitty-dashboard", recipe["profile"], recipe["group"]), item["placement"]
     for profile, item in browser_windows(_browser_state(snapshot)):
         active = tuple(index for index, tab in enumerate(item["tabs"]) if tab.get("active"))
         yield item, ("chrome", profile["profile"], window_signature(item), active), browser_window_placement(item)

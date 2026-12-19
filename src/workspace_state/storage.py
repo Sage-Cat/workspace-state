@@ -174,6 +174,10 @@ def validate(snapshot: dict[str, Any]) -> None:
     if unknown:
         raise ValueError("terminal records reference missing tmux sessions: " + ", ".join(unknown))
 
+    if "kitty_dashboards" in snapshot:
+        from .lifecycle_kitty import validate as validate_kitty_dashboards
+        validate_kitty_dashboards(snapshot["kitty_dashboards"])
+
     browsers = snapshot.get("browsers")
     chrome = snapshot.get("chrome")
     if browsers is not None:

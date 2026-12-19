@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from workspace_state import lifecycle_kitty as kitty, lifecycle_session as session, storage, workspace_switch as switch
+from workspace_state.capture import _ProcessIdentity
+from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderItemResult
+from workspace_state.util import CommandError
+from test_lifecycle_session import native, shell, FRAME, MONITOR
+
+SCOPE = {"profile": "example", "group": "project/example"}
+KITTY = Path("/opt/example/kitty")
+DECK = Path("/opt/example/agent-deck")
+PLACEMENT = {"workspace": 0, "workspace_name": "Alpha", "monitor": 0,
+             "monitor_identity": MONITOR["identity"], "state": "normal",
+             "geometry": FRAME, "geometry_relative": FRAME}
+
+
+def window(wid=1, *, pid=100, space=0):
+    return {**native(wid, space, pid=pid, app="kitty"), "client_type": "wayland"}
+
+
+def desktop(*windows):
+    return {**shell(*windows), "other_windows": []}
+
+
+def dashboard_record(*items):
+    return {"provider": "kitty-dashboard", "version": 1, "windows": list(items)}
+
+
+def item(wid=1, *, scope=None):
+    return {"_native_id": wid, "dashboard": scope or SCOPE, "placement": dict(PLACEMENT)}
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.children = {100: [101, 103], 101: [102], 102: [104]}
+        self.identities = {
+            100: _ProcessIdentity(1, 100, 100, 100, 0, -1, "/dev/null"),
+            101: _ProcessIdentity(100, 101, 101, 101, 1, 102, "/dev/pts/1"),
+            102: _ProcessIdentity(101, 102, 102, 101, 1, 102, "/dev/pts/1"),
+            103: _ProcessIdentity(100, 103, 100, 100, 0, -1, "pipe"),
+            104: _ProcessIdentity(102, 104, 104, 104, 2, 104, "/dev/pts/2"),
+        }
+        self.images = {100: KITTY, 101: Path("/usr/bin/zsh"), 102: DECK, 103: KITTY.with_name("kitten"), 104: Path("/usr/bin/tmux")}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        (self.proc / "104").mkdir()
+        (self.proc / "104/comm").write_text("tmux: client\n")
+        self.enterContext(patch.object(kitty, "_binaries", return_value=(KITTY, DECK)))
+        self.enterContext(patch.object(kitty, "_configuration", return_value={}))
+        self.tree = self.enterContext(patch.object(kitty, "_children_map", side_effect=lambda _: self.children))
+        self.enterContext(patch.object(kitty, "_process_identity", side_effect=lambda pid, _: self.identities.get(pid)))
+        self.enterContext(patch.object(kitty, "_same_image", side_effect=lambda pid, image, _: self.images.get(pid) == image))
+        self.enterContext(patch.object(kitty, "_pane_process_chain", return_value={}))
+        self.scope = self.enterContext(patch.object(kitty, "_dashboard_scope", return_value=SCOPE))
+
+    def capture(self, *windows):
+        state = desktop(*windows)
+        return kitty.capture(state, {row["id"]: row for row in windows}, proc_root=self.proc)
+
+    def test_exact_dashboard_is_captured(self):
+        self.state = window()
+        self.state["geometry_relative"] = FRAME
+        result, errors = self.capture(self.state)
+        self.assertEqual(errors, {})
+        self.assertEqual(result["windows"], [item()])
+        self.scope.assert_called_once_with(102, DECK, self.proc)
+
+    def test_shared_pid_or_unknown_pane_is_not_captured(self):
+        first, second = window(), window(2, pid=100, space=1)
+        first["geometry_relative"] = second["geometry_relative"] = FRAME
+        record, errors = self.capture(first, second)
+        self.assertEqual(record["windows"], [])
+        self.assertEqual(set(errors), {1, 2})
+        self.children[100].append(105)
+        self.identities[105] = _ProcessIdentity(100, 105, 105, 105, 5, 105, "/dev/pts/5")
+        self.images[105] = Path("/usr/bin/zsh")
+        record, errors = self.capture(first)
+        self.assertEqual(record["windows"], [])
+        self.assertIn("another pane", errors[1])
+
+    def test_process_changes_are_not_validated_as_a_complete_capture(self):
+        self.state = window()
+        self.state["geometry_relative"] = FRAME
+        self.tree.side_effect = [self.children, {**self.children, 101: [102, 105]}]
+        record, errors = self.capture(self.state)
+        self.assertEqual(record["windows"], [])
+        self.assertIn("changed", errors[1])
+
+    def test_background_dashboard_is_not_a_foreground_pane(self):
+        self.identities[102] = _ProcessIdentity(101, 102, 102, 101, 1, 101, "/dev/pts/1")
+        state = window()
+        state["geometry_relative"] = FRAME
+        record, errors = self.capture(state)
+        self.assertEqual(record["windows"], [])
+        self.assertIn("foreground", errors[1])
+
+class RecipeTests(unittest.TestCase):
+    def test_scope_requires_exact_executable_and_open_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "agent-deck"
+            binary.write_text("binary fixture")
+            alias = root / "current"
+            alias.symlink_to(binary)
+            process = root / "102"
+            process.mkdir()
+            (process / "exe").symlink_to(binary)
+            (process / "cmdline").write_bytes(b"\0".join([bytes(alias), b"-g", b"project/example", b"-p", b"example", b""]))
+            with patch.object(kitty.agent_deck, "_opened_profile", return_value="example"):
+                self.assertEqual(kitty._dashboard_scope(102, binary, root), SCOPE)
+            with patch.object(kitty.agent_deck, "_opened_profile", return_value="different"):
+                with self.assertRaisesRegex(CommandError, "scoped"):
+                    kitty._dashboard_scope(102, binary, root)
+
+    def test_recipe_has_no_replayable_command_and_rejects_duplicate_scope(self):
+        valid = dashboard_record(item())
+        kitty.validate(valid)
+        with self.assertRaises(ValueError):
+            kitty.validate(dashboard_record({**item(), "argv": ["a command"]}))
+        with self.assertRaises(ValueError):
+            kitty.validate(dashboard_record(item(), item(2)))
+
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.state = desktop()
+        self.enterContext(patch.object(kitty, "_configuration", return_value={}))
+        self.enterContext(patch.object(kitty, "_binaries", return_value=(KITTY, DECK)))
+        self.verify_scope = self.enterContext(patch.object(kitty, "_verify_scope"))
+        self.capture = self.enterContext(patch.object(kitty, "capture", return_value=(dashboard_record(), {})))
+        self.launch = self.enterContext(patch.object(kitty, "launch_graphical_service"))
+        self.capture_shell = self.enterContext(patch.object(kitty.desktop, "capture_shell", return_value=self.state))
+        self.enterContext(patch.object(kitty.desktop, "resolve_placement_target", return_value=PLACEMENT))
+        self.place = self.enterContext(patch.object(kitty.desktop, "move_window_result", return_value={"status": "verified", "placed": True}))
+        self.token = self.enterContext(patch.object(kitty, "workspace_launch_matches", return_value=True))
+        self.before = Mock()
+
+    def test_existing_dashboard_or_unknown_kitty_blocks_new_launch(self):
+        self.capture.return_value = (dashboard_record(item()), {})
+        with self.assertRaisesRegex(CommandError, "already open"):
+            kitty.restore(item(), self.state, before_effect=self.before)
+        self.capture.return_value = (dashboard_record(), {2: "unknown"})
+        with self.assertRaisesRegex(CommandError, "rule out"):
+            kitty.restore(item(), self.state, before_effect=self.before)
+        self.launch.assert_not_called()
+
+    def test_launch_scope_is_rechecked_after_group_verification(self):
+        self.capture.side_effect = [(dashboard_record(), {}), (dashboard_record(item()), {})]
+        with self.assertRaisesRegex(CommandError, "already open"):
+            kitty.restore(item(), self.state, before_effect=self.before)
+        self.launch.assert_not_called()
+
+    def test_launch_uses_no_native_logout_restore_or_agent_task_replay(self):
+        launched = window(10)
+        self.capture_shell.side_effect = [desktop(), desktop(launched), desktop(launched)]
+        self.capture.side_effect = [(dashboard_record(), {}), (dashboard_record(), {}),
+                                    (dashboard_record(item(10)), {}), (dashboard_record(item(10)), {})]
+        result = kitty.restore(item(), self.state, before_effect=self.before)
+        self.assertTrue(result.success)
+        self.assertEqual(result.native_window_id, 10)
+        args = self.launch.call_args.args[0]
+        self.assertEqual(args[args.index(str(KITTY)):], [str(KITTY), "--session", "none", "-o", "restore_session_after_logout=no",
+                                                       "--", str(DECK), "-p", SCOPE["profile"], "-g", SCOPE["group"]])
+        self.assertEqual(self.place.call_args.args[0], 10)
+        self.assertEqual(self.token.call_args.args[1], self.launch.call_args.kwargs["workspace_launch"])
+        self.assertEqual(self.before.call_count, 2)
+
+    def test_wrong_native_token_is_never_placed(self):
+        self.capture_shell.return_value = desktop(window(10))
+        self.token.return_value = False
+        with self.assertRaisesRegex(CommandError, "acknowledge"):
+            kitty.restore(item(), self.state, before_effect=self.before, timeout=.01)
+        self.place.assert_not_called()
+
+
+class LifecycleKittyTests(unittest.TestCase):
+    def setUp(self):
+        self.state = desktop(window())
+        self.enterContext(patch.object(session.desktop, "capture_shell", side_effect=lambda **_: copy.deepcopy(self.state)))
+        self.enterContext(patch.object(session.cli, "configured_apps", return_value=[]))
+        self.recipes = self.enterContext(patch.object(kitty, "capture", side_effect=self.capture))
+        self.close = self.enterContext(patch.object(session.desktop, "close_window"))
+        self.before = Mock()
+        self.receipts = {}
+
+    def capture(self, shell, windows):
+        return dashboard_record(*(item(wid) for wid in windows)), {}
+
+    def record(self, key, receipt):
+        self.receipts[key] = receipt
+
+    def test_archived_dashboard_requires_manual_close_and_retry_verifies_absence(self):
+        entry = session.prepare_park("Alpha", "token")
+        storage.validate(entry["snapshot"])
+        self.assertEqual(switch._native_ids(entry["snapshot"]), [1])
+        with self.assertRaisesRegex(CommandError, "manually"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.close.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["state"], "failed")
+        self.state["windows"] = []
+        session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+        self.assertEqual(switch._native_ids(entry["snapshot"]), [1])
+        self.close.assert_not_called()
+
+    def test_restore_routes_to_dashboard_provider_and_reuses_exact_live_occurrence(self):
+        snapshot = session.capture_workspace("Alpha")
+        self.state["windows"] = []
+        phase = PhaseEvidence(EvidenceState.VERIFIED)
+        def restored(saved, shell, **kwargs):
+            self.state["windows"] = [window(9)]
+            return ProviderItemResult("kitty-dashboard", saved["_lifecycle_id"], phase, phase, phase,
+                                      created=True, native_window_id=9)
+        with patch.object(kitty, "restore", side_effect=restored) as restore:
+            session.restore_workspace("Alpha", snapshot, "token", before_effect=self.before, record=self.record)
+            session.restore_workspace("Alpha", snapshot, "token", before_effect=self.before, record=self.record, receipts=self.receipts)
+            restore.assert_called_once()
+        self.close.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["witness"]["id"], 9)
