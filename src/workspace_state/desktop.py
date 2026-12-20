@@ -564,7 +564,11 @@ def repair_normal_placement(window_id: int, target: dict[str, Any], deadline: fl
             or window.get("workspace") != failed_window.get("workspace")):
         raise CommandError("Normal-frame repair requires the same mapped staging window")
     topology = desktop_topology_signature(shell)
-    staging = dict(target, workspace=window["workspace"], state="maximized", stage_before_handoff=True)
+    staging_name = next((slot.get("name") for slot in shell["workspaces"] if slot.get("index") == window["workspace"]), None)
+    if not isinstance(staging_name, str) or not staging_name:
+        raise CommandError("Normal-frame repair requires the named staging workspace")
+    staging = dict(target, workspace=window["workspace"], workspace_name=staging_name,
+                   state="maximized", stage_before_handoff=True)
 
     def submit(placement, previous_state):
         current, native = observe()

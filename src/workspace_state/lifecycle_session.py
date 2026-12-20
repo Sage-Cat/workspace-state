@@ -705,6 +705,10 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             allowed.extend(trusted_sessions.get(item["session"], []))
             trusted_identity = _tmux_identity(snapshot, item, allowed)
         resume_only = key[0] == "vscode" and _editor_resume_receipt(receipt, shell["enable_epoch"])
+        if (key[0] == "vscode" and receipt.get("action") == "restore"
+                and receipt.get("state") in {"requested", "failed"} and not resume_only
+                and not _other_boot(receipt.get("boot_id"))):
+            raise CommandError("Previous VS Code restore attempt is unresolved in an unverified compositor session")
         matches = [] if resume_only else _candidate(item, key, items, claimed, preferred)
         if not resume_only and (len(matches) > 1 or (preferred is not None and not matches)):
             raise CommandError("The saved window has ambiguous or changed live content")

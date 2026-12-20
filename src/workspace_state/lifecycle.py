@@ -167,6 +167,16 @@ def _checkpoint_witnesses(snapshot: dict, shell: dict) -> dict:
             for window in shell["windows"] if window.get("id") in ids}
 
 
+def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict) -> None:
+    slot = workspace_switch._slot(shell, workspace.name)
+    captured = [item.get("_native_id") for item, _, _ in _records(snapshot)]
+    if (any(type(wid) is not int or wid <= 0 for wid in captured)
+            or len(captured) != len(set(captured))
+            or set(captured) != set(workspace_switch._windows(shell, slot))
+            or slot.get("blocking_windows")):
+        raise StateError("Workspace windows changed after capture; previous checkpoint retained")
+
+
 def _retains_previous(previous: dict, new: dict, *, state: dict, shell: dict) -> bool:
     """A missing recipe is not evidence the user deliberately closed it.
 
@@ -363,7 +373,7 @@ class Controller:
                 "enabled": self.config.enabled, "busy": workspace_switch._busy(),
                 "compact_workspaces": self.config.compact_workspaces}
 
-    def _foreign_opening_fences(self, shell: dict, *, include_unknown: bool = True) -> dict[str, str]:
+    def _foreign_opening_fences(self, shell: dict) -> tuple[dict[str, str], dict[str, str]]:
         """Keep incomplete restore effects out of another workspace's archive."""
         from . import vscode
         from .provider_results import NATIVE_HANDOFF_PREFIX
@@ -371,6 +381,7 @@ class Controller:
         observation = _observed(shell)
         names = {slot["index"]: slot["name"] for slot in shell["workspaces"]}
         fences = {}
+        uncertain = {}
         for workspace in self.config.workspaces.values():
             if not self.store.exists(workspace):
                 continue
@@ -436,9 +447,38 @@ class Controller:
                             continue
                 # Unknown effect ownership cannot authorize another workspace
                 # to archive or close a potentially foreign launch.
-                if include_unknown:
-                    fences.update({name: reason for name in names.values() if name != workspace.name})
-        return fences
+                uncertain.update({name: reason for name in names.values() if name != workspace.name})
+        return fences, uncertain
+
+    def _check_parking_opening(self, workspace: Workspace, state: dict, shell: dict) -> None:
+        fences, uncertain = self._foreign_opening_fences(shell)
+        if reason := fences.get(workspace.name):
+            raise StateError(reason)
+        if workspace.name not in uncertain:
+            return
+        slot = self._slot(workspace, shell)
+        if slot is None or workspace_switch._empty(shell, slot):
+            return
+        observation = _observed(shell)
+        witnesses = {}
+        if state.get("checkpoint_observation") == observation:
+            witnesses.update(state.get("checkpoint_windows", {}))
+        transition = state.get("transition") or {}
+        if state["phase"] == "parking" and all(transition.get(key) == value for key, value in observation.items()):
+            witnesses.update(transition.get("originals", {}))
+        targets = workspace_switch._windows(shell, slot)
+        blockers = slot.get("blockers", [])
+        native = _complete_native_inventory(shell)
+        if (not isinstance(blockers, list) or len(blockers) != slot["blocking_windows"]
+                or any(type(wid) is not int or wid not in native for wid in blockers)
+                or len(set(blockers)) != len(blockers)):
+            raise StateError(uncertain[workspace.name])
+        targets.update((wid, native[wid]) for wid in blockers)
+        if any(window.get("workspace") != slot["index"]
+               or type(window.get("pid")) is not int or window["pid"] <= 0
+               or witnesses.get(str(wid), {}).get("pid") != window.get("pid")
+               for wid, window in targets.items()):
+            raise StateError(uncertain[workspace.name] + "; an unaccounted native window prevents parking")
 
     def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
                    workspace_id: str | None = None) -> dict:
@@ -452,7 +492,8 @@ class Controller:
         else:
             _check_effects()
         shell = desktop.capture_shell()
-        foreign_fences = self._foreign_opening_fences(shell)
+        known, uncertain = self._foreign_opening_fences(shell)
+        foreign_fences = {**uncertain, **known}
         selected = [self.config.workspace(workspace_id)] if workspace_id else list(self.config.workspaces.values())
         states = {}
         results = {}
@@ -484,7 +525,8 @@ class Controller:
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during checkpoint; no recipes were published")
-        foreign_fences.update(self._foreign_opening_fences(current))
+        known, uncertain = self._foreign_opening_fences(current)
+        foreign_fences.update({**uncertain, **known})
         if final:
             if reason := _ending():
                 raise StateError(reason)
@@ -508,6 +550,7 @@ class Controller:
                 if workspace.name in errors or workspace.name not in recipes:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
+                _check_captured_inventory(recipe, workspace, current)
                 if state["checkpoint"] and not accept_closed:
                     previous = self.store.recipe(workspace, state)
                     if not _retains_previous(previous, recipe, state=state, shell=current):
@@ -622,8 +665,7 @@ class Controller:
         return self.store.write(workspace, state)
 
     def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
-        if reason := self._foreign_opening_fences(desktop.capture_shell(), include_unknown=False).get(workspace.name):
-            raise StateError(reason)
+        self._check_parking_opening(workspace, state, desktop.capture_shell())
         if state["phase"] == "opening":
             return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
@@ -661,6 +703,9 @@ class Controller:
                 entry = lifecycle_force_park.prepare(workspace.name, token)
                 capture_attention = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
             shell = desktop.capture_shell()
+            self._check_parking_opening(workspace, state, shell)
+            if snapshot is not None:
+                _check_captured_inventory(snapshot, workspace, shell)
             if snapshot is not None and state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
                                                             state=state, shell=shell):
                 if not (accept_live_departure and _same_observation(state, shell)
@@ -1123,8 +1168,9 @@ class Controller:
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during capture")
+        _check_captured_inventory(result, workspace, current)
         state.update(desired="active", observed="active", observation=_observed(current),
-                     migration_blocked=False, attention=[], checkpoint_attention=[], receipts={}, transition=None,
+                     migration_blocked=False, attention=[], checkpoint_attention=[], recovery_attention=[], receipts={}, transition=None,
                      checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(result, current))
         self.store.publish(workspace, state, result)
         return {"id": workspace_id, "observed": "active", "migration_manifest_retained": True}

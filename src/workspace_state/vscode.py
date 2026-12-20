@@ -31,8 +31,9 @@ from .desktop import (capture_shell, serialized_identification, resolve_placemen
 from . import host_config
 from .file_manager import PLACEMENT_KEYS, _marker_directory
 from .util import CommandError, launch_graphical_service, runtime_home
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount, ProviderRestoreError, placement_accepted, PlacementPending)
-from .provider_results import waiting_only, native_handoff_token, placement_frame_matches
+from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
+                               ProviderEffectNotStarted, ProviderRestoreError, placement_accepted, PlacementPending)
+from .provider_results import NATIVE_HANDOFF_PREFIX, waiting_only, native_handoff_token, placement_frame_matches
 
 _serialized_identification = serialized_identification()
 _restore_observation = ContextVar("vscode_restore_observation", default=None)
@@ -963,6 +964,19 @@ def clear_lifecycle_launch_record(switch_token: str, saved_id: int, native_id: i
             pass
 
 
+def _absent_lifecycle_claim(switch_token: str, saved_id: int) -> bool:
+    """Positive absence of both durable provider claims, including symlinks."""
+    for path in (_launch_record(switch_token, saved_id), _marker_for(switch_token, saved_id)[1]):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
 def _project_request(state: dict, instance: str) -> dict:
     project = json.dumps([state["user_data_dir"], state["profile"]["id"], state.get("remote_name"),
                           state.get("workspace_file"), [folder["uri"] for folder in state["folders"]]],
@@ -972,6 +986,27 @@ def _project_request(state: dict, instance: str) -> dict:
 
 def _target(placement: dict) -> dict:
     return resolve_placement_target(placement, provider="VS Code GNOME", shell=capture_shell())
+
+
+def _local_handoff_matches(windows: list[dict], target: dict, request_id: str, deadline: float) -> list[dict]:
+    """A prior local placement authorizes only the same still-local native editor."""
+    from . import desktop
+    if not request_id.startswith(NATIVE_HANDOFF_PREFIX):
+        return []
+    proof = desktop._winctl(["expectation", request_id.removeprefix(NATIVE_HANDOFF_PREFIX)],
+                            timeout=_remaining(deadline, 1))
+    if not isinstance(proof, dict) or proof.get("handoff_owned") is not True:
+        return []
+    witness = proof.get("window") or {}
+    resolved = proof.get("resolved_target") or {}
+    if (not isinstance(witness, dict) or not isinstance(resolved, dict)
+            or type(witness.get("id")) is not int or type(witness.get("pid")) is not int or witness["pid"] <= 0
+            or witness.get("workspace") != target["workspace"]
+            or any(resolved.get(key) != target.get(key) for key in ("workspace", "monitor", "state"))):
+        return []
+    return [window for window in windows if window["shell"]["id"] == witness["id"]
+            and window["shell"].get("pid") == witness["pid"] and window["shell"]["workspace"] == target["workspace"]
+            and not window["shell"].get("sticky")]
 
 
 def _check_resume_witness(shell: dict, window: dict, expected_pid: int | None, expected_epoch: str | None) -> None:
@@ -1139,16 +1174,44 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
     if dry_run:
         report("ready", f"Would restore {len(windows)} VS Code project window(s) and placement", len(windows))
         return len(windows)
+    fresh_single = (strict and workspace_switch and retain_launch_record and not resume_only and not previous_handoff
+                    and len(windows) == 1 and bool(switch_token)
+                    and type(windows[0].get("_native_id")) is int
+                    and _absent_lifecycle_claim(switch_token, windows[0]["_native_id"]))
+    effect_possible = False
+
+    def no_effect() -> bool:
+        return fresh_single and not effect_possible and _absent_lifecycle_claim(switch_token, windows[0]["_native_id"])
+
+    def preflight_failure(error):
+        return ProviderEffectNotStarted(str(error), [ProviderItemResult(
+            "vscode", "1", PhaseEvidence(EvidenceState.FAILED, str(error)),
+            PhaseEvidence(EvidenceState.SKIPPED), PhaseEvidence(EvidenceState.SKIPPED))])
+
     if retain_launch_record and not resume_epoch:
         scope = capture_shell()
         resume_epoch = scope.get("enable_epoch") if scope.get("available") else None
         if not resume_epoch:
-            raise CommandError("VS Code lifecycle placement requires a verified compositor epoch")
+            error = CommandError("VS Code lifecycle placement requires a verified compositor epoch")
+            raise preflight_failure(error) if no_effect() else error
     deadline = time.monotonic() + timeout
     live = _LiveWindows()
     # A running but uninstrumented Code is not a reason to start duplicates.
-    current = _wait_for_live_windows(live, deadline,
-                                    reporter=lambda message: report("running", message, 0))
+    def observe_live(*, scope=None, reporter=None):
+        nonlocal effect_possible
+        found = _wait_for_live_windows(live, deadline, **({"scope": scope} if scope is not None else {}),
+                                       reporter=reporter)
+        if fresh_single and any(_marker_for(switch_token, windows[0]["_native_id"])[0] in
+                                (window.get("workspace_launch_markers") or []) for window in found):
+            effect_possible = True
+        return found
+
+    try:
+        current = observe_live(reporter=lambda message: report("running", message, 0))
+    except (CommandError, OSError, ValueError) as error:
+        if no_effect():
+            raise preflight_failure(error) from error
+        raise
     initial_instances = {window["instance"] for window in current}
     started = set()
     errors, claimed = [], set()
@@ -1188,6 +1251,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
             conclude(slot, error)
 
     def advance(slot):
+        nonlocal effect_possible
         """True when verified, False while the companion is transiently busy; fatal errors raise."""
         endpoint = slot.selected["endpoint"]
         try:
@@ -1207,6 +1271,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                     # Place as soon as the window is identified, so a busy
                     # extension host cannot leave it on the wrong workspace.
                     try:
+                        effect_possible = True
                         _place(slot.selected["shell"]["id"], slot.target, deadline,
                                **placement_options(slot, initial=True))
                         slot.placement_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Observed saved native placement")
@@ -1253,6 +1318,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
         if workspace_switch and missing_editors:
             if "workspace_switch" not in latest.get("capabilities", ()):
                 raise CommandError("Reload the VS Code companion to reopen the saved editors")
+            effect_possible = True
             latest = _request(endpoint, "restore-editors", timeout=_remaining(deadline, 8),
                               payload={**verified_binding,
                                        "editors": [uri for uri in saved_list if uri in missing_editors]})
@@ -1263,6 +1329,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
             raise CommandError(slot.content_evidence.detail)
         if slot.marker_owned:
             marker, file = slot.marker
+            effect_possible = True
             outcome = _request(endpoint, "drop-launch-marker", marker, timeout=_remaining(deadline, 2),
                                payload=verified_binding)
             if outcome.get("removed") is not True:
@@ -1362,21 +1429,17 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                 # Empty/untitled windows need native backup recovery. Prefer a
                 # no-target bootstrap for that scope, even if the first saved
                 # occurrence happens to be an ordinary folder window.
+                effect_possible = True
                 launch_graphical_service(_command(bootstrap, native=True, wide=slot.wide), "vscode-native-recovery")
                 started.add(scope)
-                current = _wait_for_live_windows(
-                    live, deadline, scope=scope,
-                    reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index),
-                )
+                current = observe_live(scope=scope,
+                                       reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index))
                 matches = candidates()
             if not matches:
                 # Native recovery can add windows after the earlier sample.
                 # Reconcile those before launching another project, including
                 # companions still activating after a previous saved window.
-                current = _wait_for_live_windows(
-                    live, deadline,
-                    reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index),
-                )
+                current = observe_live(reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index))
                 matches = candidates()
             if resume_only:
                 owned = [window for window in matches if owns_launch(window)]
@@ -1386,7 +1449,12 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                                  window.get("workspace_launch_markers") == [slot.marker[0]]]
                 if len(marker_claims) > 1 or (recorded and marker_claims and not owns_launch(marker_claims[0])):
                     raise CommandError("Previous VS Code launch claims are ambiguous")
-                matches = owned if recorded or marker_claims or previous_handoff else matches
+                if recorded or marker_claims:
+                    matches = owned
+                elif previous_handoff:
+                    matches = _local_handoff_matches(matches, target, previous_handoff, deadline)
+                else:
+                    matches = []  # An unresolved launch needs positive ownership evidence.
                 if len(matches) != 1:
                     raise CommandError("Previous VS Code restore has no unique verified window; no new editor was launched")
             if not matches:
@@ -1426,6 +1494,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                         window["id"] for window in matching_windows(snapshot)}
                 if slot.marker:
                     file = slot.marker[1]
+                    effect_possible = True
                     file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                     file.parent.chmod(0o700)
                     try:
@@ -1436,6 +1505,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                     else:
                         os.close(fd)
                     argv += ["--file-uri", file.as_uri()]
+                effect_possible = True
                 launch_graphical_service(argv, "vscode-project")
                 while time.monotonic() < deadline:
                     try:
@@ -1520,6 +1590,8 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
     if errors:
         message = "; ".join(errors)
         report("waiting" if waiting_only(evidence_results) else "failed", message, restored)
+        if no_effect():
+            raise ProviderEffectNotStarted(message, evidence_results)
         raise ProviderRestoreError(message, evidence_results)
     report("ready", f"Restored {restored} VS Code project window(s) on their saved workspaces and displays", len(windows))
     return ProviderCount(restored, evidence_results)
