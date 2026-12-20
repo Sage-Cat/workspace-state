@@ -1,6 +1,7 @@
 """Guest-side normal logout/login witness, appended to lifecycle_matrix_witness.py."""
 
 import sys
+from xml.etree import ElementTree
 
 
 RESTORE_UNIT = "wsctl-lifecycle-restore.service"
@@ -68,6 +69,43 @@ def restore_success(state):
 def timer_active():
     return properties(["systemctl", "--user", "show", CHECKPOINT_TIMER],
                       ("ActiveState",))["ActiveState"] == "active"
+
+
+def verify_persisted_monitors(path, expected):
+    """A matching live layout alone does not survive a new Mutter session."""
+    if expected is None:
+        return
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError) as error:
+        raise MatrixFailure("fixture monitors.xml is missing, unreadable or malformed") from error
+    require(root.tag == "monitors" and root.get("version") == "2", "invalid fixture monitors.xml schema")
+    # WinCtl reports logical geometry; Mutter persists the physical mode.
+    target = {(row["connector"], row["x"], row["y"], row["scale"], row["primary"],
+               row["width"] * row["scale"], row["height"] * row["scale"]) for row in expected}
+    matches = 0
+    for configuration in root.findall("configuration"):
+        if configuration.findtext("layoutmode", "logical") != "logical":
+            continue
+        logical = configuration.findall("logicalmonitor")
+        if len(logical) != len(expected) or any(len(row.findall("monitor")) != 1 for row in logical):
+            continue
+        try:
+            layout = set()
+            for row in logical:
+                primary = row.findtext("primary", "no")
+                require(primary in {"yes", "no"}, "invalid primary flag in fixture monitors.xml")
+                width = int(row.findtext("monitor/mode/width"))
+                height = int(row.findtext("monitor/mode/height"))
+                rotation = row.findtext("transform/rotation", "normal")
+                if rotation in {"left", "right"}:
+                    width, height = height, width
+                layout.add((row.findtext("monitor/monitorspec/connector"), int(row.findtext("x")),
+                            int(row.findtext("y")), float(row.findtext("scale")), primary == "yes", width, height))
+        except (TypeError, ValueError) as error:
+            raise MatrixFailure("invalid monitor geometry or scale in fixture monitors.xml") from error
+        matches += int(layout == target)
+    require(matches == 1, "fixture monitors.xml must contain exactly one matching persisted logical monitor layout")
 
 
 def command_ok(command, timeout, detail):
@@ -169,6 +207,7 @@ def execute_relogin(args, manifest):
         require(active_login(sessions(), args.expect_user) == old, "fixture graphical session changed during capture")
 
         initial_matrix.check_config()
+        verify_persisted_monitors(Path.home() / ".config" / "monitors.xml", manifest.get("monitors"))
         event("logout-request", profile=initial)
         command_ok(["gnome-session-quit", "--logout", "--no-prompt"], 15,
                    "normal GNOME logout request failed")

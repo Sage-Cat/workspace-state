@@ -3,6 +3,7 @@
 import copy
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -72,6 +73,54 @@ class ReloginGuardTests(unittest.TestCase):
     def setUp(self):
         self.witness = {"__name__": "test_witness"}
         exec(compile(runner.source_text(), "relogin-witness", "exec"), self.witness)
+
+    def test_persisted_monitor_layout_must_match_live_fixture_before_logout(self):
+        expected = [
+            {"connector": "Virtual-1", "x": 0, "y": 0, "width": 1920, "height": 1080,
+             "scale": 1, "primary": True},
+            {"connector": "Virtual-2", "x": 1920, "y": 0, "width": 1280, "height": 800,
+             "scale": 2, "primary": False},
+        ]
+        first = """<logicalmonitor><x>0</x><y>0</y><scale>1</scale><primary>yes</primary>
+          <monitor><monitorspec><connector>Virtual-1</connector></monitorspec>
+          <mode><width>1920</width><height>1080</height></mode></monitor></logicalmonitor>"""
+        second = """<logicalmonitor><x>1920</x><y>0</y><scale>2</scale>
+          <monitor><monitorspec><connector>Virtual-2</connector></monitorspec>
+          <mode><width>2560</width><height>1600</height></mode></monitor></logicalmonitor>"""
+
+        def configuration(rows):
+            return '<configuration><layoutmode>logical</layoutmode>' + rows + '</configuration>'
+
+        valid = configuration(first + second)
+        stale = valid.replace('<width>2560</width>', '<width>1920</width>')
+        verify = self.witness["verify_persisted_monitors"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monitors.xml"
+            verify(path, None)  # An older manifest without topology still works.
+            with self.assertRaisesRegex(self.witness["MatrixFailure"], "missing, unreadable or malformed"):
+                verify(path, expected)
+
+            def write(configurations):
+                path.write_text('<monitors version="2">' + configurations + '</monitors>')
+
+            write(valid)
+            verify(path, expected)
+            write(stale + valid)  # GNOME retains other valid configurations.
+            verify(path, expected)
+            for wrong in (stale, valid + valid, valid.replace('<x>1920</x>', '<x>1919</x>'),
+                          valid.replace('<scale>2</scale>', '<scale>1</scale>'),
+                          valid.replace('<primary>yes</primary>', ''), valid.replace('Virtual-2', 'Virtual-3'),
+                          valid.replace('<height>1600</height>', '<height>1599</height>')):
+                with self.subTest(wrong=wrong):
+                    write(wrong)
+                    with self.assertRaisesRegex(self.witness["MatrixFailure"], "matching persisted logical monitor layout"):
+                        verify(path, expected)
+            write(valid.replace('<scale>2</scale>', '<scale>invalid</scale>'))
+            with self.assertRaisesRegex(self.witness["MatrixFailure"], "invalid monitor geometry or scale"):
+                verify(path, expected)
+            path.write_text("<monitors>")
+            with self.assertRaisesRegex(self.witness["MatrixFailure"], "missing, unreadable or malformed"):
+                verify(path, expected)
 
     def login(self, identifier, name="tester", seat="seat0", state="active", session_type="wayland",
               service="gdm-autologin", role="user"):
