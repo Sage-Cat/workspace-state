@@ -1137,3 +1137,20 @@ See [lifecycle validation evidence](lifecycle-manager/evidence.md) for the
 independent checkpoint, permanent-slot, owned runtime and native adapter tests.
 Use disposable GNOME sessions and a copy-on-write guest for any power-off or
 owner-handover acceptance test. Never use the production desktop for these tests.
+
+The maintained [real Ubuntu lifecycle profile and Manage suite](../tests/integration/README.md#real-lifecycle-profile-and-manage-suite)
+runs against a separately provisioned synthetic guest. It verifies the exact
+fixture and running immutable release, all named-profile pairs, individual
+state pairs (including a full per-workspace matrix), a competing switch,
+native application contents and retained identities, resource ownership, and
+Current selection after real graphical Apply, Cancel, reopen and external
+changes. The optional synthetic Nemo drift and normal relogin cases exercise
+manual-close reconciliation and restoration at a fresh graphical session.
+
+Use the existing isolated lifecycle, recovery, provider and native placement
+fixtures for deterministic busy/partial results, configuration errors,
+interrupted effects, unsaved documents and ambiguous identities. Actual
+abrupt process termination, corrupted persistent state, power-off and
+monitor detachment scenarios need their separately isolated fixture and
+the applicable verification procedure. A successful normal-profile matrix
+does not establish those fault-injection results or GPU/VRAM attribution.

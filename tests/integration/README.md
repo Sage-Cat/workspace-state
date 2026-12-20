@@ -39,6 +39,93 @@ application profile is involved.
 See [Testing](../../docs/testing.md) for prerequisites, isolation, exact checks,
 evidence requirements, and the recorded validation results.
 
+## Real lifecycle profile and Manage suite
+
+Use an already provisioned, running disposable Ubuntu GNOME VM with immutable
+Workspace State and Login HUD revisions and a diverse synthetic fixture. The
+suite drives real applications in that guest using SSH and QMP. It verifies the
+configured saved recipe inventory, native application content and placement,
+retained window identities, compact slots, desired/observed state, profile
+confirmation, and managed process population. No live user browser accounts,
+agent conversations, or documents are required.
+
+Create a private JSON configuration (keep it outside tracked source). Relative
+paths are resolved relative to that configuration file.
+
+```json
+{
+  "ssh_config": "ssh_config",
+  "guest": "test-ubuntu",
+  "expect_hostname": "test-ubuntu",
+  "expect_user": "tester",
+  "expected_inventory": "fixture-inventory.json",
+  "expected_release": "r-000000000000000000000000",
+  "qmp_socket": "/run/user/1000/test-vm/qmp.sock",
+  "qmp_name": "test-vm",
+  "all_direct_workspaces": true,
+  "drift": {
+    "workspace": "common",
+    "fixture_directory": ".local/state/synthetic-fixtures/nemo",
+    "target_profile": "secondary"
+  },
+  "relogin": true,
+  "autologin": true
+}
+```
+
+The SSH alias, hostname, user, release revision, and QMP socket must refer to
+the same disposable VM. The expected fixture file enumerates exact workspace
+IDs, names, window recipe categories, desktop app IDs, session counts, managed
+runtime IDs, complete named profile targets, and optionally exact monitor
+connector identities and topology (including scale and primary monitor); it also specifies the
+workspace used to exercise individual lifecycle states. Keep actual fixture
+configuration, credentials and captured state out of Git. Supply the immutable
+revision being tested independently of the observed revision. The test fails
+before performing transitions if the fixture or revision does not match.
+
+```sh
+make integration-vm-lifecycle VM_LIFECYCLE_CONFIG=/path/to/suite-config.json \
+    EVIDENCE_DIR=/path/to/new-private-evidence
+```
+
+This is an opt-in, unattended suite. It exercises the native GUI through QMP,
+then every directed named-profile pair (including self-transitions) and all
+nine directed lifecycle state pairs and one concurrent operation/refusal case.
+With `all_direct_workspaces` enabled it repeats all nine state pairs for every
+configured workspace (81 cases for nine spaces). Enable this for the complete
+fixture regression suite. Select a verified starting profile with at least two
+unparked spaces so each individual park has another visible slot.
+The optional `drift` test closes only an exactly witnessed Nemo window, whose
+saved directory tabs are all under the provided synthetic fixture directory
+in the guest. It checks checkpoint rejection, preservation of the remaining
+windows through same/different profile transitions, explicit reconciliation,
+and restoration of the complete fixture. Only configure this for a disposable
+synthetic file-manager window and a common workspace. When omitted, no file
+manager window is manually closed during the suite.
+If the private configuration enables `relogin`, it also verifies a genuine
+Wayland logout/login with the same fixture. The optional `autologin` permission
+allows the runner to restart the display manager inside the identified test VM
+after the old graphical session is gone, if the guest needs that to log in
+automatically. It starts from a verified named profile
+and returns to the initial profile on success. A failure stops the suite,
+preserves separate evidence for each stage, and leaves the actual observed
+guest state available for investigation. Start with the test VM free of
+interactive use; the host desktop is outside the test target. The suite's
+lock prevents two suite launches against the same VM socket. The evidence
+directory must be new. Logs and screenshots are private and are written only
+to the supplied evidence path.
+
+Use `run_vm_lifecycle_suite.py --run --config FILE --output DIR --stage gui`
+or `--stage matrix` for a targeted rerun. Use `--stage drift` for the synthetic
+manual-close regression. Use `--stage relogin` only with the
+explicit relogin configuration; it tests ordinary logout/login in the guest; close an open Manage dialog before
+a standalone matrix run. The ordinary `make check` and remote CI still run
+without needing SSH access to a particular local VM. Run this suite whenever
+testing an immutable release in the prepared guest, before promoting it to
+a working desktop. Runtime fault injection that can corrupt files or stop
+the compositor belongs on a separately prepared disposable clone; the normal
+profile suite deliberately preserves the fixture inventory.
+
 ## Disposable VM
 
 - [Setup and scale fixture](../../docs/testing.md#disposable-ubuntu-vm-at-desktop-scale):
