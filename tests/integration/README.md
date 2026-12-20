@@ -95,6 +95,9 @@ With `all_direct_workspaces` enabled it repeats all nine state pairs for every
 configured workspace (81 cases for nine spaces). Enable this for the complete
 fixture regression suite. Select a verified starting profile with at least two
 unparked spaces so each individual park has another visible slot.
+The matrix shares the production capture lock with periodic checkpoints. It
+retries a transient capture failure only after verifying unchanged native
+identities, saved recipes and profile receipts, without replaying the transition.
 The optional `drift` test closes only an exactly witnessed Nemo window, whose
 saved directory tabs are all under the provided synthetic fixture directory
 in the guest. It checks checkpoint rejection, preservation of the remaining
@@ -116,7 +119,10 @@ directory must be new. Logs and screenshots are private and are written only
 to the supplied evidence path.
 
 Use `run_vm_lifecycle_suite.py --run --config FILE --output DIR --stage gui`
-or `--stage matrix` for a targeted rerun. Use `--stage drift` for the synthetic
+or `--stage matrix` for a targeted rerun. The standalone matrix driver also
+accepts `--mode direct --direct-workspace ID` with the same guest identity,
+release and fixture arguments to repeat exactly nine pairs for one workspace.
+Use `--stage drift` for the synthetic
 manual-close regression. Use `--stage relogin` only with the
 explicit relogin configuration; it tests ordinary logout/login in the guest; close an open Manage dialog before
 a standalone matrix run. The ordinary `make check` and remote CI still run
