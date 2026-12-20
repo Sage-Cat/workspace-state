@@ -166,3 +166,10 @@ the archive and avoids authorizing rollback without current absence evidence.
   absent, releasing approximately 138 MB of measured cgroup memory. The five
   retained native windows stayed unchanged. These fixture measurements do not
   attribute GPU or shared application memory to individual workspaces.
+- The final guest's actual profile dialog was operated using its native pointer.
+  Starting from Overview, opening Manage dismissed Overview before the
+  operation. The selected five-workspace profile displayed precisely its
+  members, including while Apply was running, without Custom controls.
+  The completed transition retained five existing windows, restored ten
+  and verified all 24 archived recipes and nine desired states. The final
+  workspace list had the expected five native slots and no pending operation.
