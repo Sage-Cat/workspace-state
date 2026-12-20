@@ -818,6 +818,55 @@ def _place_browser_window(
                 pass
 
 
+def workspace_resume_status(profile: str, window: dict, restore_token: str, *,
+                            expected_window_id: int | None = None) -> dict:
+    """Observe a live marker-bound claim without a creation-capable request."""
+    payload = {"restore_token": restore_token, "marker": _workspace_marker(restore_token),
+               "window": window, "workspace_resume": True}
+    if expected_window_id is not None:
+        payload["expected_window_id"] = expected_window_id
+    status = request_browser("restore_status", payload, profile=profile, timeout=2)
+    if (not isinstance(status, dict) or status.get("workspace_resume_verified") is not True
+            or status.get("exists") is not True or status.get("created") is not True
+            or type(status.get("window_id")) is not int or status["window_id"] <= 0
+            or (expected_window_id is not None and status["window_id"] != expected_window_id)
+            or status.get("urls_restored") is not True or status.get("group_warnings") != []
+            or type(status.get("workspace_placed")) is not bool):
+        raise BrowserUnavailable("Previous Chrome restore has no verified exact live claim; no window was opened")
+    return status
+
+
+def resume_workspace_placement(*, profile: str, window: dict, restore_token: str, app_id: str,
+                               placement: dict, expected_window_id: int,
+                               authority_guard: Callable[[], None]) -> ProviderItemResult:
+    """Recover only the window already claimed by an interrupted scoped restore."""
+    authority_guard()
+    if "workspace_resume_status" not in browser_companion_info(profile).get("capabilities", []):
+        raise BrowserUnavailable("Reload the Chrome companion to verify the interrupted workspace claim")
+    authority_guard()
+    status = workspace_resume_status(profile, window, restore_token, expected_window_id=expected_window_id)
+    window_id = status["window_id"]
+
+    def content_guard():
+        authority_guard()
+        current = workspace_resume_status(profile, window, restore_token, expected_window_id=window_id)
+        if current["workspace_placed"] != status["workspace_placed"]:
+            raise BrowserUnavailable("Chrome workspace placement claim changed; retry its exact observation")
+        authority_guard()
+
+    authority_guard()
+    if not _place_browser_window(
+            profile=profile, chrome_window_id=window_id, app_id=app_id, placement=placement,
+            window_type=str(window.get("type") or "normal"), workspace_switch=True,
+            require_current_workspace=status["workspace_placed"], authority_guard=authority_guard,
+            content_guard=content_guard):
+        raise BrowserUnavailable("Existing Chrome workspace claim could not be placed")
+    content_guard()
+    verified = PhaseEvidence(EvidenceState.VERIFIED)
+    return ProviderItemResult("chrome", f"{profile}/{window['id']}", verified, verified, verified,
+                              created=False, reused=True)
+
+
 
 @_serialized_identification
 def _attach_desktop_placements(

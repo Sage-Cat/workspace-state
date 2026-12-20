@@ -500,7 +500,7 @@ def _original_close(receipt: dict, epoch: str | None, boot_id: str | None) -> di
     return {}
 
 
-def _editor_resume_receipt(receipt: dict, epoch: str | None = None) -> bool:
+def _same_session_resume_receipt(receipt: dict, epoch: str | None = None) -> bool:
     return (receipt.get("action") == "restore" and receipt.get("state") in {"requested", "failed"}
             and _known_boot_id(receipt.get("boot_id")) and receipt["boot_id"] == operations.boot_id()
             and isinstance(receipt.get("epoch"), str) and bool(receipt["epoch"])
@@ -619,13 +619,18 @@ def _verify_item(snapshot: dict, live: dict, shell: dict, item: dict, key: tuple
         raise CommandError("Terminal session identity or layout is not verified")
 
 
-def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict) -> int | None:
+def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict, *,
+                  resume_window_id: int | None = None) -> int | None:
     for profile, saved in browser.browser_windows(switch.snapshot_view._browser_state(snapshot)):
         if saved["_native_id"] != item["_native_id"]:
             continue
         claim = f"{token}:{profile['profile']}:{saved['id']}"
-        status = cli.request_browser("restore_status", {"restore_token": claim,
-            "marker": browser._workspace_marker(claim), "window": saved}, profile=profile["profile"], timeout=2)
+        if resume_window_id is not None:
+            status = browser.workspace_resume_status(profile["profile"], saved, claim,
+                                                     expected_window_id=resume_window_id)
+        else:
+            status = cli.request_browser("restore_status", {"restore_token": claim,
+                "marker": browser._workspace_marker(claim), "window": saved}, profile=profile["profile"], timeout=2)
         if not isinstance(status, dict) or status.get("exists") is not True or type(status.get("window_id")) is not int:
             raise CommandError("Chrome restore claim could not be verified")
         matches = [window["_native_id"] for found, window in browser.browser_windows(switch.snapshot_view._browser_state(live))
@@ -634,6 +639,17 @@ def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict) -> int | N
             raise CommandError("Chrome restore claim does not identify one local window")
         return matches[0]
     return None
+
+
+def _resume_chrome_item(snapshot: dict, item: dict, key: tuple, token: str, target: dict,
+                        expected_window_id: int, before_effect: Callable[[], None]) -> list:
+    profile = next(profile for profile, saved in browser.browser_windows(switch.snapshot_view._browser_state(snapshot))
+                   if saved["_native_id"] == item["_native_id"])
+    app_id = str(item.get("app_id") or profile.get("app_id") or "google-chrome")
+    return [browser.resume_workspace_placement(
+        profile=key[1], window=item, restore_token=f"{token}:{key[1]}:{item['id']}",
+        app_id=app_id, placement=target, expected_window_id=expected_window_id,
+        authority_guard=before_effect)]
 
 
 def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict | None = None,
@@ -653,7 +669,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     from . import vscode
     editor_claims = {vscode._marker_for(token, item["_native_id"])[0]: (item, receipt["epoch"])
                      for item, key, _ in switch._window_recipes(snapshot) if key[0] == "vscode"
-                     and _editor_resume_receipt(receipt := receipts.get(item["_lifecycle_id"], {}))}
+                     and _same_session_resume_receipt(receipt := receipts.get(item["_lifecycle_id"], {}))}
 
     def observe():
         # This context is limited to the read-only restoration observation;
@@ -704,12 +720,46 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             allowed = [saved_identity] if isinstance(saved_identity, dict) and saved_identity.get("boot_id") == operations.boot_id() else []
             allowed.extend(trusted_sessions.get(item["session"], []))
             trusted_identity = _tmux_identity(snapshot, item, allowed)
-        resume_only = key[0] == "vscode" and _editor_resume_receipt(receipt, shell["enable_epoch"])
-        if (key[0] == "vscode" and receipt.get("action") == "restore"
-                and receipt.get("state") in {"requested", "failed"} and not resume_only
+        editor_resume = key[0] == "vscode" and _same_session_resume_receipt(receipt, shell["enable_epoch"])
+        chrome_resume = key[0] == "chrome" and _same_session_resume_receipt(receipt, shell["enable_epoch"])
+        if (key[0] in {"vscode", "chrome"} and receipt.get("action") == "restore"
+                and receipt.get("state") in {"requested", "failed"} and not (editor_resume or chrome_resume)
                 and not _other_boot(receipt.get("boot_id"))):
-            raise CommandError("Previous VS Code restore attempt is unresolved in an unverified compositor session")
-        matches = [] if resume_only else _candidate(item, key, items, claimed, preferred)
+            provider = "VS Code" if key[0] == "vscode" else "Chrome"
+            raise CommandError(f"Previous {provider} restore attempt is unresolved in an unverified compositor session")
+        matches = [] if editor_resume else _candidate(item, key, items, claimed, preferred)
+        chrome_resume_id = None
+        claim = f"{token}:{key[1]}:{item.get('id')}" if chrome_resume else None
+        if chrome_resume and len(matches) == 1:
+            # Preserve ordinary adoption of an already settled local window.
+            # Its disposable marker may have been removed after placement;
+            # the complete local content and native frame need no move.
+            try:
+                _verify_item(snapshot, live, shell, item, key, target, matches[0])
+            except CommandError:
+                pass
+            else:
+                before_effect()
+                status = cli.request_browser("restore_status", {"restore_token": claim,
+                    "marker": browser._workspace_marker(claim), "window": item}, profile=key[1], timeout=2)
+                if (not isinstance(status, dict) or type(status.get("exists")) is not bool
+                        or (status["exists"] and status.get("window_id") != matches[0].get("_browser_window_id"))):
+                    raise CommandError("Chrome local match conflicts with its existing restore claim")
+                chrome_resume = False
+        if chrome_resume:
+            before_effect()
+            status = browser.workspace_resume_status(key[1], item, claim)
+            chrome_resume_id = status["window_id"]
+            local_claims = [row for row, observed_key, _ in items
+                            if observed_key[:2] == key[:2] and row.get("_browser_window_id") == chrome_resume_id]
+            if len(local_claims) > 1 or any(row["_native_id"] in claimed for row in local_claims):
+                raise CommandError("Chrome resume claim has ambiguous or already assigned native identity")
+            if any(row["_native_id"] not in claimed and row.get("_browser_window_id") != chrome_resume_id
+                   and _matches(item, key, row, observed_key) for row, observed_key, _ in items):
+                raise CommandError("Chrome resume target already contains an unclaimed matching window")
+        resume_only = editor_resume or chrome_resume
+        if resume_only:
+            matches = []
         if not resume_only and (len(matches) > 1 or (preferred is not None and not matches)):
             raise CommandError("The saved window has ambiguous or changed live content")
         evidence = None
@@ -726,14 +776,14 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             owned_editor = None
             marker = None
             previous_handoff = None
-            if resume_only:
+            if editor_resume:
                 owned_editor = vscode._read_launch_record(vscode._launch_record(token, item["_native_id"]))
                 marker = vscode._marker_for(token, item["_native_id"])[0]
                 previous_handoff = (_editor_handoff(receipt.get("resume_evidence", []))
                                     or _editor_handoff(receipt.get("evidence", [])))
             if any(not any(_matches(saved, saved_key, row, observed_key)
                            for saved, saved_key, _ in targets)
-                   and not (resume_only and observed_key[:2] == key[:2]
+                   and not (editor_resume and observed_key[:2] == key[:2]
                             and (owned_editor == (row["_native_id"], row.get("_vscode_instance"))
                                  or row.get("_vscode_resume_marker") == marker))
                    for row, observed_key, _ in items if row["_native_id"] not in claimed):
@@ -779,9 +829,13 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 raise
             try:
                 with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
-                    evidence = _restore_item(snapshot, name, item, key, token=token,
-                                             shell=shell, excluded=claimed, before_effect=before_effect,
-                                             resume_only=resume_only, previous_handoff=previous_handoff)
+                    if chrome_resume_id is not None:
+                        evidence = _resume_chrome_item(snapshot, item, key, token, target,
+                                                       chrome_resume_id, before_effect)
+                    else:
+                        evidence = _restore_item(snapshot, name, item, key, token=token,
+                                                 shell=shell, excluded=claimed, before_effect=before_effect,
+                                                 resume_only=editor_resume, previous_handoff=previous_handoff)
                 if not _verified(evidence):
                     raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
                 shell, live, items = observe()
@@ -792,7 +846,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 target = next(value for row, _, value in targets_now if row["_lifecycle_id"] == item_id)
                 preferred = evidence[0].native_window_id
                 if key[0] == "chrome":
-                    preferred = _chrome_claim(snapshot, item, token, live)
+                    preferred = _chrome_claim(snapshot, item, token, live, resume_window_id=chrome_resume_id)
                 if preferred is None:
                     raise CommandError("Restore did not identify the exact new native window")
                 matches = _candidate(item, key, items, claimed, preferred)
@@ -807,7 +861,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 _verify_item(snapshot, live, shell, item, key, target, current)
             except (OSError, RuntimeError, ValueError) as error:
                 if resume_only:
-                    if isinstance(error, ProviderRestoreError):
+                    if editor_resume and isinstance(error, ProviderRestoreError):
                         latest = [result.to_dict() for result in error.results]
                         if _editor_handoff(latest):
                             record(item_id, {**receipt, "resume_evidence": latest})

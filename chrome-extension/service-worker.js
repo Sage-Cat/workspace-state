@@ -981,15 +981,22 @@ async function updateWorkspaceMarker(windowId, url, phase, nextPhase) {
         throw new Error('Workspace marker changed before its state could be recorded');
     const address = nextPhase === 'parked' ? url : url + '-' + nextPhase;
     await chrome.tabs.update(marker.tab.id, {url: address});
-    await waitForWorkspaceMarker(marker.tab.id, windowId, address, marker.tab.url);
+    await waitForWorkspaceMarker(marker.tab.id, windowId, address, [marker.tab.url, marker.tab.pendingUrl]);
 }
 
-async function waitForWorkspaceMarker(tabId, windowId, address, previous) {
+async function waitForWorkspaceMarker(tabId, windowId, address, previous = []) {
+    // Chrome can expose the previous committed *or pending* fragment while
+    // acknowledging a same-document navigation. Only the exact previously
+    // observed addresses of this marker are valid; a foreign navigation,
+    // altered tab or different workspace marker still fails closed.
+    const prior = new Set(previous);
+    const base = workspaceMarkerAddress(address)?.url;
     for (let attempt = 0; attempt < 50; attempt += 1) {
         const tab = await chrome.tabs.get(tabId);
-        const observed = tab.pendingUrl ?? tab.url;
-        if (tab.windowId !== windowId || (observed !== address && (tab.pendingUrl || observed !== previous)) ||
-            tab.pinned || tab.groupId >= 0)
+        const knownCommitted = tab.url === address || prior.has(tab.url);
+        const knownPending = !tab.pendingUrl || tab.pendingUrl === address ||
+            (prior.has(tab.pendingUrl) && workspaceMarkerAddress(tab.pendingUrl)?.url === base);
+        if (tab.windowId !== windowId || !knownCommitted || !knownPending || tab.pinned || tab.groupId >= 0)
             throw new Error('Chrome workspace marker changed before it could be saved');
         if (!tab.pendingUrl && tab.url === address)
             return;
@@ -1011,7 +1018,7 @@ async function prepareWorkspaceWindow(payload) {
         throw new Error('Chrome tabs or groups changed after the workspace was saved');
     if (!existing.length) {
         const tab = await chrome.tabs.create({windowId: window.id, url, active: false});
-        await waitForWorkspaceMarker(tab.id, window.id, url);
+        await waitForWorkspaceMarker(tab.id, window.id, url, [undefined, '', 'about:blank', 'chrome://newtab/']);
     }
     return {prepared: true};
 }
@@ -1048,7 +1055,8 @@ async function resetReopenedWorkspacePlacement(windowId, url) {
     if (marker.phase === 'placed')
         await updateWorkspaceMarker(windowId, url, 'placed', 'ready');
     else if (marker.phase === 'ready')
-        await waitForWorkspaceMarker(marker.tab.id, windowId, url + '-ready');
+        await waitForWorkspaceMarker(marker.tab.id, windowId, url + '-ready',
+            [marker.tab.url, marker.tab.pendingUrl]);
     await chrome.storage.local.remove(workspacePlacementResetKey(url));
 }
 
@@ -1695,12 +1703,51 @@ async function releaseExpiredIdentifications({automatic = false} = {}) {
     });
 }
 
+// Recovery of a failed scoped placement must prove the existing window,
+// including its exact marker. A storage claim alone is not sufficient after
+// a user removes or moves the marker. This observer never reopens a window.
+async function workspaceResumeRecord(payload, url, stored) {
+    if (!payload.window || (payload.expected_window_id !== undefined &&
+        (!Number.isInteger(payload.expected_window_id) || payload.expected_window_id <= 0)))
+        throw new Error('Invalid workspace resume observation');
+    const windows = markedWorkspaceWindows(await chrome.windows.getAll({populate: true}), url);
+    if (windows.length !== 1 || (payload.expected_window_id !== undefined &&
+        windows[0].id !== payload.expected_window_id))
+        throw new Error('Workspace resume marker does not identify the exact live window');
+    const window = windows[0];
+    const marker = requireWorkspaceMarker(window, url);
+    const activeIndices = tabs => JSON.stringify(tabs.flatMap((tab, index) => tab.active ? [index] : []));
+    const savedActive = activeIndices(payload.window.tabs ?? []);
+    if (stored && (!stored.created || stored.windowId !== window.id || stored.workspaceMarker !== url ||
+        !stored.windowState || reconciliationSignature(stored.windowState) !== reconciliationSignature(payload.window) ||
+        activeIndices(stored.windowState.tabs ?? []) !== savedActive))
+        throw new Error('Workspace resume conflicts with the recorded browser claim');
+    if ((await claimedWindowIds(payload.restore_token)).has(window.id))
+        throw new Error('Workspace resume window is also claimed by another saved window');
+    // The scoped Python recipe includes the active tab as part of its
+    // content identity. Unlike ordinary startup, resume must never move a
+    // window whose selected tab changed or assemble missing tab/group state.
+    const content = workspaceContent(window, url);
+    const tabs = [...content.tabs].sort((left, right) => left.index - right.index);
+    if (activeIndices(tabs) !== savedActive)
+        throw new Error('Workspace resume active tab differs from the archived window');
+    if (restoredUrlErrors(content, payload.window).length ||
+        (await verifyRestoredGroups(window.id, payload.window, content, true)).group_warnings.length)
+        throw new Error('Workspace resume content differs from the archived window');
+    return {...stored, windowId: window.id, created: true, windowState: payload.window,
+        workspaceMarker: url, workspacePlaced: marker.phase === 'placed'};
+}
+
 async function restoredWindowStatus(payload) {
     const restoreToken = payload.restore_token;
     if (!restoreToken)
         throw new Error('restore_token is required');
     const stored = await chrome.storage.session.get(restoreToken);
     let record = restoreRecord(stored[restoreToken]);
+    const resume = payload.workspace_resume === true;
+    const resumeUrl = resume ? workspaceMarkerUrl(payload.marker) : null;
+    if (resume)
+        record = await workspaceResumeRecord(payload, resumeUrl, record);
     if (payload.marker !== undefined) {
         const url = workspaceMarkerUrl(payload.marker);
         if (record && record.workspaceMarker !== url)
@@ -1719,6 +1766,8 @@ async function restoredWindowStatus(payload) {
     if (!record)
         return {exists: false};
     if (!await claimedWindowExists(record.windowId)) {
+        if (resume)
+            throw new Error('Workspace resume window disappeared');
         if (record.preservedCatalog)
             throw new Error('Browser reconciliation needs review: preserved native window is missing; no replacement created');
         await chrome.storage.session.remove(restoreToken);
@@ -1758,8 +1807,14 @@ async function restoredWindowStatus(payload) {
         verification.urls_pending = false;
         verification.url_errors.push('Chrome restore operation was aborted; window preserved');
     }
+    if (resume) {
+        const refreshed = (await chrome.storage.session.get(restoreToken))[restoreToken];
+        record = await workspaceResumeRecord({...payload, expected_window_id: record.windowId},
+            resumeUrl, restoreRecord(refreshed));
+    }
     return {
         exists: true,
+        ...(resume ? {workspace_resume_verified: true} : {}),
         ...(record.operation_context ? {operation_context: record.operation_context, aborted, verification_pending: pending} : {}),
         window_id: record.windowId,
         created: record.created,
@@ -1796,6 +1851,7 @@ async function dispatchAction(message) {
                 'release_window_identification',
                 'scoped_creation_marker',
                 'workspace_switch',
+                'workspace_resume_status',
                 'exact_url_restore',
                 'exact_url_pending',
                 'reuse_only_groups',
