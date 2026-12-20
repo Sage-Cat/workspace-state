@@ -493,7 +493,7 @@ class Matrix:
             validate_inventory(snapshot, self.manifest["workspaces"][key], self.switch._window_recipes, key)
             require(set(self.switch._native_ids(snapshot)) == {row[0] for row in native[key]},
                     f"{key}: native window changed during capture")
-            self.check_archive(archives[key], snapshot, key)
+            self.check_live(archives[key], snapshot, shell_after, key, retained=False)
         return archives, live, native, shell_after
 
     def preflight(self, initial_profile):

@@ -1,7 +1,7 @@
 """Regression tests for the real guest matrix planner, receipts and retry guard."""
 
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import subprocess
 import sys
@@ -412,6 +412,7 @@ class CaptureRetryTests(unittest.TestCase):
         self.matrix.ledger = Mock(return_value={"token": "old"})
         self.matrix.check_config = Mock()
         self.matrix.check_archive = Mock()
+        self.matrix.check_live = Mock()
         self.matrix.native_witnesses = Mock(return_value=self.native)
         self.matrix.switch = SimpleNamespace(_window_recipes=lambda snapshot: snapshot["recipes"],
                                              _native_ids=lambda snapshot: [row[0]["_native_id"] for row in snapshot["recipes"]],
@@ -455,6 +456,7 @@ class CaptureRetryTests(unittest.TestCase):
         self.matrix.session.capture_workspaces.assert_called_once()
         self.assertEqual(self.matrix.capture_retries, 1)
         emit.assert_called_once_with("capture-retry", observation=1, attempt=1, reasons=["capture-lock-busy"])
+        self.matrix.check_live.assert_called_once_with(self.snapshot, self.snapshot, self.shell, "main", retained=False)
 
     def test_capture_retry_rejects_changed_ledger_native_or_archived_identity(self):
         changed = copy.deepcopy(self.archives)
@@ -485,6 +487,56 @@ class CaptureRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(witness.MatrixFailure, "native provider capture failed"):
             self.matrix.observe(MANIFEST["profiles"]["a"], profile="a")
         self.matrix.session.capture_workspaces.assert_called_once()
+
+
+class MatrixPlacementTests(unittest.TestCase):
+    def test_live_frames_use_native_product_tolerance_while_archives_remain_exact(self):
+        from workspace_state import lifecycle_session, restore, workspace_switch
+
+        frame = {"x": 20, "y": 40, "width": 400, "height": 300}
+        monitor = {"index": 0, "connector": "Virtual-1", "identity": {"connector": "Virtual-1"},
+                   "x": 0, "y": 0, "width": 1000, "height": 700, "primary": True}
+        other = {**monitor, "index": 1, "connector": "Virtual-2", "identity": {"connector": "Virtual-2"},
+                 "x": 1000, "primary": False}
+        placement = {"workspace": 0, "workspace_name": "Main", "monitor": 0,
+                     "monitor_identity": monitor["identity"], "monitor_geometry": monitor,
+                     "state": "normal", "geometry": frame, "geometry_relative": frame}
+        saved = {"sessions": [], "terminals": [], "desktop": {"monitors": [monitor, other]},
+                 "file_manager": {"windows": [{"_native_id": 41, "_lifecycle_id": "window-1",
+                                                "locations": ["file:///fixture"], "active_tab": 0,
+                                                "placement": placement}]}}
+        original = copy.deepcopy(saved)
+        live = copy.deepcopy(saved)
+        item = live["file_manager"]["windows"][0]
+        item["_native_id"] = 42
+        item["placement"]["geometry"]["x"] += 1  # Shared relative rectangle changes too.
+        shell = {"available": True, "enable_epoch": "fixture", "monitors": [monitor, other],
+                 "workspaces": [{"index": 0, "name": "Main"}],
+                 "windows": [{"id": 42, "pid": 100, "workspace": 0, "monitor": 0,
+                              "state": "normal", "geometry": item["placement"]["geometry"]}]}
+        matrix = witness.Matrix.__new__(witness.Matrix)
+        matrix.capture_observations = matrix.capture_retries = 0
+        matrix.record_capture_retries = False
+        matrix.config = SimpleNamespace(workspaces={"main": SimpleNamespace(name="Main")})
+        matrix.manifest = {"workspaces": {"main": {"window_kinds": {"nemo": 1}, "desktop_apps": {}, "sessions": 0}}}
+        matrix.storage = SimpleNamespace(capture_lock=lambda **kwargs: nullcontext(), StateBusy=RuntimeError)
+        matrix.session = lifecycle_session
+        matrix.switch = workspace_switch
+        matrix.restore = restore
+        matrix.check_config = Mock()
+        matrix.ledger = Mock(return_value={})
+        matrix.validate_states = Mock(return_value=shell)
+        matrix.read_archives = Mock(return_value={"main": saved})
+        with patch.object(lifecycle_session, "capture_workspaces", return_value=({"Main": live}, {})):
+            archives, actual, _, _ = matrix.observe({"main": "active"})
+            self.assertEqual(actual["main"], live)
+            self.assertEqual(archives["main"], original)
+            self.assertEqual(saved, original)
+            with self.assertRaisesRegex(witness.MatrixFailure, "archived content/placement changed"):
+                matrix.check_archive(saved, live, "main")
+            shell["windows"][0]["monitor"] = 1
+            with self.assertRaisesRegex(witness.MatrixFailure, "content/placement ambiguous or missing"):
+                matrix.observe({"main": "active"})
 
 
 class BusyRetryTests(unittest.TestCase):
