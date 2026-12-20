@@ -47,6 +47,74 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(listed["profiles"], ["focus", "mixed"])
         self.assertEqual(listed["profile_workspaces"], {"focus": ["alpha"], "mixed": ["alpha", "beta"]})
 
+    def test_list_confirms_exact_profile_including_background_states(self):
+        self.config.profiles["quiet"] = {"alpha": "background", "beta": "parked"}
+        self.assertIsNone(self.controller.list()["current_profile"])
+        self.controller.profile("focus")
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+        # A separately initiated state change supersedes the last profile ledger.
+        self.controller.set("alpha", "background")
+        self.assertEqual(self.controller.list()["current_profile"], "quiet")
+        self.controller.set("beta", "active")
+        self.assertIsNone(self.controller.list()["current_profile"])
+
+    def test_list_withholds_profile_during_busy_partial_or_interrupted_state(self):
+        self.controller.profile("focus")
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+        with workspace_switch._switch_lock():
+            listed = self.controller.list()
+            self.assertTrue(listed["busy"])
+            self.assertIsNone(listed["current_profile"])
+        state = self.store.read(self.alpha)
+        state["observed"] = "partial"
+        self.store.write(self.alpha, state)
+        self.assertIsNone(self.controller.list()["current_profile"])
+        self.controller.reconcile("alpha")
+        state = self.store.read(self.alpha)
+        state.update(phase="prioritizing", transition={"token": "interrupted"})
+        state = self.store.write(self.alpha, state)
+        self.assertIsNone(self.controller.list()["current_profile"])
+        state.update(phase="idle", transition=None)
+        state["observation"]["boot_id"] = "old-boot"
+        self.store.write(self.alpha, state)
+        self.assertIsNone(self.controller.list()["current_profile"])
+
+    def test_list_confirms_profile_when_live_windows_change(self):
+        self.controller.profile("focus")
+        self.desktop.return_value = shell(native(11))
+        listed = self.controller.list()
+        self.assertEqual(listed["current_profile"], "focus")
+        self.assertIn("live windows differ", listed["workspaces"][0]["detail"])
+        self.controller.config = Configuration(self.config.workspaces, self.config.profiles, {}, False)
+        self.assertIsNone(self.controller.list()["current_profile"])
+
+    def test_list_disambiguates_duplicate_profiles_only_with_verified_receipt(self):
+        self.config.profiles["alias"] = dict(self.config.profiles["focus"])
+        self.controller.set("beta", "parked")
+        self.assertIsNone(self.controller.list()["current_profile"])
+        self.controller.profile("focus")
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+        self.controller.profile("alias")
+        self.assertEqual(self.controller.list()["current_profile"], "alias")
+        receipt = self.store.read_profile()
+        for invalid in (
+                {"version": True}, {"token": "broken"}, {"id": []}, {"id": "missing"},
+                {"targets": {"alpha": "active", "beta": "active"}}, {"outcomes": {}},
+                {"outcomes": {**receipt["outcomes"], "beta": {"state": "failed", "desired": "parked"}}},
+                {"outcomes": {**receipt["outcomes"], "beta": {"state": "verified", "desired": "active"}}}):
+            with self.subTest(invalid=invalid):
+                self.store.write_profile({**receipt, **invalid})
+                self.assertIsNone(self.controller.list()["current_profile"])
+        path = self.store.root / "profile.json"
+        path.write_text("{", encoding="utf-8")
+        self.assertIsNone(self.controller.list()["current_profile"])
+        self.store.write_profile(receipt)
+        path.chmod(0o644)
+        self.assertIsNone(self.controller.list()["current_profile"])
+        # A unique exact match is independent of the historical ledger.
+        del self.config.profiles["alias"]
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+
     def test_park_and_activate_permanent_slot_and_neighbor(self):
         before = self.store.read(self.beta)
         def close(entry, *, before_effect, record, **kwargs):
@@ -489,6 +557,7 @@ class LegacyFenceTests(TestCase):
             self.assertEqual(cli.main(["lifecycle", "list", "--json"]), 0)
         self.assertFalse(json.loads(output.getvalue())["enabled"])
         self.assertIs(json.loads(output.getvalue())["compact_workspaces"], False)
+        self.assertIsNone(json.loads(output.getvalue())["current_profile"])
 
     def test_missing_configuration_with_retained_intent_fences_legacy_and_ui(self):
         with TemporaryDirectory() as directory:
