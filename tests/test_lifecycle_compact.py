@@ -98,6 +98,73 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(outcomes["alpha"]["state"], "verified")
         self.assertEqual(outcomes["gamma"]["state"], "verified")
 
+    def test_unknown_opening_effect_refuses_only_unaccounted_parking_windows(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "requested",
+                                           "boot_id": "fixture-boot", "epoch": "current"}})
+        self.store.write(self.workspaces["beta"], beta)
+        unexpected = native(40, 0)
+        self.topology["windows"].append(unexpected)
+        before = self.store.read(self.workspaces["alpha"])
+        with self.assertRaisesRegex(StateError, "unaccounted native window prevents parking"):
+            self.controller.set("alpha", "parked")
+        self.session.prepare_park.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+        self.assertEqual(self.store.read(self.workspaces["alpha"]), before)
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], "skipped")
+
+        # A current-session checkpoint proves Gamma's existing native window.
+        gamma = self.controller.set("gamma", "parked")
+        self.assertEqual(gamma["observed"], "parked")
+        self.assertEqual([window["id"] for window in self.windows("Alpha")], [40])
+        self.topology["windows"].remove(unexpected)
+        alpha = self.controller.set("alpha", "parked")
+        self.assertEqual(alpha["observed"], "parked")
+        self.assertEqual(self.names(), ["Beta"])
+
+    def test_unknown_opening_effect_rechecks_parking_after_capture(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "requested",
+                                           "boot_id": "fixture-boot", "epoch": "current"}})
+        self.store.write(self.workspaces["beta"], beta)
+        before = self.store.read(self.workspaces["alpha"])
+
+        def capture_with_late_window(name, token, **kwargs):
+            entry = self.prepare_park(name, token, **kwargs)
+            self.topology["windows"].append(native(41, 0))
+            return entry
+
+        self.session.prepare_park.side_effect = capture_with_late_window
+        with self.assertRaisesRegex(StateError, "unaccounted native window prevents parking"):
+            self.controller.set("alpha", "parked")
+        self.assertEqual(self.store.read(self.workspaces["alpha"]), before)
+        self.session.close_workspace.assert_not_called()
+
+    def test_foreign_opening_window_in_capture_is_rejected_after_it_returns_home(self):
+        beta = self.store.read(self.workspaces["beta"])
+        foreign = native(40, 1)
+        self.topology["windows"].append(foreign)
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "verified", "boot_id": "fixture-boot",
+                              "epoch": "current", "witness": {"id": 40, "pid": 4000, "workspace": 1}}})
+        self.store.write(self.workspaces["beta"], beta)
+        before = self.store.read(self.workspaces["alpha"])["checkpoint"]
+
+        def captured_elsewhere(names):
+            foreign["workspace"] = 0
+            recipes = self.capture_workspaces(names)
+            foreign["workspace"] = 1
+            return recipes
+
+        self.session.capture_workspaces.side_effect = captured_elsewhere
+        results = self.controller.checkpoint(accept_closed=True)
+        self.assertEqual(results["alpha"]["state"], "failed")
+        self.assertIn("windows changed after capture", results["alpha"]["detail"])
+        self.assertEqual(results["gamma"]["state"], "verified")
+        self.assertEqual(self.store.read(self.workspaces["alpha"])["checkpoint"], before)
+
     def names(self):
         return [slot["name"] for slot in self.topology["workspaces"]]
 

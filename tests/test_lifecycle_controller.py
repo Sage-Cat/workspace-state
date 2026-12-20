@@ -404,6 +404,18 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(active["checkpoint_attention"], interrupted["checkpoint_attention"])
         self.assertTrue(active["recovery_attention"])
 
+    def test_adopt_explicitly_clears_persistent_recovery_attention(self):
+        state = self.store.read(self.beta)
+        state.update(checkpoint_attention=["Recovery incomplete"], recovery_attention=["Recovery incomplete"])
+        self.store.write(self.beta, state)
+        self.session.capture_workspace.return_value = recipe()
+        self.controller.adopt("beta")
+        adopted = self.store.read(self.beta)
+        self.assertEqual(adopted["checkpoint_attention"], [])
+        self.assertEqual(adopted["recovery_attention"], [])
+        self.assertEqual(self.controller.checkpoint(workspace_id="beta")["beta"]["state"], "verified")
+        self.assertEqual(self.store.read(self.beta)["checkpoint_attention"], [])
+
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
         state = shell()
         state["workspaces"] = [item for item in state["workspaces"] if item["name"] != "Beta"]

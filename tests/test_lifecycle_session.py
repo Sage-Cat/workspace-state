@@ -474,6 +474,60 @@ class LifecycleSessionTests(unittest.TestCase):
             self.assertEqual(self.receipts["window-1"]["state"], "verified")
             self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
 
+    def test_unresolved_editor_cannot_adopt_local_match_after_unverified_epoch_change(self):
+        from test_vscode import project, record
+        placement = recipe((11, 0, "file:///example"))["file_manager"]["windows"][0]["placement"]
+        saved = {**project(), "_native_id": 11, "placement": placement}
+        snapshot = recipe()
+        snapshot["vscode"] = record(saved)
+        self.window(21, app="code")
+        live = recipe()
+        live["vscode"] = record({**saved, "_native_id": 21, "_vscode_instance": "local"})
+        self.enterContext(patch.object(session.operations, "boot_id", return_value="fixture-boot"))
+        with patch.object(session, "_observe", return_value=(self.state, live, list(switch._window_recipes(live)))), \
+                patch.object(cli, "_restore") as restore:
+            for boot, epoch in (("fixture-boot", "previous-epoch"), (None, "previous-epoch"), ("", "current")):
+                with self.subTest(boot=boot, epoch=epoch):
+                    self.receipts = {"window-1": {"action": "restore", "state": "failed", "epoch": epoch, "boot_id": boot}}
+                    before = copy.deepcopy(self.receipts)
+                    with self.assertRaisesRegex(CommandError, "unverified compositor session"):
+                        self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+                    self.assertEqual(self.receipts, before)
+            restore.assert_not_called()
+
+    def test_real_editor_preflight_refusal_keeps_controller_retryable(self):
+        from test_vscode import project, record
+        from workspace_state import lifecycle, lifecycle_store, vscode
+        placement = recipe((11, 0, "file:///example"))["file_manager"]["windows"][0]["placement"]
+        snapshot = recipe()
+        snapshot["vscode"] = record({**project(), "_native_id": 11, "placement": placement})
+        alpha = lifecycle_store.Workspace("alpha", "Alpha")
+        config = lifecycle_store.Configuration({"alpha": alpha}, {}, {}, enabled=True)
+        with TemporaryDirectory() as directory:
+            store = lifecycle_store.Store(Path(directory) / "lifecycle")
+            controller = lifecycle.Controller(config, store)
+            state = lifecycle_store.initial_state(alpha, desired="parked")
+            state.update(observed="parked", observation={"boot_id": "fixture-boot", "epoch": "current"})
+            parked = store.publish(alpha, state, snapshot)
+            with patch.object(lifecycle, "_ending", return_value=None), \
+                    patch.object(lifecycle_store, "load_config", return_value=config), \
+                    patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"), \
+                    patch.object(vscode, "_marker_directory", return_value=Path(directory)), \
+                    patch.object(vscode, "_target", return_value=placement), \
+                    patch.object(vscode, "_wait_for_live_windows", return_value=[]), \
+                    patch.object(vscode, "_verify_profile", side_effect=CommandError("missing saved profile")) as profile, \
+                    patch.object(vscode, "launch_graphical_service") as launch:
+                for _ in range(2):
+                    with self.assertRaisesRegex(ProviderEffectNotStarted, "missing saved profile"):
+                        controller.set("alpha", "active")
+                    failed = store.read(alpha)
+                    self.assertEqual(failed["checkpoint"], parked["checkpoint"])
+                    self.assertEqual(failed["receipts"]["window-1"]["state"], "not_started")
+                self.assertEqual(profile.call_count, 2)
+                launch.assert_not_called()
+                self.assertEqual(controller.set("alpha", "parked")["observed"], "parked")
+                self.assertEqual(store.read(alpha)["checkpoint"], parked["checkpoint"])
+
     def test_unresolved_restore_requires_positive_evidence_of_a_different_boot(self):
         snapshot = recipe((11, 0, "file:///example/11"))
         receipt = {"action": "restore", "state": "requested", "epoch": "older"}

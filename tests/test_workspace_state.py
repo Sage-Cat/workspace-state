@@ -660,7 +660,7 @@ class MonitorIdentityTests(unittest.TestCase):
             self.assertLess(now[0], 11)
 
     def test_normal_frame_repair_maximizes_exact_mapped_window_then_restores_target(self):
-        target = {"workspace": 1, "monitor": 0, "state": "normal", "geometry": {"x": 20, "y": 30, "width": 800, "height": 600}}
+        target = {"workspace": 1, "workspace_name": "Target", "monitor": 0, "state": "normal", "geometry": {"x": 20, "y": 30, "width": 800, "height": 600}}
         area = {"x": 0, "y": 0, "width": 1200, "height": 900}
         window = {"id": 7, "pid": 42, "workspace": 0, "monitor": 0, "state": "normal", "sticky": False,
                   "geometry": {"x": 20, "y": 30, "width": 400, "height": 300}, "monitor_geometry": area,
@@ -683,8 +683,8 @@ class MonitorIdentityTests(unittest.TestCase):
                 patch.object(desktop, "move_window_result", side_effect=move) as place:
             desktop.repair_normal_placement(7, target, time.monotonic() + 20, failed_handoff="native-handoff:request",
                                             expected_pid=42, expected_epoch="epoch")
-            self.assertEqual([(call.args[1]["workspace"], call.args[1]["state"]) for call in place.call_args_list],
-                             [(0, "maximized"), (1, "normal")])
+            self.assertEqual([(call.args[1]["workspace"], call.args[1]["workspace_name"], call.args[1]["state"])
+                              for call in place.call_args_list], [(0, "Main", "maximized"), (1, "Target", "normal")])
             place.reset_mock()
             for wrong in (dict(failure, status="applied"), dict(failure, window=dict(window, id=8)),
                           dict(failure, message="staged placement lost its current ownership")):

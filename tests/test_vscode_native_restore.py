@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from workspace_state import vscode
 from workspace_state import desktop
-from workspace_state.provider_results import ProviderRestoreError, PlacementPending
+from workspace_state.provider_results import ProviderEffectNotStarted, ProviderRestoreError, PlacementPending
 from workspace_state.util import CommandError
 
 from test_vscode import IDENTITY, PLACEMENT, project, record
@@ -367,16 +367,40 @@ class NativeFolderRetryTests(unittest.TestCase, Harness):
                 place.assert_not_called()
                 self.assertEqual(vscode._read_launch_record(path), witness)
 
-    def test_lifecycle_resume_may_place_unique_exact_local_editor(self):
+    def test_lifecycle_resume_refuses_local_editor_without_positive_claim(self):
         item = saved()
         local = live_window(item, "local", 21)
         local["shell"].update(app_id="code", pid=1000)
         count, error, launch, place = self.drive(item, [local], strict=True, resume_only=True,
                                                  resume_epoch="fixture", retain_launch_record=True)
-        self.assertEqual((count, error), (1, None))
+        self.assertIsNone(count)
+        self.assertIn("no unique verified window", str(error))
         launch.assert_not_called()
-        self.assertEqual([call.args[0] for call in place.call_args_list], [21])
-        self.assertTrue(place.call_args.kwargs["require_local"])
+        place.assert_not_called()
+
+    def test_lifecycle_resume_pending_local_handoff_requires_exact_native_local_witness(self):
+        item = saved()
+        local = live_window(item, "local", 21)
+        local["shell"].update(app_id="code", pid=1000)
+        witness = {"id": 21, "pid": 1000, "workspace": 0}
+        proof = {"handoff_owned": True, "window": witness, "resolved_target": PLACEMENT}
+        with patch.object(desktop, "_winctl", return_value=proof) as read:
+            count, error, launch, place = self.drive(item, [local], strict=True, resume_only=True,
+                                                     resume_epoch="fixture", retain_launch_record=True,
+                                                     previous_handoff="native-handoff:previous")
+            self.assertEqual((count, error), (1, None))
+            self.assertTrue(place.call_args.kwargs["require_local"])
+            self.assertEqual(place.call_args.args[0], 21)
+            self.assertEqual(read.call_args.args[0], ["expectation", "previous"])
+            launch.assert_not_called()
+            for changed in ({**witness, "pid": 1001}, {**witness, "workspace": 1}, {**witness, "id": 22}):
+                read.return_value = {**proof, "window": changed}
+                count, error, launch, place = self.drive(item, [local], strict=True, resume_only=True,
+                                                         resume_epoch="fixture", retain_launch_record=True,
+                                                         previous_handoff="native-handoff:previous")
+                self.assertIsNone(count)
+                launch.assert_not_called()
+                place.assert_not_called()
 
     def test_lifecycle_resume_rechecks_native_pid_and_epoch_before_placement(self):
         window = {**live_window(saved(), "owned", 21)["shell"], "app_id": "code", "pid": 1000}
@@ -476,6 +500,54 @@ class NativeFolderRetryTests(unittest.TestCase, Harness):
                 vscode._place(21, PLACEMENT, deadline, scoped=True)
             self.assertEqual(failed.exception.request_id, "native-handoff:failed")
             repair.assert_not_called()
+
+    def test_fresh_single_lifecycle_editor_preflight_failure_proves_no_effect(self):
+        item = saved()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)), \
+                patch.object(vscode, "_target", return_value=PLACEMENT), \
+                patch.object(vscode, "_wait_for_live_windows", return_value=[]) as companion, \
+                patch.object(vscode, "_verify_profile") as profile, \
+                patch.object(vscode, "_check_resource") as resource, \
+                patch.object(vscode, "_verify_scoped_cold_start") as cold, \
+                patch.object(vscode, "launch_graphical_service") as launch, \
+                patch.object(vscode, "_place") as place:
+            for check in (companion, profile, resource, cold):
+                with self.subTest(check=check):
+                    check.side_effect = CommandError("preflight refused")
+                    with self.assertRaisesRegex(ProviderEffectNotStarted, "preflight refused") as failure:
+                        vscode.restore_vscode(record(item), workspace_switch=True, strict=True,
+                                              switch_token="scoped", retain_launch_record=True, resume_epoch="fixture")
+                    self.assertTrue(failure.exception.results)
+                    check.side_effect = None
+            launch.assert_not_called()
+            place.assert_not_called()
+            # The same refusal with a previous durable claim remains uncertain.
+            path = vscode._launch_record("scoped", 7)
+            vscode._write_launch_record(path, 21, "older")
+            profile.side_effect = CommandError("preflight refused")
+            with self.assertRaisesRegex(ProviderRestoreError, "preflight refused") as failure:
+                vscode.restore_vscode(record(item), workspace_switch=True, strict=True,
+                                      switch_token="scoped", retain_launch_record=True, resume_epoch="fixture")
+            self.assertNotIsInstance(failure.exception, ProviderEffectNotStarted)
+            self.assertEqual(vscode._read_launch_record(path), (21, "older"))
+
+    def test_attempted_lifecycle_launch_failure_is_never_classified_as_no_effect(self):
+        item = saved()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)), \
+                patch.object(vscode, "_target", return_value=PLACEMENT), \
+                patch.object(vscode, "_wait_for_live_windows", return_value=[]), \
+                patch.object(vscode._LiveWindows, "get", return_value=[]), \
+                patch.object(vscode, "_verify_profile"), patch.object(vscode, "_check_resource"), \
+                patch.object(vscode, "_verify_scoped_cold_start"), \
+                patch.object(vscode, "capture_shell", return_value={"available": True, "windows": []}), \
+                patch.object(vscode, "launch_graphical_service", side_effect=CommandError("launch refused")) as launch:
+            with self.assertRaisesRegex(ProviderRestoreError, "launch refused") as failure:
+                vscode.restore_vscode(record(item), workspace_switch=True, strict=True,
+                                      switch_token="scoped", retain_launch_record=True, resume_epoch="fixture")
+            self.assertNotIsInstance(failure.exception, ProviderEffectNotStarted)
+            launch.assert_called_once()
 
 
 if __name__ == "__main__":
