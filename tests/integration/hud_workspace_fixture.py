@@ -57,6 +57,7 @@ def main() -> int:
         for row in state["workspaces"]:
             target = targets[row["id"]]
             row.update(desired=target, observed=target, phase="idle", detail="", runtime=[], windows=0)
+        state["current_profile"] = "gaming"
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(state))
         os.replace(temporary, path)
@@ -72,6 +73,7 @@ def main() -> int:
         # Shell must keep the lifecycle panel open and never call Off/On.
         row = next(row for row in state["workspaces"] if row["id"] == "alpha")
         row.update(desired="active", observed="partial", phase="opening", detail="Synthetic partial restoration")
+        state["current_profile"] = None
         path.write_text(json.dumps(state))
         print("Synthetic partial restoration", file=sys.stderr)
         return 3

@@ -260,6 +260,7 @@ def setup_workspace_fixture(root: Path) -> None:
     state = {'version': 1, 'enabled': True, 'busy': False, 'compact_workspaces': True,
              'profiles': ['professional', 'gaming'],
              'profile_workspaces': {'professional': ['alpha'], 'gaming': ['bravo', 'charlie']},
+             'current_profile': None,
              'workspaces': [row('alpha', 'Alpha', 'active', windows=1,
                                runtime=[{'id': 'worker', 'state': 'running', 'measured': {'populated': True}}]),
                             row('bravo', 'Bravo', 'background'),
@@ -408,9 +409,40 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     record('native-profile-completes-after-observed-state-verification', complete, awaited_list=verifying)
 
     control('workspace-manage')
-    reopened = until(lambda state: reported(state) and selected(state, 'alpha', 'parked')
-                     and all(choice['mapped'] for choice in state['workspaceManage']['rows'][0]['choices']))
-    assert [label['label'] for label in reopened['workspaceManage']['rows'][0]['labels']] == ['Alpha'], reopened
+    def current_profile(state, identifier):
+        return any(item['id'] == identifier and item['current'] and item['selected']
+                   for item in state['workspaceManage']['profileControls'])
+
+    reopened = until(lambda state: reported(state) and current_profile(state, 'gaming')
+                     and visible_members(state) == ['Bravo', 'Charlie'])
+    assert not reopened['workspaceManage']['apply']['reactive'], reopened
+    assert all(not row['slider']['mapped'] for row in reopened['workspaceManage']['rows']), reopened
+    record('native-reopened-manage-selects-verified-current-profile', reopened)
+    ledger_before_preview = commands()
+    control('workspace-click', control='profile', id='professional')
+    preview = until(lambda state: visible_members(state) == ['Alpha']
+                    and state['workspaceManage']['apply']['reactive'])
+    assert any(item['id'] == 'gaming' and item['current'] and not item['selected']
+               for item in preview['workspaceManage']['profileControls']), preview
+    assert any(item['id'] == 'professional' and not item['current'] and item['selected']
+               for item in preview['workspaceManage']['profileControls']), preview
+    assert commands() == ledger_before_preview, commands()
+    control('workspace-click', control='close')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    control('workspace-manage')
+    cancelled_preview = until(lambda state: reported(state) and current_profile(state, 'gaming')
+                              and visible_members(state) == ['Bravo', 'Charlie'])
+    assert not cancelled_preview['workspaceManage']['apply']['reactive'], cancelled_preview
+    assert commands() == [*ledger_before_preview, ['lifecycle', 'list', '--json']], commands()
+    record('native-profile-preview-cancel-keeps-current-selection', cancelled_preview, draft=preview)
+    control('workspace-click', control='profile', id=None)
+    custom = until(lambda state: reported(state) and selected(state, 'alpha', 'parked')
+                   and all(row['slider']['mapped'] for row in state['workspaceManage']['rows']))
+    assert not custom['workspaceManage']['apply']['reactive'], custom
+    assert [label['label'] for label in custom['workspaceManage']['rows'][0]['labels']] == ['Alpha'], custom
+    assert any(item['id'] == 'gaming' and item['current'] and not item['selected']
+               for item in custom['workspaceManage']['profileControls']), custom
+    record('native-custom-choice-shows-sliders-with-current-profile-still-indicated', custom)
     control('workspace-click', control='choice', id='alpha', target='active')
     until(lambda state: selected(state, 'alpha', 'active') and state['workspaceManage']['apply']['reactive'])
     control('workspace-click', control='apply')
