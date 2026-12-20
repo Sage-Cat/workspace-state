@@ -138,3 +138,31 @@ After a same-boot compositor restart, an interrupted activation can still
 require explicit activation retry before parking if its original witnesses
 belong to the previous epoch. This conservative recovery path preserves
 the archive and avoids authorizing rollback without current absence evidence.
+
+## Profile transition and editor recovery validation
+
+- A disposable Ubuntu guest reproduced a folder editor's failed native resize.
+  The editor had already opened on a different workspace, with its exact
+  project and editor metadata intact. Retrying the same opening selected the
+  recorded companion and native window. A bounded maximize and normal-frame
+  cycle recovered the saved geometry without changing the other windows.
+  Terminal placement status is now observed for the compositor's verification
+  budget. Unresolved launches protect the affected workspace's checkpoint and
+  forced parking journal.
+- The final candidate passed 2,422 Python tests and both browser and editor
+  protocol suites. The profile dialog passed 119 package tests and 31 isolated
+  GNOME scenarios, including named membership, Custom controls, failed status
+  refresh and the Overview dismissal barrier.
+- The real disposable guest restored all 14 windows of the selected profile
+  on a new graphical login. All 25 ordered pairs of five profiles and all
+  nine ordered pairs of the three individual workspace states completed
+  automatically on the same installed revision. Each edge checked the
+  observed state and slot order, exact application content and display/frame
+  placement, preservation of common window IDs and PIDs, and all 24 independent
+  saved window recipes. Individual-state tests also checked populated owned
+  units and the available kernel CPU weight.
+- Two concurrent requests for the same profile resulted in one completed switch
+  and one busy refusal. The selected workspace's two managed cgroups became
+  absent, releasing approximately 138 MB of measured cgroup memory. The five
+  retained native windows stayed unchanged. These fixture measurements do not
+  attribute GPU or shared application memory to individual workspaces.
