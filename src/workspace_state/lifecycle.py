@@ -480,6 +480,18 @@ class Controller:
                for wid, window in targets.items()):
             raise StateError(uncertain[workspace.name] + "; an unaccounted native window prevents parking")
 
+    def _prepare_forced_parking(self, workspace: Workspace, state: dict, token: str) -> dict:
+        entry = lifecycle_force_park.prepare(workspace.name, token)
+        shell = desktop.capture_shell()
+        # Validate against the earlier checkpoint/journal, before the new
+        # forced entry can itself authorize a newly arrived window.
+        self._check_parking_opening(workspace, state, shell)
+        _, windows, _ = lifecycle_force_park._inventory(shell, workspace.name)
+        if (any(entry.get(key) != value for key, value in _observed(shell).items())
+                or entry["originals"] != workspace_switch._witness(windows)):
+            raise StateError("Workspace windows changed during forced parking preparation")
+        return entry
+
     def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
                    workspace_id: str | None = None) -> dict:
         if accept_closed and final:
@@ -700,7 +712,7 @@ class Controller:
                     snapshot = self._session().capture_workspace(workspace.name)
                 except (CommandError, OSError, ValueError):
                     snapshot = None
-                entry = lifecycle_force_park.prepare(workspace.name, token)
+                entry = self._prepare_forced_parking(workspace, state, token)
                 capture_attention = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
             shell = desktop.capture_shell()
             self._check_parking_opening(workspace, state, shell)
@@ -711,7 +723,7 @@ class Controller:
                 if not (accept_live_departure and _same_observation(state, shell)
                         and state.get("checkpoint_observation") == _observed(shell)
                         and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == _current_boot_id()):
-                    entry = lifecycle_force_park.prepare(workspace.name, token)
+                    entry = self._prepare_forced_parking(workspace, state, token)
                     snapshot = None
                     capture_attention.append("Previous checkpoint retained because earlier windows are missing")
                 else:
@@ -751,7 +763,7 @@ class Controller:
                     if isinstance(error, StateError):
                         raise
                     before()
-                    forced = lifecycle_force_park.prepare(workspace.name, entry["token"])
+                    forced = self._prepare_forced_parking(workspace, state, entry["token"])
                     if (forced["boot_id"] != entry["boot_id"] or forced["epoch"] != entry["epoch"]):
                         raise StateError("workspace session changed during parking") from error
                     state["transition"] = forced
