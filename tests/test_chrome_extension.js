@@ -1795,6 +1795,159 @@ async function testWorkspaceArchive() {
     reset();
 }
 
+async function testWorkspaceMarkerPendingTransition() {
+    const marker = 'e'.repeat(64);
+    const url = context.workspaceMarkerUrl(marker);
+    const destination = url + '-ready';
+    const setup = () => {
+        reset();
+        const target = chromeWindow(55, ['https://example.test/document', url]);
+        const neighbor = chromeWindow(56, ['https://example.test/document']);
+        windows = [target, neighbor];
+        return {target, neighbor, tab: target.tabs[1]};
+    };
+    {
+        const {target, neighbor, tab} = setup();
+        const untouched = structuredClone(neighbor);
+        let samples = 0;
+        // Native Chrome may continue reporting the *pending* previous
+        // fragment even after tabs.update acknowledges the new state.
+        onNavigate = (item, requested) => {
+            assert.equal(requested, destination);
+            item.url = url;
+            item.pendingUrl = url;
+            onSleep = () => {
+                if (++samples === 1)
+                    item.pendingUrl = destination;
+                else {
+                    item.url = destination;
+                    delete item.pendingUrl;
+                    onSleep = null;
+                }
+            };
+        };
+        await context.updateWorkspaceMarker(target.id, url, 'parked', 'ready');
+        assert.equal(tab.url, destination);
+        assert.equal(samples, 2);
+        assert.equal(navigations.length, 1);
+        assert.equal(createdWindows.length, 0);
+        assert.deepEqual(neighbor, untouched);
+    }
+    {
+        const {target, tab} = setup();
+        // The previous phase itself may have been observed in pendingUrl
+        // while an older fragment remained committed.
+        tab.pendingUrl = destination;
+        onNavigate = (item, requested) => {
+            assert.equal(requested, url + '-placed');
+            item.url = url;
+            item.pendingUrl = destination;
+            onSleep = () => {
+                item.url = requested;
+                delete item.pendingUrl;
+                onSleep = null;
+            };
+        };
+        await context.updateWorkspaceMarker(target.id, url, 'ready', 'placed');
+        assert.equal(tab.url, url + '-placed');
+    }
+    for (const change of [
+        item => { item.pendingUrl = 'https://example.test/foreign'; },
+        item => { item.url = 'https://example.test/foreign'; },
+        item => { item.pendingUrl = context.workspaceMarkerUrl('f'.repeat(64)); },
+        item => { item.pinned = true; },
+        item => { item.groupId = 9; },
+        item => { item.windowId = 56; },
+    ]) {
+        const {target} = setup();
+        onNavigate = change;
+        await assert.rejects(() => context.updateWorkspaceMarker(target.id, url, 'parked', 'ready'),
+            /Chrome workspace marker changed before it could be saved/);
+        assert.equal(createdWindows.length, 0);
+        assert.equal(navigations.length, 1);
+    }
+    {
+        const {target} = setup();
+        onNavigate = item => { item.url = url; item.pendingUrl = url; };
+        await assert.rejects(() => context.updateWorkspaceMarker(target.id, url, 'parked', 'ready'),
+            /did not commit/);
+        assert.equal(sleepCount, 50);
+    }
+    reset();
+}
+
+async function testWorkspaceResumeStatusIsStrictlyObservational() {
+    reset();
+    const original = chromeWindow(61, ['https://example.test/document', 'https://example.test/guide']);
+    const saved = await context.captureWindow(original, 0);
+    const marker = 'f'.repeat(64);
+    const url = context.workspaceMarkerUrl(marker);
+    const target = chromeWindow(62, ['https://example.test/document', 'https://example.test/guide', url + '-ready']);
+    const neighbor = chromeWindow(63, ['https://example.test/document']);
+    windows = [target, neighbor];
+    const token = 'park:Default:window-1';
+    const record = {windowId: target.id, created: true, windowState: saved, workspaceMarker: url};
+    session[token] = record;
+    const request = extra => context.dispatch({action: 'restore_status', payload: {
+        restore_token: token, window: saved, marker, workspace_resume: true, ...extra}});
+    const prior = structuredClone(windows);
+    const status = await request({expected_window_id: target.id});
+    assert.equal(status.workspace_resume_verified, true);
+    assert.equal(status.urls_restored, true);
+    assert.equal(status.window_id, target.id);
+    assert.equal(status.workspace_placed, false);
+    assert.deepEqual(windows, prior);
+    assert.deepEqual(session[token], record);
+    await assert.rejects(() => request({expected_window_id: neighbor.id}), /exact live window/);
+
+    // After a worker reload, only the exact live marker plus the archived
+    // content can establish the claim; there is no replacement creation.
+    delete session[token];
+    assert.equal((await request()).workspace_resume_verified, true);
+    assert.equal(Object.hasOwn(session, token), false);
+    session[token] = record;
+    const clone = chromeWindow(64, ['https://example.test/document', url + '-ready']);
+    windows.push(clone);
+    await assert.rejects(() => request({expected_window_id: target.id}), /exact live window/);
+    windows.pop();
+    target.tabs[2].pinned = true;
+    await assert.rejects(request, /no longer a disposable tab/);
+    target.tabs[2].pinned = false;
+    target.tabs[0].url = 'https://example.test/changed';
+    await assert.rejects(request, /content differs/);
+    target.tabs[0].url = 'https://example.test/document';
+    target.tabs[0].active = false;
+    target.tabs[1].active = true;
+    await assert.rejects(request, /active tab differs/);
+    target.tabs[0].active = true;
+    target.tabs[1].active = false;
+    // Even if the first marker/content sample was good, a later change
+    // must be noticed by the final resample before reporting a positive claim.
+    onGetWindow = () => {
+        target.tabs[0].active = false;
+        target.tabs[1].active = true;
+    };
+    await assert.rejects(request, /active tab differs/);
+    onGetWindow = null;
+    target.tabs[0].active = true;
+    target.tabs[1].active = false;
+    const markerTab = target.tabs.pop();
+    // A still-live record with matching user tabs alone cannot authorize
+    // a misplaced-window recovery after the marker is removed.
+    await assert.rejects(request, /exact live window/);
+    target.tabs.push(markerTab);
+    session[token] = {...record, windowId: neighbor.id};
+    await assert.rejects(request, /conflicts with the recorded browser claim/);
+    session[token] = record;
+    windows.splice(windows.indexOf(target), 1);
+    await assert.rejects(request, /exact live window/);
+    assert.deepEqual(session[token], record);
+    assert.equal(createdWindows.length, 0);
+    assert.equal(navigations.length, 0);
+    assert.equal(removedWindows.length, 0);
+    reset();
+}
+
 async function testReopenedPlacedWorkspaceNeedsPlacement() {
     for (const interrupt of [false, true]) {
         reset();
@@ -1964,6 +2117,8 @@ async function testInterruptedNativeWorkspaceGroup() {
 
 async function main() {
     await testWorkspaceArchive();
+    await testWorkspaceMarkerPendingTransition();
+    await testWorkspaceResumeStatusIsStrictlyObservational();
     await testReopenedPlacedWorkspaceNeedsPlacement();
     await testInterruptedNativeWorkspaceGroup();
     await testWorkspaceGroupsOfRewrittenPages();

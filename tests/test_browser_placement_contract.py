@@ -86,6 +86,78 @@ class IdenticalNativeWindowsTests(unittest.TestCase):
         self.assertEqual(snapshot, original)
 
 
+class WorkspaceResumePlacementTests(unittest.TestCase):
+    def setUp(self):
+        self.window = {"id": "window-3", "type": "normal"}
+        self.status = {"exists": True, "created": True, "window_id": 71, "workspace_resume_verified": True,
+                       "workspace_placed": False, "urls_restored": True, "group_warnings": []}
+        self.guard = Mock()
+        self.target = {"workspace": 2, "monitor": 0}
+
+    def resume(self):
+        return browser.resume_workspace_placement(profile="Default", window=self.window,
+            restore_token="token:Default:window-3", app_id="google-chrome",
+            placement=self.target, expected_window_id=71, authority_guard=self.guard)
+
+    def test_exact_claim_uses_only_read_only_status_and_existing_native_placement(self):
+        def place(**options):
+            self.assertEqual(options["chrome_window_id"], 71)
+            self.assertEqual(options["placement"], self.target)
+            self.assertFalse(options["require_current_workspace"])
+            self.assertTrue(options["workspace_switch"])
+            options["content_guard"]()
+            return True
+
+        with (patch.object(browser, "browser_companion_info", return_value={"capabilities": ["workspace_resume_status"]}),
+              patch.object(browser, "request_browser", return_value=self.status) as request,
+              patch.object(browser, "_place_browser_window", side_effect=place) as effect):
+            result = self.resume()
+        self.assertTrue(result.success)
+        self.assertFalse(result.created)
+        self.assertTrue(result.reused)
+        effect.assert_called_once()
+        self.assertEqual(request.call_count, 3)
+        for call in request.call_args_list:
+            self.assertEqual(call.args[0], "restore_status")
+            self.assertTrue(call.args[1]["workspace_resume"])
+            self.assertEqual(call.args[1]["expected_window_id"], 71)
+
+    def test_refuses_missing_or_changed_claim_and_old_companion_without_placement(self):
+        for change in ({"exists": False}, {"workspace_resume_verified": False}, {"window_id": 72},
+                       {"urls_restored": False}, {"group_warnings": ["changed"]}):
+            with (self.subTest(change=change),
+                  patch.object(browser, "browser_companion_info", return_value={"capabilities": ["workspace_resume_status"]}),
+                  patch.object(browser, "request_browser", return_value={**self.status, **change}),
+                  patch.object(browser, "_place_browser_window") as effect):
+                with self.assertRaises(browser.BrowserUnavailable):
+                    self.resume()
+                effect.assert_not_called()
+        with (patch.object(browser, "browser_companion_info", return_value={"capabilities": ["workspace_switch"]}),
+              patch.object(browser, "request_browser") as request,
+              patch.object(browser, "_place_browser_window") as effect):
+            with self.assertRaises(browser.BrowserUnavailable):
+                self.resume()
+            request.assert_not_called()
+            effect.assert_not_called()
+
+    def test_claim_disappearance_after_identification_aborts_before_native_move(self):
+        moved = []
+
+        def place(**options):
+            options["content_guard"]()
+            moved.append(options["chrome_window_id"])
+            return True
+
+        with (patch.object(browser, "browser_companion_info", return_value={"capabilities": ["workspace_resume_status"]}),
+              patch.object(browser, "request_browser", side_effect=[self.status, {"exists": False}]) as request,
+              patch.object(browser, "_place_browser_window", side_effect=place)):
+            with self.assertRaises(browser.BrowserUnavailable):
+                self.resume()
+        self.assertEqual(moved, [])
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(all(call.args[0] == "restore_status" for call in request.call_args_list))
+
+
 COMPANION_0_6_0 = frozenset("""
     capture list_windows restore_window recreate_window restore_status identify_window focus_window
     release_window_identification close_restored_window scoped_creation_marker workspace_switch

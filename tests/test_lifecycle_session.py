@@ -373,6 +373,123 @@ class LifecycleSessionTests(unittest.TestCase):
                 self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
             restore.assert_called_once()
 
+    def chrome_resume_fixture(self):
+        saved = {"id": "window-3", "_native_id": 11, "workspace": "Alpha", "workspace_index": 0,
+                 "monitor": {"index": 0, "connector": "HDMI-1"}, "geometry": FRAME, "state": "normal",
+                 "type": "normal", "incognito": False, "groups": [],
+                 "tabs": [{"url": "https://example.test/notes", "active": True, "pinned": False, "group": None}]}
+        snapshot = recipe()
+        profile = {"profile": "Default", "app_id": "google-chrome", "windows": [saved]}
+        snapshot["browsers"] = {"google_chrome": {"available": True, "profiles": [profile], "errors": []}}
+        self.window(21, 1, app="google-chrome", pid=4321)
+        self.window(22, 1, app="google-chrome", pid=4321)
+        inherited = {"action": "restore", "state": "failed", "epoch": "current", "boot_id": "fixture-boot",
+                     "evidence": [{"provider": "chrome", "identity": {"state": "failed"}}]}
+        self.receipts = {"window-1": copy.deepcopy(inherited)}
+        self.enterContext(patch.object(session.operations, "boot_id", return_value="fixture-boot"))
+
+        def observe(name, before_effect):
+            live = recipe()
+            if self.state["windows"][0]["workspace"] == 0:
+                item = {**saved, "_native_id": 21, "_browser_window_id": 71}
+                live["browsers"] = {"google_chrome": {"available": True, "errors": [],
+                                    "profiles": [{**profile, "windows": [item]}]}}
+            return copy.deepcopy(self.state), live, list(switch._window_recipes(live))
+
+        self.enterContext(patch.object(session, "_observe", side_effect=observe))
+        return snapshot, inherited
+
+    def test_failed_chrome_placement_resumes_only_the_verified_claim_without_launching(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        neighbor = copy.deepcopy(self.state["windows"][1])
+        verified = PhaseEvidence(EvidenceState.VERIFIED)
+
+        def resume(**options):
+            self.assertEqual(options["expected_window_id"], 71)
+            self.assertEqual(options["profile"], "Default")
+            self.assertEqual(options["restore_token"], "token:Default:window-3")
+            self.assertEqual(options["placement"]["workspace"], 0)
+            self.assertEqual(self.receipts["window-1"], inherited)
+            self.state["windows"][0]["workspace"] = 0
+            return ProviderItemResult("chrome", "Default/window-3", verified, verified, verified, reused=True)
+
+        with (patch.object(session.browser, "workspace_resume_status", return_value={"exists": True, "window_id": 71}) as status,
+              patch.object(session.browser, "resume_workspace_placement", side_effect=resume) as effect,
+              patch.object(session, "_clear_browser_marker") as clear,
+              patch.object(cli, "_restore") as launch):
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            launch.assert_not_called()
+            effect.assert_called_once()
+            self.assertEqual(status.call_args.kwargs["expected_window_id"], 71)
+            self.assertEqual(self.state["windows"][1], neighbor)
+            self.assertEqual(self.receipts["window-1"]["state"], "verified")
+            self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
+            clear.assert_called_once()
+            self.assertEqual(clear.call_args.kwargs["browser_id"], 71)
+
+    def test_failed_chrome_claim_refusal_preserves_the_existing_journal_and_window(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        before = copy.deepcopy(self.state)
+        with (patch.object(session.browser, "workspace_resume_status", side_effect=session.browser.BrowserUnavailable("missing claim")),
+              patch.object(session.browser, "resume_workspace_placement") as effect,
+              patch.object(cli, "_restore") as launch):
+            with self.assertRaisesRegex(session.browser.BrowserUnavailable, "missing claim"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            effect.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(self.receipts, {"window-1": inherited})
+            self.assertEqual(self.state, before)
+
+    def test_failed_chrome_claim_does_not_move_into_an_unclaimed_identical_window(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        self.window(23, 0, app="google-chrome", pid=4321)
+        live = copy.deepcopy(snapshot)
+        live["browsers"]["google_chrome"]["profiles"][0]["windows"][0].update(
+            _native_id=23, _browser_window_id=72)
+        before = copy.deepcopy(self.state)
+        with (patch.object(session, "_observe", return_value=(self.state, live, list(switch._window_recipes(live)))),
+              patch.object(cli, "request_browser", return_value={"exists": True, "window_id": 71}),
+              patch.object(session.browser, "workspace_resume_status", return_value={"window_id": 71}),
+              patch.object(session.browser, "resume_workspace_placement") as effect,
+              patch.object(cli, "_restore") as launch):
+            with self.assertRaisesRegex(CommandError, "conflicts with its existing restore claim"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            effect.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(self.receipts, {"window-1": inherited})
+            self.assertEqual(self.state, before)
+
+    def test_failed_chrome_receipt_can_adopt_verified_local_window_with_removed_marker(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        self.state["windows"][0]["workspace"] = 0
+        before = copy.deepcopy(self.state)
+        with (patch.object(cli, "request_browser", return_value={"exists": False}) as status,
+              patch.object(session.browser, "resume_workspace_placement") as effect,
+              patch.object(session.browser, "workspace_resume_status") as strict,
+              patch.object(session, "_clear_browser_marker") as clear,
+              patch.object(cli, "_restore") as launch):
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            effect.assert_not_called()
+            strict.assert_not_called()
+            launch.assert_not_called()
+            status.assert_called_once()
+            clear.assert_called_once()
+            self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
+            self.assertEqual(self.state, before)
+
+    def test_failed_chrome_claim_from_unverified_epoch_cannot_resume(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        inherited["epoch"] = "other"
+        self.receipts = {"window-1": inherited}
+        with (patch.object(session.browser, "workspace_resume_status") as status,
+              patch.object(session.browser, "resume_workspace_placement") as effect,
+              patch.object(cli, "_restore") as launch):
+            with self.assertRaisesRegex(CommandError, "unverified compositor session"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            status.assert_not_called()
+            effect.assert_not_called()
+            launch.assert_not_called()
+
     def test_unfinished_editor_uses_resume_only_and_retains_the_previous_receipt_on_failure(self):
         from test_vscode import project, record
 

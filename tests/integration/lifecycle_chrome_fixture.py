@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import time
 import uuid
+from unittest.mock import patch
 
 from companion_smoke import (SkipCompanion, chrome, chrome_worker_evaluator,
                              seed_identical_tabs, wait_for)
@@ -17,7 +18,7 @@ PROFILE = 'Default'
 
 
 def scenario(root: Path, output: Path, call, cdp, extension_id, fixture_url, mapping) -> dict:
-    from workspace_state import browser, desktop, lifecycle, lifecycle_store, snapshot_view
+    from workspace_state import browser, cli, desktop, lifecycle, lifecycle_store, snapshot_view
     from workspace_state.provider_results import native_handoff_token, placement_accepted
 
     evaluate = chrome_worker_evaluator(cdp, extension_id)
@@ -105,7 +106,7 @@ def scenario(root: Path, output: Path, call, cdp, extension_id, fixture_url, map
     initialized = invoke(controller.checkpoint, initialize=True, workspace_id='two')
     assert initialized['two']['state'] == 'verified', initialized
     original_id = target_id
-    for repeat in range(2):
+    for repeat in range(3):
         trace = {'cycle': repeat + 1, 'original_native_id': original_id}
         evidence['cycles'].append(trace)
         write_evidence()
@@ -131,7 +132,69 @@ def scenario(root: Path, output: Path, call, cdp, extension_id, fixture_url, map
         trace.update(parked_verified=True, login_and_checkpoint_fenced=True, exact_closed_marker=True)
         write_evidence()
 
-        activated = invoke(controller.set, 'two', 'active')
+        if repeat == 2:
+            # Interrupt after Chrome has opened and verified its content, but
+            # before native placement. This is a real marked Chrome window,
+            # not a simulated provider recipe or native identity.
+            call('TestControl', json.dumps({'action': 'activate', 'workspace': sibling_placement['workspace']}))
+            with patch.object(browser, '_place_browser_window', return_value=False) as refused:
+                try:
+                    invoke(controller.set, 'two', 'active')
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                else:
+                    raise AssertionError('injected native Chrome placement failure was not reported')
+                assert refused.call_count == 1
+            partial = store.read(workspace)
+            assert partial['observed'] == 'partial' and partial['phase'] == 'opening'
+            assert partial['checkpoint'] == digest
+            escaped, = set(shell_windows()) - {sibling_id}
+            before = capture()
+            sibling_unchanged(before)
+            assert signature(before[escaped]) == content
+            escaped_browser_id = before[escaped]['_browser_window_id']
+            escaped_tabs = runtime_identity(escaped_browser_id)
+            claim = browser.workspace_resume_status(PROFILE, recipe, token, expected_window_id=escaped_browser_id)
+            assert claim['workspace_placed'] is False
+            if shell_windows()[escaped]['workspace'] == 1:
+                # Chrome may itself choose the previous workspace on this
+                # version. Establish the intended wrong-workspace fixture
+                # using only the exact newly claimed native window.
+                misplaced = desktop.move_window_result(escaped, {
+                    'workspace': sibling_placement['workspace'], 'monitor': sibling_placement['monitor'],
+                    'state': 'maximized', 'stage_before_handoff': True}, timeout=10)
+                assert placement_accepted(misplaced), misplaced
+                if misplaced.get('status') != 'verified':
+                    pending_token = native_handoff_token(misplaced)
+                    assert pending_token and desktop.wait_for_scoped_handoff(pending_token, time.monotonic() + 15)
+            assert shell_windows()[escaped]['workspace'] != 1
+            assert len(marker_tabs(marker, closed=False)) == 1
+            trace.update(interrupted_placement=True, misplaced_native_id=escaped,
+                         claimed_content_verified=True)
+            write_evidence()
+
+            original_request = browser.request_browser
+            actions = []
+
+            def observe_request(action, *args, **kwargs):
+                actions.append(action)
+                assert action not in {'restore_window', 'recreate_window'}, action
+                return original_request(action, *args, **kwargs)
+
+            with (patch.object(browser, 'request_browser', side_effect=observe_request),
+                  patch.object(cli, 'request_browser', side_effect=observe_request),
+                  patch.object(cli, 'ensure_browser_profiles') as launch):
+                activated = invoke(controller.reconcile, 'two')
+                launch.assert_not_called()
+            assert 'restore_status' in actions
+            assert set(shell_windows()) == {sibling_id, escaped}
+            restored = capture()
+            assert restored[escaped]['_browser_window_id'] == escaped_browser_id
+            assert runtime_identity(escaped_browser_id) == escaped_tabs
+            trace.update(resume_existing_claim=True, no_creation_request=True,
+                         resume_preserved_tab_identity=True)
+        else:
+            activated = invoke(controller.set, 'two', 'active')
         assert activated['observed'] == 'active' and activated['phase'] == 'idle', activated
         observed = capture()
         assert len(observed) == 2
