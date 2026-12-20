@@ -63,6 +63,10 @@ def main() -> int:
         (runtime / "profile-completed").touch()
         print(json.dumps({id_: {"state": "verified", "desired": target} for id_, target in targets.items()}))
         return 0
+    if argv == ["lifecycle", "profile", "professional"]:
+        print(json.dumps({id_: {"state": "failed", "desired": target, "detail": "Synthetic profile failure"}
+                          for id_, target in {"alpha": "active", "bravo": "parked", "charlie": "parked"}.items()}))
+        return 3
     if argv == ["lifecycle", "set", "alpha", "active"]:
         # Return a real partial status and a still-valid lifecycle list. The
         # Shell must keep the lifecycle panel open and never call Off/On.

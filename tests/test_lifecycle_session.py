@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from workspace_state import cli, desktop, lifecycle_session as session, social_apps, workspace_switch as switch
 from workspace_state.provider_results import (
-    EvidenceState, PhaseEvidence, ProviderCount, ProviderEffectNotStarted, ProviderItemResult,
+    EvidenceState, PhaseEvidence, ProviderCount, ProviderEffectNotStarted, ProviderItemResult, ProviderRestoreError,
 )
 from workspace_state.util import CommandError
 
@@ -372,6 +372,107 @@ class LifecycleSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(CommandError, "unresolved"):
                 self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
             restore.assert_called_once()
+
+    def test_unfinished_editor_uses_resume_only_and_retains_the_previous_receipt_on_failure(self):
+        from test_vscode import project, record
+
+        saved = {**project(), "_native_id": 11,
+                 "placement": recipe((11, 0, "file:///example"))["file_manager"]["windows"][0]["placement"]}
+        snapshot = recipe()
+        snapshot["vscode"] = record(saved)
+        self.window(21, 1, app="code")
+        inherited = {"action": "restore", "state": "failed", "epoch": "current", "boot_id": "fixture-boot",
+                     "evidence": [{"provider": "vscode", "placement": {"state": "waiting", "request_id": "native-handoff:previous"}}]}
+        self.receipts = {"window-1": copy.deepcopy(inherited)}
+        self.enterContext(patch.object(session.operations, "boot_id", return_value="fixture-boot"))
+
+        def observe(name, before_effect):
+            current = self.state["windows"][0]
+            live = recipe()
+            if current["workspace"] == 0:
+                live["vscode"] = record({**saved, "_native_id": 21, "_vscode_instance": "exact"})
+            return copy.deepcopy(self.state), live, list(switch._window_recipes(live))
+
+        def resume(_one, args):
+            self.assertTrue(args.vscode_resume_only)
+            self.assertEqual(args.vscode_resume_epoch, "current")
+            self.assertEqual(args.vscode_previous_handoff, "native-handoff:next")
+            self.assertEqual(args.switch_token, "token")
+            self.assertEqual(self.receipts["window-1"]["evidence"], inherited["evidence"])
+            self.state["windows"][0]["workspace"] = 0
+            return {"vscode": good_evidence(21)}
+
+        with patch.object(session, "_observe", side_effect=observe), \
+                patch.object(cli, "_restore", side_effect=ProviderEffectNotStarted("still waiting")) as restore:
+            with self.assertRaisesRegex(CommandError, "still waiting"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            self.assertTrue(restore.call_args.args[1].vscode_resume_only)
+            self.assertEqual(self.receipts, {"window-1": inherited})
+            # Even if the local frame/content now looks identical, the
+            # provider must resolve its existing ownership and handoff first.
+            self.state["windows"][0]["workspace"] = 0
+            with self.assertRaisesRegex(CommandError, "still waiting"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            self.assertEqual(self.receipts, {"window-1": inherited})
+            self.state["windows"][0]["workspace"] = 1
+            pending = ProviderItemResult("vscode", "1", placement=PhaseEvidence(
+                EvidenceState.WAITING, "repair pending", True, "native-handoff:next"))
+            restore.side_effect = ProviderRestoreError("new request pending", [pending])
+            with self.assertRaisesRegex(CommandError, "new request pending"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            self.assertEqual(restore.call_args.args[1].vscode_previous_handoff, "native-handoff:previous")
+            self.assertEqual(self.receipts["window-1"]["evidence"], inherited["evidence"])
+            self.assertEqual(self.receipts["window-1"]["resume_evidence"], [pending.to_dict()])
+            restore.side_effect = resume
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            self.assertEqual(restore.call_count, 4)
+            self.assertEqual(self.receipts["window-1"]["state"], "verified")
+            self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
+
+    def test_marker_bearing_editor_can_be_observed_only_while_resuming_its_own_receipt(self):
+        from test_vscode import project, record
+        from test_vscode_native_restore import live_window
+        from workspace_state import vscode
+
+        placement = recipe((11, 0, "file:///example"))["file_manager"]["windows"][0]["placement"]
+        saved = {**project(kind="workspace", workspace_file="file:///example/project.code-workspace"),
+                 "_native_id": 11, "placement": placement,
+                 "editor_uris": ["file:///example/text.md"], "_text_editor_uris": ["file:///example/text.md"]}
+        snapshot = recipe()
+        snapshot["vscode"] = record(saved)
+        self.window(21, app="code")
+        self.state["windows"][0].update(geometry_relative=FRAME)
+        marker, _ = vscode._marker_for("token", 11)
+        current = live_window(saved, "exact-instance", 21, texts=[], markers=[marker])
+        current["shell"] = self.state["windows"][0]
+        self.receipts = {"window-1": {"action": "restore", "state": "requested", "epoch": "current",
+                                       "boot_id": "fixture-boot"}}
+        self.enterContext(patch.object(session.operations, "boot_id", return_value="fixture-boot"))
+
+        def capture(**kwargs):
+            live = recipe()
+            live["vscode"] = vscode.capture_vscode(self.state, include_native_ids=True,
+                                                    native_window_ids=kwargs["native_window_ids"])
+            return live
+
+        self.capture.side_effect = capture
+        def resume(_snapshot, args):
+            self.assertTrue(args.vscode_resume_only)
+            current["workspace_launch_markers"] = []
+            current["editor_uris"] = current["text_editor_uris"] = saved["editor_uris"]
+            return {"vscode": good_evidence(21)}
+
+        with TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)), \
+                patch.object(vscode._LiveWindows, "get", return_value=[current]), \
+                patch.object(vscode, "_verify_native_image"), \
+                patch.object(cli, "_restore", side_effect=resume) as restore:
+            with self.assertRaisesRegex(CommandError, "restoration is still in progress"):
+                session.capture_workspace("Alpha")
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            restore.assert_called_once()
+            self.assertEqual(self.receipts["window-1"]["state"], "verified")
+            self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
 
     def test_unresolved_restore_requires_positive_evidence_of_a_different_boot(self):
         snapshot = recipe((11, 0, "file:///example/11"))

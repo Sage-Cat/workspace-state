@@ -1,13 +1,16 @@
 import shutil
 import tempfile
 import unittest
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from workspace_state import vscode
-from workspace_state.provider_results import ProviderRestoreError
+from workspace_state import desktop
+from workspace_state.provider_results import ProviderRestoreError, PlacementPending
+from workspace_state.util import CommandError
 
-from test_vscode import PLACEMENT, project, record
+from test_vscode import IDENTITY, PLACEMENT, project, record
 
 FOLDER = "file:///home/example/Projects/demo"
 SAVED = ["file:///home/example/Projects/demo/a.md", "file:///home/example/Projects/demo/b.md"]
@@ -178,7 +181,8 @@ class NativeFolderSwitchTests(unittest.TestCase):
 class Harness:
     """One workspace-switch On over fake companions; `before` is what they report until Code is launched."""
 
-    def drive(self, item, before, after=None, *, shell_before=None, shell_available=True, timeout=2, directory=None):
+    def drive(self, item, before, after=None, *, shell_before=None, shell_available=True, timeout=2, directory=None,
+              **options):
         after = before if after is None else after
         state = {"launched": False}
         place, launch = Mock(), Mock(side_effect=lambda *a: state.update(launched=True))
@@ -190,6 +194,9 @@ class Harness:
             window = next(w for w in after if w["endpoint"] == endpoint)
             if method == "restore-editors":
                 window["text_editor_uris"] = window["editor_uris"] = list(SAVED)
+            if method == "drop-launch-marker":
+                window["workspace_launch_markers"] = []
+                return {"removed": True}
             return window
 
         def shell(timeout=None):
@@ -202,6 +209,7 @@ class Harness:
              patch.object(vscode, "_LiveWindows") as lw, patch.object(vscode, "_target", return_value=PLACEMENT), \
              patch.object(vscode, "_place", place), patch.object(vscode, "_request", side_effect=request), \
              patch.object(vscode, "_verify_profile"), patch.object(vscode, "_check_resource"), \
+             patch.object(vscode, "_verify_native_image"), \
              patch.object(vscode, "_verify_scoped_cold_start"), patch.object(vscode, "NATIVE_EDITOR_SETTLE", 0, create=True), \
              patch.object(vscode, "capture_shell", side_effect=shell), \
              patch.object(vscode, "matching_windows", side_effect=lambda s: list(s.get("windows", []))), \
@@ -209,7 +217,7 @@ class Harness:
             lw.return_value.get.side_effect = lambda deadline, strict=True: windows()
             try:
                 count, error = vscode.restore_vscode(record(item), no_place=False, workspace_switch=True,
-                                                     switch_token="scoped", timeout=timeout), None
+                                                     switch_token="scoped", timeout=timeout, **options), None
             except ProviderRestoreError as caught:
                 count, error = None, caught
         return count, error, launch, place
@@ -315,6 +323,159 @@ class NativeFolderRetryTests(unittest.TestCase, Harness):
             self.assertIsNotNone(error)
             with patch.object(vscode, "_marker_directory", return_value=Path(directory)):
                 self.assertEqual(vscode._read_launch_record(vscode._launch_record("scoped", 7)), (21, "new"))
+
+    def test_lifecycle_resume_places_only_recorded_foreign_editor_without_launching(self):
+        item = saved()
+        owned = live_window(item, "owned", 21, texts=SAVED[:1])
+        sibling = live_window(item, "foreign", 22)
+        owned["shell"].update(workspace=1, app_id="code", pid=1000)
+        # A matching local project must not displace the owned foreign launch.
+        sibling["shell"].update(workspace=0, app_id="code", pid=1000)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)):
+            path = vscode._launch_record("scoped", 7)
+            vscode._write_launch_record(path, 21, "owned")
+            count, error, launch, place = self.drive(item, [sibling, owned], directory=directory,
+                                                     strict=True, resume_only=True, resume_epoch="fixture", retain_launch_record=True)
+            self.assertEqual((count, error), (1, None))
+            launch.assert_not_called()
+            self.assertEqual([call.args[0] for call in place.call_args_list], [21])
+            self.assertEqual(vscode._read_launch_record(path), (21, "owned"))
+            vscode.clear_lifecycle_launch_record("scoped", 7, 22, "foreign")
+            self.assertTrue(path.exists())
+            vscode.clear_lifecycle_launch_record("scoped", 7, 21, "owned")
+            self.assertFalse(path.exists())
+
+    def test_lifecycle_resume_never_launches_with_absent_or_mismatched_ownership(self):
+        item = saved()
+        foreign = live_window(item, "foreign", 21)
+        foreign["shell"].update(workspace=1, app_id="code", pid=1000)
+        local = live_window(item, "local", 22)
+        local["shell"].update(app_id="code", pid=1000)
+        for windows, witness in (([], None), ([foreign], None), ([foreign], (21, "old-instance")),
+                                 ([local], (21, "old-instance")), ([foreign, local], (21, "old-instance"))):
+            with self.subTest(witness=witness), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(vscode, "_marker_directory", return_value=Path(directory)):
+                path = vscode._launch_record("scoped", 7)
+                if witness:
+                    vscode._write_launch_record(path, *witness)
+                count, error, launch, place = self.drive(item, windows, directory=directory,
+                                                         strict=True, resume_only=True, resume_epoch="fixture", retain_launch_record=True)
+                self.assertIsNone(count)
+                self.assertIn("no unique verified window", str(error))
+                launch.assert_not_called()
+                place.assert_not_called()
+                self.assertEqual(vscode._read_launch_record(path), witness)
+
+    def test_lifecycle_resume_may_place_unique_exact_local_editor(self):
+        item = saved()
+        local = live_window(item, "local", 21)
+        local["shell"].update(app_id="code", pid=1000)
+        count, error, launch, place = self.drive(item, [local], strict=True, resume_only=True,
+                                                 resume_epoch="fixture", retain_launch_record=True)
+        self.assertEqual((count, error), (1, None))
+        launch.assert_not_called()
+        self.assertEqual([call.args[0] for call in place.call_args_list], [21])
+        self.assertTrue(place.call_args.kwargs["require_local"])
+
+    def test_lifecycle_resume_rechecks_native_pid_and_epoch_before_placement(self):
+        window = {**live_window(saved(), "owned", 21)["shell"], "app_id": "code", "pid": 1000}
+        shell = {"available": True, "enable_epoch": "fixture", "windows": [window],
+                 "capabilities": ["staged_placement_handoff"]}
+        with patch.object(vscode, "capture_shell", return_value=shell), \
+                patch.object(vscode, "move_window_result") as move:
+            for pid, epoch in ((1001, "fixture"), (1000, "older"), (None, "fixture")):
+                with self.subTest(pid=pid, epoch=epoch), self.assertRaisesRegex(CommandError, "identity or compositor epoch changed"):
+                    vscode._place(21, PLACEMENT, time.monotonic() + 1, expected_pid=pid, expected_epoch=epoch)
+            move.assert_not_called()
+
+    def test_resume_observes_pending_native_request_before_accepting_matching_frame(self):
+        window = {**live_window(saved(), "owned", 21)["shell"], "app_id": "code", "pid": 1000}
+        shell = {"available": True, "enable_epoch": "fixture", "windows": [window],
+                 "capabilities": ["staged_placement_handoff"]}
+        with patch.object(vscode, "capture_shell", return_value=shell), \
+                patch.object(vscode, "placement_frame_matches", return_value=True), \
+                patch.object(vscode, "wait_for_scoped_handoff") as wait, \
+                patch.object(vscode, "move_window_result", return_value={"status": "verified", "placed": True}) as move:
+            for observation, expected_moves in ((True, 0), (False, 1), (CommandError("failed"), 0)):
+                with self.subTest(observation=observation):
+                    move.reset_mock()
+                    wait.reset_mock(side_effect=True, return_value=True)
+                    if isinstance(observation, Exception):
+                        wait.side_effect = observation
+                    else:
+                        wait.return_value = observation
+                    vscode._place(21, PLACEMENT, time.monotonic() + 1, scoped=True, expected_pid=1000,
+                                  expected_epoch="fixture", resume_only=True, previous_handoff="native-handoff:previous")
+                    self.assertEqual(move.call_count, expected_moves)
+                    self.assertEqual(wait.call_args.args[0], "native-handoff:previous")
+
+    def test_marker_capture_is_allowed_only_for_exact_lifecycle_claim(self):
+        item = saved(kind="workspace", workspace_file="file:///example/project.code-workspace")
+        marker, _ = vscode._marker_for("scoped", 7)
+        current = live_window(item, "owned", 21, markers=[marker])
+        current["shell"].update(geometry_relative=PLACEMENT["geometry_relative"], monitor_identity=IDENTITY,
+                                app_id="code", pid=1000)
+        shell = {"available": True, "enable_epoch": "fixture", "windows": [current["shell"]],
+                 "workspaces": [{"index": 0, "name": "Work"}]}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)), \
+                patch.object(vscode._LiveWindows, "get", return_value=[current]), \
+                patch.object(vscode, "_verify_native_image"):
+            def capture():
+                return vscode.capture_vscode(shell, include_native_ids=True, native_window_ids=frozenset({21}))
+            path = vscode._launch_record("scoped", 7)
+            vscode._write_launch_record(path, 21, "owned")
+            with self.assertRaisesRegex(CommandError, "restoration is still in progress"):
+                capture()
+            with vscode.lifecycle_restore_observation("scoped", {marker: (item, "fixture")}):
+                self.assertEqual(capture()["windows"][0]["_vscode_resume_marker"], marker)
+                vscode._write_launch_record(path, 21, "different")
+                with self.assertRaisesRegex(CommandError, "does not prove"):
+                    capture()
+            with self.assertRaisesRegex(CommandError, "restoration is still in progress"):
+                capture()
+
+    def test_lifecycle_resume_completes_marker_window_and_retains_exact_native_record(self):
+        item = saved(kind="workspace", workspace_file="file:///example/project.code-workspace")
+        marker, _ = vscode._marker_for("scoped", 7)
+        current = live_window(item, "owned", 21, texts=SAVED[:1], markers=[marker])
+        current["shell"].update(app_id="code", pid=1000)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(vscode, "_marker_directory", return_value=Path(directory)):
+            count, error, launch, place = self.drive(item, [current], directory=directory, strict=True,
+                                                     resume_only=True, resume_epoch="fixture", retain_launch_record=True)
+            self.assertEqual((count, error), (1, None))
+            launch.assert_not_called()
+            self.assertEqual([call.args[0] for call in place.call_args_list], [21])
+            self.assertEqual(current["workspace_launch_markers"], [])
+            self.assertEqual(vscode._read_launch_record(vscode._launch_record("scoped", 7)), (21, "owned"))
+
+    def test_lifecycle_only_dispatches_normal_repair_for_failed_native_token(self):
+        window = {**live_window(saved(), "owned", 21)["shell"], "app_id": "code", "pid": 1000}
+        shell = {"available": True, "enable_epoch": "fixture", "windows": [window],
+                 "capabilities": ["staged_placement_handoff"]}
+        result = {"placed": True, "status": "accepted", "handoff_owned": True, "token": "failed"}
+        with patch.object(vscode, "capture_shell", return_value=shell), \
+                patch.object(vscode, "placement_frame_matches", return_value=False), \
+                patch.object(vscode, "wait_for_scoped_handoff", side_effect=CommandError("GNOME scoped placement failed")), \
+                patch.object(vscode, "move_window_result", return_value=result), \
+                patch.object(desktop, "repair_normal_placement") as repair:
+            deadline = time.monotonic() + 1
+            vscode._place(21, PLACEMENT, deadline, scoped=True, expected_pid=1000,
+                          expected_epoch="fixture", repair_normal=True)
+            repair.assert_called_once_with(21, PLACEMENT, deadline, failed_handoff="native-handoff:failed",
+                                           expected_pid=1000, expected_epoch="fixture")
+            repair.side_effect = PlacementPending("repair still pending", "native-handoff:next")
+            with self.assertRaises(PlacementPending) as pending:
+                vscode._place(21, PLACEMENT, deadline, scoped=True, expected_pid=1000,
+                              expected_epoch="fixture", repair_normal=True)
+            self.assertEqual(pending.exception.request_id, "native-handoff:next")
+            repair.reset_mock()
+            with self.assertRaises(CommandError) as failed:
+                vscode._place(21, PLACEMENT, deadline, scoped=True)
+            self.assertEqual(failed.exception.request_id, "native-handoff:failed")
+            repair.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ function manageSnapshot(instance) {
         progress: manage.progressLabel.text, progressMapped: Boolean(manage.progressLabel.mapped),
         apply: actorState(manage.applyButton), profileControls: manage.profileControls?.map(({id, button}) =>
             ({id, ...actorState(button)})) ?? [],
+        profileMembers: manage.profileMembers ? labels(manage.profileMembers) : [],
         rows: manage.controls.map((control, index) => ({id: control.workspace.id ?? null,
             name: control.workspace.name, labels: labels(manage.rows.get_child_at_index(index)),
             slider: control.slider ? {...actorState(control.slider), value: control.slider.value,
@@ -127,6 +128,7 @@ function snapshot(instance, fixture) {
     return {
         ready: !Main.layoutManager._startingUp,
         overviewVisible: Main.overview.visible,
+        profileSpawnOverviewVisible: fixture.profileSpawnOverviewVisible ?? null,
         modalCount: Main.modalCount,
         baseline: fixture.baseline,
         visible: Boolean(instance._hud?.visible),
@@ -236,6 +238,8 @@ export function hudControl(requestJson) {
         } finally {
             instance._writeProtocolFile = original;
         }
+    } else if (request.action === 'workspace-overview') {
+        Main.overview.show();
     } else if (request.action === 'workspace-manage') {
         // Open the actual ModalDialog through its native menu item. The
         // rendering and asynchronous request are owned by the candidate code.
@@ -247,6 +251,25 @@ export function hudControl(requestJson) {
         item.activate(null);
     } else if (request.action === 'workspace-click') {
         clickManage(instance, fixture, request);
+    } else if (request.action === 'workspace-apply-overview') {
+        const menu = instance._workspaceSwitches;
+        if (!menu._manage?.applyButton.reactive)
+            throw new Error('Apply must be enabled before testing Overview');
+        Main.overview.show();
+        if (!Main.overview.visible)
+            throw new Error('Native Overview did not become visible');
+        const original = menu._run;
+        menu._run = function (args, ...rest) {
+            if (args[0] === 'profile') {
+                fixture.profileSpawnOverviewVisible = Main.overview.visible;
+                menu._run = original;
+            }
+            return original.call(this, args, ...rest);
+        };
+        // Exercise the actual Apply handler while Overview is animating.
+        // Its cover pane deliberately intercepts physical pointer events.
+        menu._apply();
+        return JSON.stringify(snapshot(instance, fixture));
     } else if (request.action === 'workspace-slider-pointer') {
         pointerSlider(instance, fixture, request);
     } else if (request.action === 'workspace-slider-key') {

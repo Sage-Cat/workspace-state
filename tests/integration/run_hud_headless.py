@@ -259,6 +259,7 @@ def setup_workspace_fixture(root: Path) -> None:
 
     state = {'version': 1, 'enabled': True, 'busy': False, 'compact_workspaces': True,
              'profiles': ['professional', 'gaming'],
+             'profile_workspaces': {'professional': ['alpha'], 'gaming': ['bravo', 'charlie']},
              'workspaces': [row('alpha', 'Alpha', 'active', windows=1,
                                runtime=[{'id': 'worker', 'state': 'running', 'measured': {'populated': True}}]),
                             row('bravo', 'Bravo', 'background'),
@@ -297,6 +298,8 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     names = initial['workspaceNames']
     slots = initial['workspaceSlots']
     assert slots == 3 and names == ['Alpha', 'Bravo', 'Charlie'], initial
+    control('workspace-overview')
+    until(lambda state: state['overviewVisible'])
     control('workspace-manage')
     ready = until(lambda state: reported(state) and state['workspaceManage']['mapped']
                   and all(choice['mapped'] and choice['allocated']
@@ -308,6 +311,8 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert all([label['label'] for label in row['labels']] == [row['name']]
                for row in view['rows']), view
     assert not view['apply']['reactive'] and commands() == [['lifecycle', 'list', '--json']], view
+    overview_closed = until(lambda state: not state['overviewVisible'])
+    record('native-manage-dismisses-overview-before-desktop-effects', overview_closed)
     record('native-lifecycle-manage-renders-names-and-three-states', ready)
 
     assert all(row['slider']['mapped'] and row['slider']['allocated'] and row['slider']['reactive']
@@ -357,6 +362,12 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     control('workspace-click', control='choice', id='alpha', target='background')
     chosen = until(lambda state: selected(state, 'alpha', 'background') and state['workspaceManage']['apply']['reactive'])
     assert commands() == [['lifecycle', 'list', '--json']], chosen
+    def visible_members(state):
+        return [label['label'] for label in state['workspaceManage']['profileMembers'] if label['mapped']]
+
+    control('workspace-click', control='profile', id='professional')
+    professional = until(lambda state: visible_members(state) == ['Alpha'])
+    assert all(not label['mapped'] for row in professional['workspaceManage']['rows'] for label in row['labels']), professional
     control('workspace-click', control='profile', id='gaming')
     profile = until(lambda state: (state['workspaceManage']['apply']['reactive']
                     and any(item['id'] == 'gaming' and item['selected'] for item in state['workspaceManage']['profileControls'])
@@ -364,14 +375,20 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert all(not choice['reactive'] for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
     assert all(not row['slider']['visible'] and not row['slider']['reactive'] and not choice['mapped']
                for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
-    assert all([label['label'] for label in row['labels'] if label['mapped']] == [row['name']]
-               for row in profile['workspaceManage']['rows']), profile
+    assert all(not label['mapped'] for row in profile['workspaceManage']['rows'] for label in row['labels']), profile
+    assert visible_members(profile) == ['Bravo', 'Charlie'], profile
     assert commands() == [['lifecycle', 'list', '--json']], profile
-    record('native-workspace-profile-hides-slider-and-label-controls', profile)
-    control('workspace-click', control='apply')
+    record('native-workspace-profile-shows-only-ordered-member-names', profile, other_profile=professional)
+    waiting_overview = control('workspace-apply-overview')
+    assert waiting_overview['overviewVisible'] and waiting_overview['workspaceManage']['job'], waiting_overview
+    assert 'Waiting for Overview to close' in waiting_overview['workspaceManage']['progress'], waiting_overview
+    assert waiting_overview['profileSpawnOverviewVisible'] is None, waiting_overview
     busy = until(lambda state: state['workspaceManage']['job'] and ['lifecycle', 'profile', 'gaming'] in commands())
     assert busy['workspaceManage']['progressMapped'] and 'Applying desktop profile gaming' in busy['workspaceManage']['progress'], busy
     assert not busy['workspaceManage']['apply']['reactive'], busy
+    assert visible_members(busy) == ['Bravo', 'Charlie'] and not busy['overviewVisible'], busy
+    assert busy['profileSpawnOverviewVisible'] is False, busy
+    record('native-overview-animation-finishes-before-profile-subprocess', busy, waiting=waiting_overview)
     assert not (runtime / 'profile-release').exists()
     start = time.monotonic()
     during = control()
@@ -383,6 +400,7 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
                       and not state['workspaceManage']['job']
                       and commands().count(['lifecycle', 'list', '--json']) >= 2)
     assert not (runtime / 'verification-release').exists() and not verifying['workspaceManage']['apply']['reactive'], verifying
+    assert visible_members(verifying) == ['Bravo', 'Charlie'], verifying
     (runtime / 'verification-release').touch()
     complete = until(lambda state: reported(state, open_=False) and state['workspaceSlots'] == slots
                      and commands().count(['lifecycle', 'list', '--json']) >= 2)
@@ -401,6 +419,33 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert commands().count(['lifecycle', 'set', 'alpha', 'active']) == 1, commands()
     assert not any(argv[0] == 'workspace' for argv in commands()), commands()
     record('native-partial-lifecycle-transition-retains-manage-without-legacy-fallback', partial)
+
+    control('workspace-click', control='profile', id='professional')
+    until(lambda state: visible_members(state) == ['Alpha'] and state['workspaceManage']['apply']['reactive'])
+    control('workspace-click', control='apply')
+    failed_profile = until(lambda state: reported(state) and 'Synthetic profile failure' in state['workspaceManage']['message'])
+    assert visible_members(failed_profile) == ['Alpha'], failed_profile
+    assert not failed_profile['workspaceManage']['apply']['reactive'], failed_profile
+    assert any(item['id'] == 'professional' and item['selected'] for item in failed_profile['workspaceManage']['profileControls']), failed_profile
+    control('workspace-click', control='profile', id='professional')
+    until(lambda state: state['workspaceManage']['apply']['reactive'])
+    (runtime / 'lifecycle-mode').write_text('list-failure')
+    control('workspace-click', control='apply')
+    stale = until(lambda state: reported(state) and 'last known profile information' in state['workspaceManage']['message'])
+    assert visible_members(stale) == ['Alpha'] and not stale['workspaceManage']['apply']['reactive'], stale
+    assert all(not item['reactive'] for item in stale['workspaceManage']['profileControls']), stale
+    control('workspace-click', control='close')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    (runtime / 'lifecycle-mode').unlink()
+    control('workspace-manage')
+    refreshed = until(lambda state: reported(state) and visible_members(state) == ['Alpha']
+                      and any(item['id'] == 'professional' and item['reactive'] for item in state['workspaceManage']['profileControls']))
+    assert not refreshed['workspaceManage']['apply']['reactive'], refreshed
+    record('native-profile-list-failure-keeps-last-known-members-read-only', refreshed, failed_refresh=stale)
+    control('workspace-click', control='profile', id=None)
+    custom = until(lambda state: selected(state, 'alpha', 'active') and not visible_members(state)
+                   and all(label['mapped'] for row in state['workspaceManage']['rows'] for label in row['labels']))
+    record('native-profile-failure-retains-members-and-custom-reveals-all-workspaces', custom, failure=failed_profile)
 
     control('workspace-click', control='close')
     until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)

@@ -41,6 +41,12 @@ class LifecycleControllerTests(TestCase):
             "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot", "originals": {},
             "snapshot": recipe(), "close_safe_apps": []}
 
+    def test_list_exposes_profile_membership_in_workspace_order(self):
+        self.config.profiles["mixed"] = {"beta": "active", "alpha": "background"}
+        listed = self.controller.list()
+        self.assertEqual(listed["profiles"], ["focus", "mixed"])
+        self.assertEqual(listed["profile_workspaces"], {"focus": ["alpha"], "mixed": ["alpha", "beta"]})
+
     def test_park_and_activate_permanent_slot_and_neighbor(self):
         before = self.store.read(self.beta)
         def close(entry, *, before_effect, record, **kwargs):
@@ -368,6 +374,35 @@ class LifecycleControllerTests(TestCase):
         self.assertTrue(parked["checkpoint_attention"])
         self.assertEqual(parked["transition"]["originals"], {})
         self.session.close_workspace.assert_not_called()
+
+    def test_activation_refuses_interrupted_forced_parking_until_explicit_close(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        self.desktop.return_value = shell(native(22, 1, app="unknown"))
+        self.session.prepare_park.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
+        self.session.capture_workspace.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
+
+        def finish_close(entry, **kwargs):
+            self.assertEqual(self.store.read(self.beta)["phase"], "parking")
+            self.desktop.return_value = shell()
+
+        with patch.object(lifecycle.lifecycle_force_park, "close", side_effect=StateError("interrupted")):
+            with self.assertRaisesRegex(StateError, "interrupted"):
+                self.controller.set("beta", "parked")
+        self.session.restore_workspace.assert_not_called()
+        interrupted = self.store.read(self.beta)
+        with patch.object(lifecycle.lifecycle_force_park, "close", side_effect=finish_close) as close:
+            with self.assertRaisesRegex(StateError, "finish the interrupted forced parking operation"):
+                self.controller.set("beta", "background")
+            close.assert_not_called()
+            self.assertEqual(self.store.read(self.beta), interrupted)
+            self.controller.set("beta", "parked")
+        close.assert_called_once()
+        active = self.controller.set("beta", "background")
+        self.session.restore_workspace.assert_called_once()
+        self.assertEqual((active["phase"], active["observed"]), ("idle", "background"))
+        self.assertEqual(active["checkpoint"], before["checkpoint"])
+        self.assertEqual(active["checkpoint_attention"], interrupted["checkpoint_attention"])
+        self.assertTrue(active["recovery_attention"])
 
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
         state = shell()

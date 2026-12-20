@@ -71,6 +71,19 @@ class ForcedParkingTests(unittest.TestCase):
         self.force.assert_not_called()
         self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
 
+    def test_absent_same_epoch_native_close_receipt_is_verified_without_replay(self):
+        self.shell["windows"] = [window(1), window(2, workspace=1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.receipts["forced-window-1"] = {"action": "close", "state": "failed",
+            "epoch": entry["epoch"], "boot_id": entry["boot_id"],
+            "witness": {"id": 1, "pid": self.shell["windows"][0]["pid"], "workspace": 0}}
+        self.remove(1)
+        self.park(entry)
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()
+        self.assertEqual(self.shell["windows"], [window(2, workspace=1)])
+
     def test_refused_native_close_escalates_exact_target_after_scope_receipt(self):
         self.shell["windows"] = [window(1), window(2, workspace=1)]
         proof = self.proof(101)

@@ -645,6 +645,54 @@ class MonitorIdentityTests(unittest.TestCase):
             self.assertTrue(place_by_title("restore-me", placement))
         place.assert_called_once_with({"title": "restore-me"}, placement)
 
+    def test_terminal_handoff_status_overrides_stale_deferred_flag(self):
+        for status, expected in (("verified", "placed"), ("failed", "failed"),
+                                 ("cancelled", "cancelled"), ("deferred", "deferred")):
+            with self.subTest(status=status), patch.object(desktop, "_winctl", return_value={"status": status, "deferred": True}):
+                self.assertEqual(desktop.expected_window_status("request"), expected)
+
+    def test_scoped_handoff_observes_native_verification_beyond_five_seconds(self):
+        now = [0.0]
+        with patch.object(desktop.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(desktop.time, "sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)), \
+                patch.object(desktop, "expected_window_status", side_effect=lambda *a, **kw: "placed" if now[0] >= 8 else "applied"):
+            self.assertTrue(desktop.wait_for_scoped_handoff("request", 15))
+            self.assertLess(now[0], 11)
+
+    def test_normal_frame_repair_maximizes_exact_mapped_window_then_restores_target(self):
+        target = {"workspace": 1, "monitor": 0, "state": "normal", "geometry": {"x": 20, "y": 30, "width": 800, "height": 600}}
+        area = {"x": 0, "y": 0, "width": 1200, "height": 900}
+        window = {"id": 7, "pid": 42, "workspace": 0, "monitor": 0, "state": "normal", "sticky": False,
+                  "geometry": {"x": 20, "y": 30, "width": 400, "height": 300}, "monitor_geometry": area,
+                  "monitor_work_area": area}
+        failure = {"status": "failed", "message": "placement verification deadline elapsed", "handoff_owned": True,
+                   "window": window, "resolved_target": target}
+        frame = dict(window)
+
+        def capture(**_):
+            return {"available": True, "enable_epoch": "epoch", "active_workspace": 0, "windows": [dict(frame)],
+                    "monitors": [dict(area, index=0)], "workspaces": [{"index": 0, "name": "Main"}, {"index": 1, "name": "Target"}]}
+
+        def move(wid, placement, **_):
+            self.assertEqual(wid, 7)
+            frame.update(workspace=placement["workspace"], state=placement["state"],
+                         geometry=area if placement["state"] == "maximized" else target["geometry"])
+            return {"status": "verified"}
+
+        with patch.object(desktop, "_winctl", return_value=failure), patch.object(desktop, "capture_shell", side_effect=capture), \
+                patch.object(desktop, "move_window_result", side_effect=move) as place:
+            desktop.repair_normal_placement(7, target, time.monotonic() + 20, failed_handoff="native-handoff:request",
+                                            expected_pid=42, expected_epoch="epoch")
+            self.assertEqual([(call.args[1]["workspace"], call.args[1]["state"]) for call in place.call_args_list],
+                             [(0, "maximized"), (1, "normal")])
+            place.reset_mock()
+            for wrong in (dict(failure, status="applied"), dict(failure, window=dict(window, id=8)),
+                          dict(failure, message="staged placement lost its current ownership")):
+                with patch.object(desktop, "_winctl", return_value=wrong), self.assertRaises(desktop.CommandError):
+                    desktop.repair_normal_placement(7, target, time.monotonic() + 20, failed_handoff="native-handoff:request",
+                                                    expected_pid=42, expected_epoch="epoch")
+            place.assert_not_called()
+
     def test_place_and_expect_forward_monitor_intent(self):
         placement = {
             "monitor": 0,

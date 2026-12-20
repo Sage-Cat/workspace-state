@@ -52,6 +52,52 @@ class CompactLifecycleTests(TestCase):
     def capture_shell(self):
         return deepcopy(self.topology)
 
+    def test_unresolved_foreign_handoff_fences_only_its_actual_workspace(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "failed", "boot_id": "fixture-boot",
+                              "epoch": "current", "resume_evidence": [{"placement": {"request_id": "native-handoff:fixture"}}],
+                              "evidence": [{"placement": {"request_id": "native-handoff:older"}}]}})
+        self.store.write(self.workspaces["beta"], beta)
+        foreign = native(40, 0)
+        self.topology["windows"].append(foreign)
+        before = self.store.read(self.workspaces["alpha"])
+        handoff = {"token": "fixture", "handoff_owned": True, "status": "failed",
+                   "window": {"id": 40, "pid": 4000}}
+        with patch.object(lifecycle.desktop, "_winctl", return_value=handoff) as winctl:
+            outcomes = self.controller.checkpoint()
+            self.assertEqual(outcomes["alpha"]["state"], "skipped")
+            self.assertEqual(outcomes["gamma"]["state"], "verified")
+            self.assertEqual(self.store.read(self.workspaces["alpha"]), before)
+            self.session.capture_workspaces.assert_called_once_with(["Gamma"])
+            with self.assertRaisesRegex(StateError, "Unresolved restoration of Beta"):
+                self.controller.set("alpha", "parked")
+            self.session.close_workspace.assert_not_called()
+            foreign["workspace"] = 1
+            result = self.controller.checkpoint(workspace_id="alpha")
+            self.assertEqual(result["alpha"]["state"], "verified")
+            self.assertTrue(all(call.args[0] == ["expectation", "fixture"] for call in winctl.call_args_list))
+            # A vanished selected window does not prove an uncertain launch
+            # cannot still create a window on a different workspace.
+            self.topology["windows"].remove(foreign)
+            self.assertEqual(self.controller.checkpoint()["alpha"]["state"], "skipped")
+
+    def test_unknown_opening_effect_fences_new_checkpoint_until_attributed(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "requested",
+                                           "boot_id": "fixture-boot", "epoch": "current"}})
+        beta = self.store.write(self.workspaces["beta"], beta)
+        outcomes = self.controller.checkpoint()
+        self.assertEqual(outcomes["alpha"]["state"], "skipped")
+        self.assertEqual(outcomes["gamma"]["state"], "skipped")
+        self.session.capture_workspaces.assert_not_called()
+        beta["receipts"]["window-20"]["boot_id"] = "previous-boot"
+        self.store.write(self.workspaces["beta"], beta)
+        outcomes = self.controller.checkpoint()
+        self.assertEqual(outcomes["alpha"]["state"], "verified")
+        self.assertEqual(outcomes["gamma"]["state"], "verified")
+
     def names(self):
         return [slot["name"] for slot in self.topology["workspaces"]]
 
@@ -116,7 +162,8 @@ class CompactLifecycleTests(TestCase):
         for window in self.topology["windows"]:
             if window["workspace"] >= index:
                 window["workspace"] += 1
-        self.topology["workspaces"].insert(index, {"index": index, "name": name, "named": True, "blocking_windows": 0})
+        self.topology["workspaces"].insert(index, {"index": index, "name": name, "named": True,
+                                                  "blocking_windows": 0, "blockers": []})
         return [{key: slot[key] for key in ("index", "name")} for slot in self.topology["workspaces"]]
 
     def restore_workspace(self, name, snapshot, token, *, before_effect, record, **kwargs):
@@ -426,6 +473,29 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
         self.assertEqual(self.session.restore_workspace.call_args.args[2], rolled_back["transition"]["token"])
         self.assertEqual(self.session.restore_workspace.call_args.kwargs["originals"], {})
+
+    def test_partial_opening_with_live_windows_preserves_recipe_until_recovery(self):
+        parked = self.controller.set("beta", "parked")
+
+        def interrupted(name, snapshot, token, *, before_effect, record, **kwargs):
+            window = native(40, self.names().index(name))
+            self.topology["windows"].append(window)
+            record("window-20", {"action": "restore", "state": "verified", "epoch": "current",
+                                 "boot_id": "fixture-boot", "witness": {k: window[k] for k in ("id", "pid", "workspace")}})
+            raise CommandError("opening interrupted")
+
+        self.session.restore_workspace.side_effect = interrupted
+        with self.assertRaisesRegex(CommandError, "opening interrupted"):
+            self.controller.set("beta", "active")
+        before = self.store.read(self.workspaces["beta"])
+        with patch.object(lifecycle.lifecycle_force_park, "close") as force_close:
+            with self.assertRaisesRegex(StateError, "interrupted opening still has windows"):
+                self.controller.set("beta", "parked")
+            force_close.assert_not_called()
+        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
+        self.assertEqual(before["checkpoint"], parked["checkpoint"])
+        self.assertEqual([window["id"] for window in self.windows("Beta")], [40])
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
 
     def test_empty_opening_with_uncertain_restore_cannot_clear_claims(self):
         self.controller.set("beta", "parked")
