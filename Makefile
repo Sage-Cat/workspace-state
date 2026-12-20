@@ -18,7 +18,7 @@ NATIVE_HOST_PATH := $(abspath $(PREFIX)/bin/wsctl-native-host)
 HOST_CONFIG := XDG_CONFIG_HOME="$(CONFIG_HOME)" PYTHONPATH="$(CURDIR)/src" /usr/bin/python3 -m workspace_state.host_config
 WARMUP_TIMER := cloud-drives-warmup.timer
 
-.PHONY: install install-dev install-vscode install-file-manager install-alerts install-tmux-lifecycle install-session install-shutdown-compat-user install-shutdown-compat-system check-shutdown-compat uninstall check test check-vscode
+.PHONY: integration-vm-lifecycle install install-dev install-vscode install-file-manager install-alerts install-tmux-lifecycle install-session install-shutdown-compat-user install-shutdown-compat-system check-shutdown-compat uninstall check test check-vscode
 
 .PHONY: check-install-prerequisites
 check-install-prerequisites:
@@ -182,6 +182,11 @@ check:
 	node --check chrome-extension/identify.js
 	node tests/test_chrome_extension.js
 	$(MAKE) check-vscode
+
+# Requires an explicitly configured, running synthetic Ubuntu VM.
+integration-vm-lifecycle:
+	@test -n "$(VM_LIFECYCLE_CONFIG)" && test -n "$(EVIDENCE_DIR)" || { echo "Specify VM_LIFECYCLE_CONFIG and a new EVIDENCE_DIR" >&2; exit 2; }
+	python3 tests/integration/run_vm_lifecycle_suite.py --run --config "$(VM_LIFECYCLE_CONFIG)" --output "$(EVIDENCE_DIR)"
 
 test: check
 	$(MAKE) -C "$(GNOME_WINCTL_DIR)" test
