@@ -305,7 +305,23 @@ class Controller:
         state.update(observed="partial", attention=[_message(error)])
         return self.store.write(workspace, state)
 
-    def _current_profile(self, rows: list[dict], *, busy: bool) -> str | None:
+    def _listing_stamp(self) -> tuple[dict[str, int | None], dict | None]:
+        # Store.write increments each workspace revision. Bracket the native
+        # observation and row reads with this stamp instead of holding the
+        # effect lock during potentially slow systemd/Wayland observations.
+        revisions = {}
+        for key, workspace in self.config.workspaces.items():
+            try:
+                revisions[key] = self.store.read(workspace)["revision"]
+            except (OSError, ValueError, RuntimeError):
+                revisions[key] = None
+        try:
+            receipt = self.store.read_profile()
+        except (OSError, ValueError, RuntimeError):
+            receipt = None
+        return revisions, receipt
+
+    def _current_profile(self, rows: list[dict], *, busy: bool, receipt: dict | None) -> str | None:
         if (busy or not self.config.enabled or
                 any(row["desired"] not in STATES or row["observed"] != row["desired"]
                     or row["phase"] != "idle" for row in rows)):
@@ -317,8 +333,9 @@ class Controller:
 
         # Identical profile configurations need a completed application receipt
         # to disambiguate their names. The observed states remain authoritative.
+        if receipt is None:
+            return None
         try:
-            receipt = self.store.read_profile()
             token = receipt.get("token")
             identifier = receipt.get("id")
             expected_outcomes = {key: {"state": "verified", "desired": target} for key, target in states.items()}
@@ -333,6 +350,8 @@ class Controller:
         return None
 
     def list(self) -> dict:
+        busy = workspace_switch._busy()
+        stamp = self._listing_stamp() if not busy else None
         shell = desktop.capture_shell()
         rows = []
         for workspace in self.config.workspaces.values():
@@ -393,12 +412,16 @@ class Controller:
             except (OSError, ValueError, RuntimeError) as error:
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
                              "phase": "idle", "detail": _message(error), "runtime": [], "checkpoint": False})
-        busy = workspace_switch._busy()
+        # A completed writer may have released the lock before the final
+        # busy check. Changed revisions (or profile receipt alone) make an
+        # apparently settled report inconclusive. Mark it busy for the
+        # existing bounded refresh path, and never claim a torn profile.
+        busy = busy or stamp != self._listing_stamp() or workspace_switch._busy()
         return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
                 "profile_workspaces": {
                     name: [identifier for identifier in self.config.workspaces if targets[identifier] != "parked"]
                     for name, targets in self.config.profiles.items()},
-                "current_profile": self._current_profile(rows, busy=busy),
+                "current_profile": self._current_profile(rows, busy=busy, receipt=stamp[1] if stamp else None),
                 "enabled": self.config.enabled, "busy": busy,
                 "compact_workspaces": self.config.compact_workspaces}
 
