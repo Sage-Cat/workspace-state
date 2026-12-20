@@ -207,6 +207,36 @@ def compatible_label(observed, expected, all_names):
     return False
 
 
+def locate_workspace_pill(image, expected, names):
+    # On the dark Overview panel, Tesseract sometimes treats the workspace
+    # dots as a giant glyph and returns no words at all. Isolate the actual
+    # light text by its observed horizontal ink runs, rather than assuming the
+    # location of the pill. Alternate thresholds tolerate antialiasing.
+    banner = image.crop((0, 0, min(480, image.width), 36))
+    words = ocr(banner, psm=11, words=True)
+    matches = [(row["x"], row["y"]) for row in words
+               if compatible_label(row["text"], expected, names)]
+    require(len(matches) <= 1, f"Ambiguous active workspace pill {expected!r}")
+    if matches:
+        return matches[0]
+
+    band = banner.crop((0, 3, banner.width, 29)).convert("L")
+    pixels = band.load()
+    matches = []
+    for threshold in (110, 145):
+        columns = [x for x in range(band.width)
+                   if sum(pixels[x, y] >= threshold for y in range(band.height)) >= 2]
+        for left, right in merge_runs(columns, gap=8, minimum=3):
+            region = band.crop((max(0, left - 3), 0, min(band.width, right + 4), band.height))
+            text = ocr(ImageOps.invert(region), psm=7, threshold=255 - threshold)
+            if compatible_label(text, expected, names):
+                point = ((left + right) // 2, 3 + band.height // 2)
+                if not any(abs(old[0] - point[0]) <= 5 for old in matches):
+                    matches.append(point)
+    require(len(matches) == 1, f"Cannot uniquely locate active workspace pill {expected!r}")
+    return matches[0]
+
+
 class QMP:
     def __init__(self, path, expected_name):
         self.path = path
@@ -435,14 +465,14 @@ class Suite:
             self.guest.call("overview", visible=True)
             wait_for(lambda: self.guest.call("status", timeout=25)["overview"], 10, "Overview opened")
         state = self.guest.call("status", timeout=25)
-        image = self.screenshot("desktop")
-        # Determine the actual workspace pill from the current GNOME state,
-        # instead of using the coordinates of an earlier screenshot.
-        banner = image.crop((0, 0, min(480, image.width), 36))
-        words = ocr(banner, psm=11, words=True)
-        matches = [row for row in words if compatible_label(row["text"], state["active"], self.names)]
-        require(len(matches) == 1, f"Cannot locate active workspace pill {state['active']!r}")
-        self.click((matches[0]["x"], matches[0]["y"]), image)
+        # Detect the actual workspace label on a fresh frame. Overview can
+        # briefly animate the panel; never click an assumed unlabeled location.
+        def panel():
+            shot = self.screenshot("desktop")
+            return shot, locate_workspace_pill(shot, state["active"], self.names)
+
+        image, point = wait_for(panel, 12, "active workspace pill")
+        self.click(point, image)
 
         def menu():
             shot = self.screenshot("menu")
