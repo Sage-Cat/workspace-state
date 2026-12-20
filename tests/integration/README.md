@@ -106,7 +106,11 @@ and restoration of the complete fixture. Only configure this for a disposable
 synthetic file-manager window and a common workspace. When omitted, no file
 manager window is manually closed during the suite.
 If the private configuration enables `relogin`, it also verifies a genuine
-Wayland logout/login with the same fixture. The optional `autologin` permission
+Wayland logout/login with the same fixture. When the manifest specifies
+monitor topology, persist the corresponding logical layout in the test user's
+`monitors.xml` and ensure the virtual display modes remain available after
+login. The relogin test verifies the persisted layout before requesting logout.
+The optional `autologin` permission
 allows the runner to restart the display manager inside the identified test VM
 after the old graphical session is gone, if the guest needs that to log in
 automatically. It starts from a verified named profile
