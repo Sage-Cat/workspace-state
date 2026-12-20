@@ -256,6 +256,9 @@ def _validate_state(workspace: Workspace, state: dict) -> None:
     checkpoint_attention = state.get("checkpoint_attention", [])
     if not isinstance(checkpoint_attention, list) or any(not isinstance(item, str) for item in checkpoint_attention):
         raise StateError(f"invalid checkpoint attention for {workspace.id}")
+    recovery_attention = state.get("recovery_attention", [])
+    if not isinstance(recovery_attention, list) or any(not isinstance(item, str) for item in recovery_attention):
+        raise StateError(f"invalid recovery attention for {workspace.id}")
     pinned = state.get("recovery_checkpoints", [])
     if (not isinstance(pinned, list)
             or any(not isinstance(digest, str) or not DIGEST.fullmatch(digest) for digest in pinned)
@@ -426,7 +429,7 @@ class Store:
             # Preserve the existing intent and previous reference for inspection.
             state["revision"] = current["revision"]
             for field in ("migration", "migration_blocked", "retained_conversations", "retired_runtime",
-                          "checkpoint_attention", "recovery_checkpoints"):
+                          "checkpoint_attention", "recovery_attention", "recovery_checkpoints"):
                 if field in current and field != "migration_blocked":
                     state[field] = current[field]
             if current.get("migration_blocked"):

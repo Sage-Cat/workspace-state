@@ -263,5 +263,20 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         for member_key, member_witness, member_fields in group:
             if isinstance(member_witness, dict):
                 write(member_key, "verified", member_witness, member_fields)
-    if current()[2]:
+    shell, _, windows = current()
+    if windows:
         raise CommandError("New windows appeared during forced parking")
+    # A native close can finish just before a failed/interrupted receipt was
+    # written. Retire only its exact same-epoch witness, after a complete
+    # inventory disproves a surviving window anywhere on the desktop.
+    if shell["enable_epoch"] == entry["epoch"] and _boot() == entry["boot_id"]:
+        native = switch._everything(shell)
+        for key, prior in list(journal.items()):
+            witness = prior.get("witness")
+            if (prior.get("action") == "close" and prior.get("state") in {"requested", "failed"}
+                    and prior.get("epoch") == entry["epoch"] and prior.get("boot_id") == entry["boot_id"]
+                    and not fields_for(prior) and isinstance(witness, dict)
+                    and type(witness.get("id")) is int and witness["id"] > 0
+                    and type(witness.get("pid")) is int and witness["pid"] > 0
+                    and witness["id"] not in native):
+                write(key, "verified", witness, {})

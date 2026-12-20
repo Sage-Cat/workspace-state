@@ -476,11 +476,11 @@ def expected_window_status(expectation_id: str, *, timeout: float | None = None)
         return "unknown"
     if not isinstance(result, dict):
         return "unknown"
-    if result.get("deferred"):
+    state = str(result.get("status") or "unknown")
+    if result.get("deferred") and state not in {"verified", "cancelled", "expired", "failed"}:
         return "deferred"
     # Keep the legacy caller vocabulary while strengthening its meaning:
     # only compositor verification may be called placed.
-    state = str(result.get("status") or "unknown")
     return "placed" if state == "verified" else state
 
 
@@ -489,7 +489,9 @@ def wait_for_scoped_handoff(request_id: str, deadline: float) -> bool:
     from .provider_results import NATIVE_HANDOFF_PREFIX
 
     token = request_id.removeprefix(NATIVE_HANDOFF_PREFIX)
-    deadline = min(deadline, time.monotonic() + 5)
+    # WinCtl has a ten-second native verification budget. Allow it to reach a
+    # terminal observation, within the caller's own deadline.
+    deadline = min(deadline, time.monotonic() + 11)
     while (remaining := deadline - time.monotonic()) > 0:
         state = expected_window_status(token, timeout=min(1, remaining))
         if state == "placed":
@@ -517,6 +519,76 @@ def move_window_result(window_id: int, placement: dict[str, Any],
     if timeout is None:
         return _place_result({"id": int(window_id)}, placement)
     return _place_result({"id": int(window_id)}, placement, timeout=timeout)
+
+
+def repair_normal_placement(window_id: int, target: dict[str, Any], deadline: float, *,
+                            failed_handoff: str, expected_pid: int, expected_epoch: str) -> None:
+    """Reset one stalled mapped editor's native configure, then verify its saved frame."""
+    from .provider_results import (NATIVE_HANDOFF_PREFIX, PlacementPending, native_handoff_token,
+                                   placement_accepted, placement_frame_matches)
+
+    def budget() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CommandError("Normal-frame repair deadline elapsed")
+        return min(remaining, 10)
+
+    def observe():
+        shell = capture_shell(timeout=budget())
+        matches = [window for window in shell.get("windows", []) if window.get("id") == window_id]
+        if (not shell.get("available") or shell.get("enable_epoch") != expected_epoch
+                or len(matches) != 1 or matches[0].get("pid") != expected_pid or matches[0].get("sticky") is not False
+                or matches[0].get("monitor") != target.get("monitor") or shell.get("screen_unavailable")):
+            raise CommandError("Normal-frame repair lost its exact native window or monitor")
+        return shell, matches[0]
+
+    if (target.get("state") != "normal" or not isinstance(failed_handoff, str)
+            or not failed_handoff.startswith(NATIVE_HANDOFF_PREFIX)
+            or type(expected_pid) is not int or expected_pid <= 0 or not expected_epoch):
+        raise CommandError("Normal-frame repair requires an exact failed placement")
+    failure = _winctl(["expectation", failed_handoff.removeprefix(NATIVE_HANDOFF_PREFIX)], timeout=budget())
+    if not isinstance(failure, dict):
+        raise CommandError("Native placement failure could not be verified")
+    failed_window = failure.get("window") or {}
+    resolved = failure.get("resolved_target") or {}
+    if (failure.get("status") != "failed" or failure.get("handoff_owned") is not True
+            or failure.get("message") not in {"placement verification deadline elapsed", "placement did not verify against the current desktop"}
+            or failed_window.get("id") != window_id or failed_window.get("pid") != expected_pid
+            or any(resolved.get(key) != target.get(key) for key in ("workspace", "monitor", "state"))):
+        raise CommandError("Native normal-frame resize failure could not be verified")
+
+    shell, window = observe()
+    if placement_frame_matches(window, target):
+        return  # The final configure may have arrived after the deadline.
+    if (window.get("state") != "normal" or window.get("workspace") != shell.get("active_workspace")
+            or window.get("workspace") != failed_window.get("workspace")):
+        raise CommandError("Normal-frame repair requires the same mapped staging window")
+    topology = desktop_topology_signature(shell)
+    staging = dict(target, workspace=window["workspace"], state="maximized", stage_before_handoff=True)
+
+    def submit(placement, previous_state):
+        current, native = observe()
+        if (desktop_topology_signature(current) != topology or native.get("workspace") != staging["workspace"]
+                or current.get("active_workspace") != staging["workspace"] or native.get("state") != previous_state):
+            raise CommandError("Desktop topology changed during normal-frame repair")
+        result = move_window_result(window_id, placement, timeout=budget())
+        if not placement_accepted(result):
+            raise CommandError("GNOME refused the exact normal-frame repair")
+        if result.get("status") != "verified":
+            token = native_handoff_token(result)
+            try:
+                settled = bool(token and wait_for_scoped_handoff(token, deadline))
+            except CommandError as error:
+                error.request_id = token
+                raise
+            if not settled:
+                raise PlacementPending("GNOME is still verifying the normal-frame repair", token)
+        current, native = observe()
+        if desktop_topology_signature(current) != topology or not placement_frame_matches(native, placement):
+            raise CommandError("The repaired native frame could not be verified")
+
+    submit(staging, "normal")
+    submit(dict(target, stage_before_handoff=True), "maximized")
 
 
 def place_by_pid(pid: int, placement: dict[str, Any]) -> bool:

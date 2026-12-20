@@ -357,8 +357,88 @@ class Controller:
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
                              "phase": "idle", "detail": _message(error), "runtime": [], "checkpoint": False})
         return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
+                "profile_workspaces": {
+                    name: [identifier for identifier in self.config.workspaces if targets[identifier] != "parked"]
+                    for name, targets in self.config.profiles.items()},
                 "enabled": self.config.enabled, "busy": workspace_switch._busy(),
                 "compact_workspaces": self.config.compact_workspaces}
+
+    def _foreign_opening_fences(self, shell: dict, *, include_unknown: bool = True) -> dict[str, str]:
+        """Keep incomplete restore effects out of another workspace's archive."""
+        from . import vscode
+        from .provider_results import NATIVE_HANDOFF_PREFIX
+
+        observation = _observed(shell)
+        names = {slot["index"]: slot["name"] for slot in shell["workspaces"]}
+        fences = {}
+        for workspace in self.config.workspaces.values():
+            if not self.store.exists(workspace):
+                continue
+            try:
+                state = self.store.read(workspace)
+            except (OSError, ValueError, RuntimeError):
+                continue  # Its own checkpoint remains independently fenced.
+            if state["phase"] != "opening":
+                continue
+            for item_id, receipt in state["receipts"].items():
+                if receipt.get("action") != "restore" or receipt.get("state") == "not_started":
+                    continue
+                boot = receipt.get("boot_id")
+                if _known_boot_id(boot) and boot != observation["boot_id"]:
+                    continue
+                reason = f"Unresolved restoration of {workspace.name} may own a window in this workspace"
+                witness = None
+                if boot == observation["boot_id"] and receipt.get("epoch") == observation["epoch"]:
+                    native = _complete_native_inventory(shell)
+                    candidate = receipt.get("witness")
+                    if isinstance(candidate, dict) and type(candidate.get("id")) is int and type(candidate.get("pid")) is int:
+                        witness = candidate
+                    if witness is None:
+                        evidence_rows = (evidence for field in ("resume_evidence", "evidence")
+                                         if isinstance(receipt.get(field), list) for evidence in receipt[field])
+                        for evidence in evidence_rows:
+                            placement = evidence.get("placement") if isinstance(evidence, dict) else None
+                            request = placement.get("request_id") if isinstance(placement, dict) else None
+                            if not isinstance(request, str) or not request.startswith(NATIVE_HANDOFF_PREFIX):
+                                continue
+                            token = request.removeprefix(NATIVE_HANDOFF_PREFIX)
+                            try:
+                                handoff = desktop._winctl(["expectation", token], timeout=1)
+                            except (OSError, ValueError, RuntimeError):
+                                continue
+                            if isinstance(handoff, dict) and handoff.get("token") == token and handoff.get("handoff_owned") is True:
+                                candidate = handoff.get("window")
+                                if isinstance(candidate, dict) and type(candidate.get("id")) is int and type(candidate.get("pid")) is int:
+                                    witness = candidate
+                                    break
+                    if witness is None:
+                        try:
+                            snapshot = self.store.recipe(workspace, state)
+                            saved = next((item for item, key, _ in workspace_switch._window_recipes(snapshot)
+                                          if key[0] == "vscode" and item.get("_lifecycle_id") == item_id), None)
+                            if saved is not None:
+                                token = state["transition"]["token"]
+                                record = vscode._read_launch_record(vscode._launch_record(token, saved["_native_id"]))
+                                if record is not None:
+                                    window = native.get(record[0])
+                                    if window is not None and any(row["id"] == window["id"] for row in vscode.matching_windows(shell)):
+                                        witness = window
+                        except (OSError, ValueError, RuntimeError, KeyError):
+                            pass
+                    if witness is not None:
+                        window = native.get(witness["id"])
+                        if window is None and receipt.get("state") == "verified":
+                            continue
+                        if window is not None and window.get("pid") == witness["pid"] and window.get("workspace") in names:
+                            name = names[window["workspace"]]
+                            if name != workspace.name:
+                                fences[name] = reason
+                            continue
+                # Unknown effect ownership cannot authorize another workspace
+                # to archive or close a potentially foreign launch.
+                if include_unknown:
+                    fences.update({name: reason for name in names.values() if name != workspace.name})
+        return fences
 
     def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
                    workspace_id: str | None = None) -> dict:
@@ -372,6 +452,7 @@ class Controller:
         else:
             _check_effects()
         shell = desktop.capture_shell()
+        foreign_fences = self._foreign_opening_fences(shell)
         selected = [self.config.workspace(workspace_id)] if workspace_id else list(self.config.workspaces.values())
         states = {}
         results = {}
@@ -387,6 +468,9 @@ class Controller:
                 if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
                     results[workspace.id] = {"state": "skipped", "detail": "workspace is parked, transitioning or migration-fenced"}
                     continue
+                if workspace.name in foreign_fences:
+                    results[workspace.id] = {"state": "skipped", "detail": foreign_fences[workspace.name]}
+                    continue
                 _check_slot(workspace, shell)
                 if final and not state["checkpoint"]:
                     results[workspace.id] = {"state": "skipped", "detail": "no prior verified checkpoint during session ending"}
@@ -400,6 +484,7 @@ class Controller:
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during checkpoint; no recipes were published")
+        foreign_fences.update(self._foreign_opening_fences(current))
         if final:
             if reason := _ending():
                 raise StateError(reason)
@@ -407,6 +492,9 @@ class Controller:
             _check_effects()
         for identifier, state in states.items():
             workspace = self.config.workspace(identifier)
+            if workspace.name in foreign_fences:
+                results[identifier] = {"state": "skipped", "detail": foreign_fences[workspace.name]}
+                continue
             runtime_checked = False
             stopped = []
             try:
@@ -426,7 +514,9 @@ class Controller:
                         raise StateError(MISSING_CHECKPOINT_WINDOWS)
                 next_state = dict(state, observation=_observed(current), observed="partial" if stopped else state["desired"],
                                   attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
-                                  checkpoint_attention=[], checkpoint_observation=_observed(current),
+                                  checkpoint_attention=[] if accept_closed else state.get("recovery_attention", []),
+                                  recovery_attention=[] if accept_closed else state.get("recovery_attention", []),
+                                  checkpoint_observation=_observed(current),
                                   checkpoint_windows=_checkpoint_witnesses(recipe, current))
                 self.store.publish(workspace, next_state, recipe)
                 results[identifier] = {"state": "verified"}
@@ -436,7 +526,7 @@ class Controller:
                     if runtime_checked:
                         # A failed capture must retain the previous recipe, but
                         # does not by itself mean that a live workspace failed.
-                        state["checkpoint_attention"] = [_message(error)]
+                        state["checkpoint_attention"] = [*state.get("recovery_attention", []), _message(error)]
                         if stopped:
                             state.update(observed="partial", attention=[
                                 f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped])
@@ -532,6 +622,8 @@ class Controller:
         return self.store.write(workspace, state)
 
     def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
+        if reason := self._foreign_opening_fences(desktop.capture_shell(), include_unknown=False).get(workspace.name):
+            raise StateError(reason)
         if state["phase"] == "opening":
             return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
@@ -583,8 +675,10 @@ class Controller:
                     pins = state.setdefault("recovery_checkpoints", [])
                     if state["checkpoint"] not in pins:
                         pins.append(state["checkpoint"])
+            recovery_attention = list(dict.fromkeys([*state.get("recovery_attention", []), *capture_attention]))
             state.update(desired="parked", observed="partial", phase="parking", transition=entry,
-                         receipts={}, attention=[], checkpoint_attention=capture_attention, observation=_observed(shell))
+                         receipts={}, attention=[], checkpoint_attention=recovery_attention, recovery_attention=recovery_attention,
+                         observation=_observed(shell))
             if snapshot is not None:
                 state.update(checkpoint_observation=_observed(shell), checkpoint_windows=_checkpoint_witnesses(snapshot, shell))
                 state = self.store.publish(workspace, state, snapshot)
@@ -616,7 +710,9 @@ class Controller:
                     if (forced["boot_id"] != entry["boot_id"] or forced["epoch"] != entry["epoch"]):
                         raise StateError("workspace session changed during parking") from error
                     state["transition"] = forced
-                    state["checkpoint_attention"] = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
+                    recovery_attention = list(dict.fromkeys([*state.get("recovery_attention", []),
+                        f"Recovery may be incomplete after forced parking: {_message(error)}"]))
+                    state.update(checkpoint_attention=recovery_attention, recovery_attention=recovery_attention)
                     state = self.store.write(workspace, state)
                     entry = forced
             if entry.get("forced"):
@@ -662,6 +758,9 @@ class Controller:
                for receipt in state["receipts"].values()):
             self._session().verify_force_activation(workspace.name, state["receipts"])
         previous = state.get("transition") or {}
+        recovery_attention = state.get("recovery_attention", [])
+        if previous.get("forced"):
+            recovery_attention = list(dict.fromkeys([*recovery_attention, *state.get("checkpoint_attention", [])]))
         if state["phase"] != "opening" and state["desired"] != "parked" and state["phase"] != "parking":
             # A normal active checkpoint has no original closing transaction.
             previous = {"token": uuid.uuid4().hex}
@@ -733,7 +832,8 @@ class Controller:
                     if receipt.get("action") == "restore" and receipt.get("state") == "verified"
                     and isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict)}
             state.update(priority=priority, observed=desired, phase="idle", transition=None, receipts={}, trusted_tmux=tmux,
-                         observation=_observed(shell), attention=[], checkpoint_attention=[], checkpoint_observation=_observed(shell),
+                         observation=_observed(shell), attention=[], checkpoint_attention=recovery_attention,
+                         recovery_attention=recovery_attention, checkpoint_observation=_observed(shell),
                          checkpoint_windows=witnesses)
             return self.store.write(workspace, state)
         except (OSError, ValueError, RuntimeError) as error:
@@ -1050,7 +1150,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
     path = state_store.config_path()
     if args.lifecycle_command == "list" and not path.exists() and not path.is_symlink():
         state_store.configured()  # A missing config with retained intent must remain fenced.
-        _print({"version": 1, "workspaces": [], "profiles": [], "enabled": False, "busy": False,
+        _print({"version": 1, "workspaces": [], "profiles": [], "profile_workspaces": {}, "enabled": False, "busy": False,
                 "compact_workspaces": False})
         return 0
     config = state_store.load_config()

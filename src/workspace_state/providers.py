@@ -67,7 +67,10 @@ def _restore_vscode(snapshot, args, reporter, switch_options):
         no_place=args.no_place, workspace=args.workspace,
         reporter=reporter, timeout=30, **switch_options,
         **({"switch_token": args.switch_token} if switch_options else {}),
-        **({"strict": True} if getattr(args, "lifecycle", False) else {}),
+        **({"strict": True, "resume_only": getattr(args, "vscode_resume_only", False),
+            "resume_epoch": getattr(args, "vscode_resume_epoch", None),
+            "previous_handoff": getattr(args, "vscode_previous_handoff", None),
+            "retain_launch_record": True} if getattr(args, "lifecycle", False) else {}),
         **({"blocked_native_scopes": blocked} if blocked else {}))
 
 

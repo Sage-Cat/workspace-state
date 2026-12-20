@@ -13,7 +13,8 @@ from contextlib import nullcontext
 
 from . import browser, cli, desktop, lifecycle_force, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
-from .provider_results import EvidenceState, ProviderEffectNotStarted, ProviderRestoreError, placement_frame_matches
+from .provider_results import (EvidenceState, NATIVE_HANDOFF_PREFIX, ProviderEffectNotStarted,
+                               ProviderRestoreError, placement_frame_matches)
 from .util import CommandError
 
 Record = Callable[[str, dict], None]
@@ -499,8 +500,30 @@ def _original_close(receipt: dict, epoch: str | None, boot_id: str | None) -> di
     return {}
 
 
+def _editor_resume_receipt(receipt: dict, epoch: str | None = None) -> bool:
+    return (receipt.get("action") == "restore" and receipt.get("state") in {"requested", "failed"}
+            and _known_boot_id(receipt.get("boot_id")) and receipt["boot_id"] == operations.boot_id()
+            and isinstance(receipt.get("epoch"), str) and bool(receipt["epoch"])
+            and (epoch is None or receipt["epoch"] == epoch))
+
+
+def _editor_handoff(evidence: list) -> str | None:
+    if not isinstance(evidence, list):
+        raise CommandError("Previous VS Code placement evidence is invalid")
+    tokens = {item["placement"]["request_id"] for item in evidence
+              if isinstance(item, dict) and item.get("provider") == "vscode"
+              and isinstance(item.get("placement"), dict)
+              and isinstance(item["placement"].get("request_id"), str)
+              and item["placement"]["request_id"].startswith(NATIVE_HANDOFF_PREFIX)
+              and item["placement"]["request_id"] != NATIVE_HANDOFF_PREFIX}
+    if len(tokens) > 1:
+        raise CommandError("Previous VS Code placement requests are ambiguous")
+    return next(iter(tokens), None)
+
+
 def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: str,
-                  shell: dict, excluded: set[int], before_effect: Callable[[], None]) -> list:
+                  shell: dict, excluded: set[int], before_effect: Callable[[], None],
+                  resume_only: bool = False, previous_handoff: str | None = None) -> list:
     if key[0] == "kitty-dashboard":
         return [lifecycle_kitty.restore(item, shell, before_effect=before_effect)]
     scoped = switch._project(snapshot, lambda row, _: row.get("_native_id") == item["_native_id"],
@@ -510,6 +533,9 @@ def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: s
                               workspace_switch=True, lifecycle=True, switch_token=token,
                               allow_discord_tray=(key != ("desktop app", "discord")
                                                   or len(snapshot["social_apps"]["discord"]["windows"]) == 1),
+                              vscode_resume_only=resume_only,
+                              vscode_resume_epoch=shell["enable_epoch"],
+                              vscode_previous_handoff=previous_handoff,
                               excluded_windows=frozenset(excluded),
                               workspace_names=tuple(desktop.workspace_names(shell=shell)))
     counts = cli._restore(scoped, args)
@@ -624,7 +650,18 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     storage.validate(snapshot)
     receipts = receipts or {}
     originals = originals or {}
-    shell, live, items = _observe(name, before_effect)
+    from . import vscode
+    editor_claims = {vscode._marker_for(token, item["_native_id"])[0]: (item, receipt["epoch"])
+                     for item, key, _ in switch._window_recipes(snapshot) if key[0] == "vscode"
+                     and _editor_resume_receipt(receipt := receipts.get(item["_lifecycle_id"], {}))}
+
+    def observe():
+        # This context is limited to the read-only restoration observation;
+        # checkpoints/parking cannot capture these in-progress markers.
+        with vscode.lifecycle_restore_observation(token, editor_claims):
+            return _observe(name, before_effect)
+
+    shell, live, items = observe()
     slot = switch._slot(shell, name)
     targets = _targets(snapshot, name, shell)
     claimed: set[int] = set()
@@ -639,7 +676,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     restored_epoch = shell["enable_epoch"]
 
     for item, key, target in targets:
-        shell, live, items = _observe(name, before_effect)
+        shell, live, items = observe()
         slot = switch._slot(shell, name)
         if shell["enable_epoch"] != restored_epoch:
             raise CommandError("GNOME session changed during restoration")
@@ -667,8 +704,9 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             allowed = [saved_identity] if isinstance(saved_identity, dict) and saved_identity.get("boot_id") == operations.boot_id() else []
             allowed.extend(trusted_sessions.get(item["session"], []))
             trusted_identity = _tmux_identity(snapshot, item, allowed)
-        matches = _candidate(item, key, items, claimed, preferred)
-        if len(matches) > 1 or (preferred is not None and not matches):
+        resume_only = key[0] == "vscode" and _editor_resume_receipt(receipt, shell["enable_epoch"])
+        matches = [] if resume_only else _candidate(item, key, items, claimed, preferred)
+        if not resume_only and (len(matches) > 1 or (preferred is not None and not matches)):
             raise CommandError("The saved window has ambiguous or changed live content")
         evidence = None
         if matches:
@@ -681,11 +719,23 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 raise CommandError("A live window could represent several saved occurrences")
         else:
             # Do not mutate a workspace that contains unaccounted windows.
+            owned_editor = None
+            marker = None
+            previous_handoff = None
+            if resume_only:
+                owned_editor = vscode._read_launch_record(vscode._launch_record(token, item["_native_id"]))
+                marker = vscode._marker_for(token, item["_native_id"])[0]
+                previous_handoff = (_editor_handoff(receipt.get("resume_evidence", []))
+                                    or _editor_handoff(receipt.get("evidence", [])))
             if any(not any(_matches(saved, saved_key, row, observed_key)
                            for saved, saved_key, _ in targets)
+                   and not (resume_only and observed_key[:2] == key[:2]
+                            and (owned_editor == (row["_native_id"], row.get("_vscode_instance"))
+                                 or row.get("_vscode_resume_marker") == marker))
                    for row, observed_key, _ in items if row["_native_id"] not in claimed):
                 raise CommandError("Workspace contains a window not accounted for by its recipe")
             if (receipt.get("action") == "restore" and receipt.get("state") != "not_started"
+                    and not resume_only
                     and (receipt.get("epoch") == shell["enable_epoch"] or not _other_boot(receipt.get("boot_id")))):
                 raise CommandError("Previous restore attempt is unresolved; no duplicate window was launched")
             if (original is not None and epoch != shell["enable_epoch"]
@@ -712,22 +762,25 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     if not reusable:
                         social_apps.desktop_id(app)
             before_effect()
-            record(item_id, _receipt("restore", "requested", shell["enable_epoch"], **close_proof))
+            if not resume_only:
+                record(item_id, _receipt("restore", "requested", shell["enable_epoch"], **close_proof))
             # A refusal after journaling but before the provider is still an
             # observed no-effect outcome. A crash before this write would
             # leave requested in place and continue to fence replay.
             try:
                 before_effect()
             except (OSError, RuntimeError, ValueError) as error:
-                record(item_id, _receipt("restore", "not_started", restored_epoch, detail=str(error), **close_proof))
+                if not resume_only:
+                    record(item_id, _receipt("restore", "not_started", restored_epoch, detail=str(error), **close_proof))
                 raise
             try:
                 with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
                     evidence = _restore_item(snapshot, name, item, key, token=token,
-                                             shell=shell, excluded=claimed, before_effect=before_effect)
+                                             shell=shell, excluded=claimed, before_effect=before_effect,
+                                             resume_only=resume_only, previous_handoff=previous_handoff)
                 if not _verified(evidence):
                     raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
-                shell, live, items = _observe(name, before_effect)
+                shell, live, items = observe()
                 slot = switch._slot(shell, name)
                 if shell["enable_epoch"] != restored_epoch:
                     raise CommandError("GNOME session changed during restoration")
@@ -749,6 +802,12 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     trusted_identity = identity
                 _verify_item(snapshot, live, shell, item, key, target, current)
             except (OSError, RuntimeError, ValueError) as error:
+                if resume_only:
+                    if isinstance(error, ProviderRestoreError):
+                        latest = [result.to_dict() for result in error.results]
+                        if _editor_handoff(latest):
+                            record(item_id, {**receipt, "resume_evidence": latest})
+                    raise  # No new launch occurred; keep the previous effect receipt intact.
                 state = "not_started" if isinstance(error, ProviderEffectNotStarted) else "failed"
                 failure = _receipt("restore", state, restored_epoch, detail=str(error), **close_proof)
                 if isinstance(error, ProviderRestoreError):
@@ -768,14 +827,19 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 raise CommandError("The observed terminal has no verified tmux session")
             trusted_sessions.setdefault(item["session"], []).append(trusted_identity)
             verified.update(tmux_session=item["session"], tmux_identity=trusted_identity)
+        if key[0] == "vscode" and current.get("_vscode_resume_marker"):
+            raise CommandError("The scoped VS Code launch marker is still present")
         record(item_id, verified)
+        if key[0] == "vscode" and isinstance(current.get("_vscode_instance"), str):
+            editor_claims.pop(vscode._marker_for(token, item["_native_id"])[0], None)
+            vscode.clear_lifecycle_launch_record(token, item["_native_id"], wid, current["_vscode_instance"])
         if key[0] == "chrome":
             # Persist identity before releasing the browser's own claim.
             profile = key[1]
             _clear_browser_marker(profile, f"{token}:{profile}:{item['id']}", before_effect,
                                   browser_id=current["_browser_window_id"])
 
-    shell, live, items = _observe(name, before_effect)
+    shell, live, items = observe()
     if shell["enable_epoch"] != restored_epoch or {item["_native_id"] for item, _, _ in items} != claimed:
         raise CommandError("Workspace contains unmatched or missing windows")
     for item, key, target in _targets(snapshot, name, shell):
