@@ -142,6 +142,57 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(self.store.read(self.workspaces["alpha"]), before)
         self.session.close_workspace.assert_not_called()
 
+    def test_unknown_opening_window_arriving_during_close_cannot_expand_force_authority(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "requested",
+                                           "boot_id": "fixture-boot", "epoch": "current"}})
+        self.store.write(self.workspaces["beta"], beta)
+        for slot in self.topology["workspaces"]:
+            slot["blockers"] = []
+
+        def failed_close(entry, **kwargs):
+            self.topology["windows"].append(native(40, self.names().index("Gamma")))
+            raise CommandError("standard close refused")
+
+        self.session.close_workspace.side_effect = failed_close
+        with patch.object(lifecycle.lifecycle_force_park, "close") as forced:
+            with self.assertRaisesRegex(StateError, "unaccounted native window prevents parking"):
+                self.controller.set("gamma", "parked")
+            forced.assert_not_called()
+        self.assertEqual([window["id"] for window in self.windows("Gamma")], [30, 40])
+        state = self.store.read(self.workspaces["gamma"])
+        self.assertEqual(state["phase"], "parking")
+        self.assertFalse(state["transition"].get("forced"))
+        self.assertEqual(set(state["transition"]["originals"]), {"30"})
+
+    def test_unknown_opening_window_arriving_during_missing_recipe_fallback_is_refused(self):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-20": {"action": "restore", "state": "requested",
+                                           "boot_id": "fixture-boot", "epoch": "current"}})
+        self.store.write(self.workspaces["beta"], beta)
+        gamma = self.store.read(self.workspaces["gamma"])
+        gamma["observation"]["boot_id"] = "older"
+        before = self.store.write(self.workspaces["gamma"], gamma)
+        self.topology["windows"] = [window for window in self.topology["windows"] if window["id"] != 30]
+        for slot in self.topology["workspaces"]:
+            slot["blockers"] = []
+        prepare = lifecycle.lifecycle_force_park.prepare
+
+        def reprepare(name, token):
+            self.topology["windows"].append(native(40, self.names().index("Gamma")))
+            return prepare(name, token)
+
+        with patch.object(lifecycle.lifecycle_force_park, "prepare", side_effect=reprepare) as prepare_force, \
+                patch.object(lifecycle.lifecycle_force_park, "close") as force_close:
+            with self.assertRaisesRegex(StateError, "unaccounted native window prevents parking"):
+                self.controller.set("gamma", "parked")
+            prepare_force.assert_called_once()
+            force_close.assert_not_called()
+        self.assertEqual(self.store.read(self.workspaces["gamma"]), before)
+        self.session.close_workspace.assert_not_called()
+
     def test_foreign_opening_window_in_capture_is_rejected_after_it_returns_home(self):
         beta = self.store.read(self.workspaces["beta"])
         foreign = native(40, 1)
