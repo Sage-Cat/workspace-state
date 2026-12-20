@@ -508,6 +508,10 @@ class Store:
                     # Pruning is housekeeping, not a condition of the durable publication.
                     pass
 
+    def read_profile(self) -> dict:
+        _private_directory(self.root, create=False)
+        return _read_private(self.root / "profile.json")
+
     def write_profile(self, result: dict) -> None:
         _private_directory(self.root)
         atomic_json(self.root / "profile.json", result)

@@ -305,6 +305,33 @@ class Controller:
         state.update(observed="partial", attention=[_message(error)])
         return self.store.write(workspace, state)
 
+    def _current_profile(self, rows: list[dict], *, busy: bool) -> str | None:
+        if (busy or not self.config.enabled or
+                any(row["desired"] not in STATES or row["observed"] != row["desired"]
+                    or row["phase"] != "idle" for row in rows)):
+            return None
+        states = {row["id"]: row["desired"] for row in rows}
+        matches = [name for name, targets in self.config.profiles.items() if targets == states]
+        if len(matches) <= 1:
+            return matches[0] if matches else None
+
+        # Identical profile configurations need a completed application receipt
+        # to disambiguate their names. The observed states remain authoritative.
+        try:
+            receipt = self.store.read_profile()
+            token = receipt.get("token")
+            identifier = receipt.get("id")
+            expected_outcomes = {key: {"state": "verified", "desired": target} for key, target in states.items()}
+            if (receipt.keys() == {"version", "id", "token", "targets", "outcomes"}
+                    and type(receipt["version"]) is int and receipt["version"] == 1
+                    and isinstance(token, str) and uuid.UUID(token).hex == token
+                    and isinstance(identifier, str) and identifier in matches
+                    and receipt["targets"] == states and receipt["outcomes"] == expected_outcomes):
+                return identifier
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return None
+
     def list(self) -> dict:
         shell = desktop.capture_shell()
         rows = []
@@ -366,11 +393,13 @@ class Controller:
             except (OSError, ValueError, RuntimeError) as error:
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
                              "phase": "idle", "detail": _message(error), "runtime": [], "checkpoint": False})
+        busy = workspace_switch._busy()
         return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
                 "profile_workspaces": {
                     name: [identifier for identifier in self.config.workspaces if targets[identifier] != "parked"]
                     for name, targets in self.config.profiles.items()},
-                "enabled": self.config.enabled, "busy": workspace_switch._busy(),
+                "current_profile": self._current_profile(rows, busy=busy),
+                "enabled": self.config.enabled, "busy": busy,
                 "compact_workspaces": self.config.compact_workspaces}
 
     def _foreign_opening_fences(self, shell: dict) -> tuple[dict[str, str], dict[str, str]]:
@@ -1208,7 +1237,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
     path = state_store.config_path()
     if args.lifecycle_command == "list" and not path.exists() and not path.is_symlink():
         state_store.configured()  # A missing config with retained intent must remain fenced.
-        _print({"version": 1, "workspaces": [], "profiles": [], "profile_workspaces": {}, "enabled": False, "busy": False,
+        _print({"version": 1, "workspaces": [], "profiles": [], "profile_workspaces": {}, "current_profile": None,
+                "enabled": False, "busy": False,
                 "compact_workspaces": False})
         return 0
     config = state_store.load_config()
