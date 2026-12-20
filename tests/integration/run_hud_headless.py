@@ -470,11 +470,13 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
     (runtime / 'lifecycle-mode').unlink()
     control('workspace-manage')
-    refreshed = until(lambda state: reported(state) and visible_members(state) == ['Alpha']
-                      and any(item['id'] == 'professional' and item['reactive'] for item in state['workspaceManage']['profileControls']))
+    refreshed = until(lambda state: reported(state) and not visible_members(state)
+                      and any(item['id'] is None and item['selected'] for item in state['workspaceManage']['profileControls']))
     assert not refreshed['workspaceManage']['apply']['reactive'], refreshed
-    record('native-profile-list-failure-keeps-last-known-members-read-only', refreshed, failed_refresh=stale)
-    control('workspace-click', control='profile', id=None)
+    assert not any(item['current'] for item in refreshed['workspaceManage']['profileControls']), refreshed
+    assert any(item['id'] == 'professional' and item['reactive'] and not item['selected']
+               for item in refreshed['workspaceManage']['profileControls']), refreshed
+    record('native-failed-profile-draft-abandoned-on-authoritative-reopen', refreshed, failed_refresh=stale)
     custom = until(lambda state: selected(state, 'alpha', 'active') and not visible_members(state)
                    and all(label['mapped'] for row in state['workspaceManage']['rows'] for label in row['labels']))
     record('native-profile-failure-retains-members-and-custom-reveals-all-workspaces', custom, failure=failed_profile)

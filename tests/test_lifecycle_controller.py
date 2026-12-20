@@ -79,6 +79,66 @@ class LifecycleControllerTests(TestCase):
         self.store.write(self.alpha, state)
         self.assertIsNone(self.controller.list()["current_profile"])
 
+    def test_list_never_reports_a_profile_assembled_from_two_generations(self):
+        old = {"alpha": "active", "beta": "background"}
+        new = {"alpha": "background", "beta": "active"}
+        phantom = {"alpha": "active", "beta": "active"}
+        self.config.profiles.clear()
+        self.config.profiles.update(old=old, new=new, phantom=phantom)
+        for key, workspace in self.config.workspaces.items():
+            state = self.store.read(workspace)
+            state.update(desired=old[key], observed=old[key])
+            self.store.write(workspace, state)
+        self.assertEqual(self.controller.list()["current_profile"], "old")
+        read = self.store.read
+        switched = False
+
+        def concurrent_read(workspace):
+            nonlocal switched
+            observed = read(workspace)
+            if workspace == self.alpha and not switched:
+                switched = True
+                # A complete writer may acquire and release the transaction
+                # between two status reads. Neither a start nor end busy check
+                # alone would detect this settled but torn observation.
+                with workspace_switch._switch_lock():
+                    for key, item in self.config.workspaces.items():
+                        state = read(item)
+                        state.update(desired=new[key], observed=new[key])
+                        self.store.write(item, state)
+            return observed
+
+        with patch.object(self.store, "read", side_effect=concurrent_read):
+            listed = self.controller.list()
+        self.assertTrue(switched)
+        self.assertIsNone(listed["current_profile"])
+        self.assertTrue(listed["busy"])
+        self.assertEqual(self.controller.list()["current_profile"], "new")
+
+    def test_list_withholds_identical_target_alias_during_receipt_only_change(self):
+        self.config.profiles["alias"] = dict(self.config.profiles["focus"])
+        self.controller.profile("focus")
+        original = self.store.read_profile()
+        revised = {**original, "id": "alias", "token": "a" * 32}
+        original_revisions = {key: self.store.read(workspace)["revision"]
+                              for key, workspace in self.config.workspaces.items()}
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+
+        def shell_after_alias_change():
+            # No workspace revision changes: a named profile selecting the
+            # same already settled states can only change the profile ledger.
+            with workspace_switch._switch_lock():
+                self.store.write_profile(revised)
+            return shell()
+
+        with patch.object(lifecycle.desktop, "capture_shell", side_effect=shell_after_alias_change):
+            observed = self.controller.list()
+        self.assertTrue(observed["busy"])
+        self.assertIsNone(observed["current_profile"])
+        self.assertEqual({key: self.store.read(workspace)["revision"]
+                          for key, workspace in self.config.workspaces.items()}, original_revisions)
+        self.assertEqual(self.controller.list()["current_profile"], "alias")
+
     def test_list_confirms_profile_when_live_windows_change(self):
         self.controller.profile("focus")
         self.desktop.return_value = shell(native(11))
