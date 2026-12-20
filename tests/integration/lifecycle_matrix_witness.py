@@ -19,6 +19,8 @@ import uuid
 
 STATES = ("active", "background", "parked")
 BUSY_RETRIES = 2
+CAPTURE_RETRIES = 2
+CAPTURE_RETRY_REASONS = ("capture-lock-busy", "provider-busy", "provider-inventory-changed")
 MONITOR_FIELDS = ("connector", "x", "y", "width", "height", "scale", "primary")
 
 
@@ -47,6 +49,21 @@ def route(values, start):
 
 def busy_refusal(returncode, stderr):
     return returncode == 2 and "another workspace switch is running" in stderr.lower()
+
+
+def capture_retry_reasons(errors):
+    """Classify known transient capture diagnostics without exposing content."""
+    reasons = set()
+    for detail in errors.values():
+        detail = detail.lower()
+        if "nemo window identification is busy" in detail:
+            reasons.add("provider-busy")
+        elif ("vs code windows changed while capturing" in detail or
+              "workspace windows or topology changed during capture" in detail):
+            reasons.add("provider-inventory-changed")
+        else:
+            return []
+    return sorted(reasons)
 
 
 def event(kind, **details):
@@ -160,12 +177,14 @@ def validate_inventory(snapshot, expected, recipes, key):
 
 
 class Matrix:
-    def __init__(self, manifest, timeout, *, release=None):
-        from workspace_state import desktop, lifecycle_force, lifecycle_session, lifecycle_store, restore, workspace_switch
+    def __init__(self, manifest, timeout, *, release=None, record_capture_retries=False):
+        from workspace_state import (desktop, lifecycle_force, lifecycle_session, lifecycle_store,
+                                     restore, storage, workspace_switch)
         self.desktop = desktop
         self.force = lifecycle_force
         self.session = lifecycle_session
         self.restore = restore
+        self.storage = storage
         self.switch = workspace_switch
         self.config_path = lifecycle_store.config_path()
         self.config_digest = hashlib.sha256(self.config_path.read_bytes()).digest()
@@ -184,6 +203,9 @@ class Matrix:
         self.resource_observations = Counter()
         self.running_memory_max = 0
         self.parked_memory_max = 0
+        self.record_capture_retries = record_capture_retries
+        self.capture_retries = 0
+        self.capture_observations = 0
         validate_config(self.config, manifest)
 
     def report(self):
@@ -404,21 +426,69 @@ class Matrix:
         self.check_tmux(expected, actual, key)
         return len(archived)
 
-    def observe(self, targets, *, profile=None):
-        shell = self.validate_states(targets, profile=profile)
+    def read_archives(self):
         archives = {key: self.recipe_for(workspace) for key, workspace in self.config.workspaces.items()}
         for key, recipe in archives.items():
             validate_inventory(recipe, self.manifest["workspaces"][key], self.switch._window_recipes, key)
             if self.archives is not None:
                 self.check_archive(self.archives[key], recipe, key)
+        return archives
+
+    def check_capture_retry(self, archives, native, ledger, targets, active, shell, *, profile):
+        fresh_shell = self.validate_states(targets, profile=profile)
+        require(fresh_shell["enable_epoch"] == shell["enable_epoch"] and self.ledger() == ledger,
+                "capture retry changed compositor or named profile receipt")
+        require({key: self.native_witnesses(fresh_shell, name) for key, name in active.items()} == native,
+                "capture retry changed native identities or frames")
+        fresh_archives = self.read_archives()
+        for key, saved in archives.items():
+            current = fresh_archives[key]
+            self.check_archive(saved, current, key)
+            # _recipe compares exact native-ID/content and tmux identities.
+            # Occurrence IDs must also remain bound to the same native IDs.
+            occurrences = lambda snapshot: {item["_native_id"]: item["_lifecycle_id"]
+                                            for item, _, _ in self.switch._window_recipes(snapshot)}
+            require(self.switch._recipe(saved) == self.switch._recipe(current) and
+                    occurrences(saved) == occurrences(current),
+                    f"{key}: archive identities changed during capture retry")
+
+    def observe(self, targets, *, profile=None):
+        self.capture_observations += 1
+        shell = self.validate_states(targets, profile=profile)
+        archives = self.read_archives()
         active = {key: workspace.name for key, workspace in self.config.workspaces.items()
                   if targets[key] != "parked"}
-        captures, errors = self.session.capture_workspaces(active.values())
-        require(not errors and set(captures) == set(active.values()), "native provider capture failed")
+        native_before = {key: self.native_witnesses(shell, name) for key, name in active.items()}
+        ledger = self.ledger()
+        for attempt in range(CAPTURE_RETRIES + 1):
+            self.check_config()
+            try:
+                # Providers temporarily mark live windows. Share the real
+                # checkpoint lock, but never call settle with it held: the
+                # checkpoint takes the switch lock before the capture lock.
+                with self.storage.capture_lock(timeout=3):
+                    captures, errors = self.session.capture_workspaces(active.values())
+            except self.storage.StateBusy:
+                reasons = ["capture-lock-busy"]
+            else:
+                if not errors and set(captures) == set(active.values()):
+                    break
+                reasons = capture_retry_reasons(errors)
+                require(reasons and set(captures).isdisjoint(errors) and
+                        set(captures) | set(errors) == set(active.values()),
+                        "native provider capture failed")
+            require(attempt < CAPTURE_RETRIES, "native provider capture retry limit exceeded")
+            self.check_capture_retry(archives, native_before, ledger, targets, active, shell, profile=profile)
+            self.capture_retries += 1
+            if self.record_capture_retries:
+                event("capture-retry", observation=self.capture_observations, attempt=attempt + 1,
+                      reasons=reasons)
         shell_after = self.validate_states(targets, profile=profile)
         require(shell["enable_epoch"] == shell_after["enable_epoch"], "compositor changed during capture")
         live = {key: captures[name] for key, name in active.items()}
         native = {key: self.native_witnesses(shell_after, name) for key, name in active.items()}
+        require(native == native_before and self.ledger() == ledger,
+                "native identities, frames or named profile receipt changed during capture")
         for key, snapshot in live.items():
             validate_inventory(snapshot, self.manifest["workspaces"][key], self.switch._window_recipes, key)
             require(set(self.switch._native_ids(snapshot)) == {row[0] for row in native[key]},
@@ -597,25 +667,33 @@ def execute(args, manifest):
         except BlockingIOError as error:
             raise MatrixFailure("another lifecycle matrix is running") from error
 
-        matrix = Matrix(manifest, args.command_timeout, release=release)
+        matrix = Matrix(manifest, args.command_timeout, release=release, record_capture_retries=True)
         initial = matrix.preflight(args.start_profile)
         final = args.final_profile or initial
         require(final in matrix.config.profiles, "unknown final profile")
         if args.all_direct_workspaces:
             require(sum(state != "parked" for state in matrix.config.profiles[initial].values()) >= 2,
                     "extended direct matrix requires a starting profile with two visible workspaces")
+        selected_workspace = args.direct_workspace or manifest["direct_workspace"]
+        require(selected_workspace in matrix.config.workspaces, "unknown direct-test workspace")
+        if args.mode in {"all", "direct"} and not args.all_direct_workspaces and (not args.edge or args.edge[1] == "parked"):
+            initial_targets = matrix.config.profiles[initial]
+            require(any(state != "parked" for key, state in initial_targets.items() if key != selected_workspace),
+                    "direct matrix cannot park the sole visible workspace")
         if args.mode == "preflight":
             event("complete", profile=initial, release=release, profile_edges=0, direct_edges=0, concurrent_cases=0,
+                  capture_retries=matrix.capture_retries,
                   unsupported_priorities=sorted(matrix.unsupported_priorities),
                   resources=matrix.resource_evidence())
             return
-        profile_pairs = direct_pairs = []
+        profile_pairs = []
+        direct_pairs = []
         if args.mode in {"all", "profile"}:
             profile_pairs = [tuple(args.edge)] if args.edge else route(list(matrix.config.profiles), initial)
             for source, target in profile_pairs:
                 matrix.transition("profile", source, target)
         if args.mode in {"all", "direct"}:
-            identifiers = list(manifest["workspaces"]) if args.all_direct_workspaces else [manifest["direct_workspace"]]
+            identifiers = list(manifest["workspaces"]) if args.all_direct_workspaces else [selected_workspace]
             for identifier in identifiers:
                 matrix.direct_workspace = identifier
                 _, states = matrix.state_targets()
@@ -633,7 +711,7 @@ def execute(args, manifest):
             matrix.validate_states(matrix.config.profiles[final], profile=final)
         event("complete", profile=final, release=release, profile_edges=len(profile_pairs),
               direct_edges=len(direct_pairs), concurrent_cases=int(concurrency), unsupported_priorities=sorted(matrix.unsupported_priorities),
-                  resources=matrix.resource_evidence())
+              capture_retries=matrix.capture_retries, resources=matrix.resource_evidence())
     finally:
         os.close(lock)
 
@@ -647,6 +725,7 @@ def main():
     parser.add_argument("--mode", choices=("preflight", "profile", "direct", "concurrency", "all"), required=True)
     parser.add_argument("--edge", nargs=2)
     parser.add_argument("--all-direct-workspaces", action="store_true")
+    parser.add_argument("--direct-workspace")
     parser.add_argument("--start-profile")
     parser.add_argument("--final-profile")
     parser.add_argument("--command-timeout", type=int, required=True)

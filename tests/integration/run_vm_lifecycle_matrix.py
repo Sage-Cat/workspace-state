@@ -9,7 +9,8 @@ import re
 import shlex
 import subprocess
 
-from lifecycle_matrix_witness import MONITOR_FIELDS, BUSY_RETRIES, STATES, route
+from lifecycle_matrix_witness import (MONITOR_FIELDS, BUSY_RETRIES, CAPTURE_RETRIES,
+                                      CAPTURE_RETRY_REASONS, STATES, route)
 
 ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 GUEST_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
@@ -75,13 +76,18 @@ def validate_args(args, manifest):
             raise ValueError("--edge requires profile or direct mode with valid vertices")
         if args.mode == "profile" and args.start_profile and args.start_profile != args.edge[0]:
             raise ValueError("edge source conflicts with starting profile")
-    if args.direct_workspace and args.direct_workspace != manifest["direct_workspace"]:
-        raise ValueError("direct workspace differs from the fixture manifest")
+    if args.direct_workspace and (args.direct_workspace not in manifest["workspaces"] or args.mode not in {"all", "direct"}):
+        raise ValueError("select a configured direct-test workspace in all or direct mode")
     if args.all_direct_workspaces and (args.mode not in {"all", "direct"} or args.edge or args.direct_workspace):
         raise ValueError("extended direct matrix requires all or direct mode without an individual workspace or edge")
     if (args.all_direct_workspaces and args.start_profile and
             sum(state != "parked" for state in manifest["profiles"][args.start_profile].values()) < 2):
         raise ValueError("extended direct matrix requires at least two visible workspaces in the starting profile")
+    if (args.mode in {"all", "direct"} and args.start_profile and not args.all_direct_workspaces
+            and (not args.edge or args.edge[1] == "parked")):
+        selected = args.direct_workspace or manifest["direct_workspace"]
+        if not any(state != "parked" for key, state in manifest["profiles"][args.start_profile].items() if key != selected):
+            raise ValueError("direct matrix cannot park the sole visible workspace")
 
 
 def expected_counts(args, manifest):
@@ -100,7 +106,8 @@ def command(args, manifest):
                   "--expect-hostname", args.expect_hostname, "--expect-user", args.expect_user,
                   "--mode", args.mode, "--command-timeout", str(args.command_timeout)]
     for option, value in (("--expected-release", args.expected_release),
-                          ("--start-profile", args.start_profile), ("--final-profile", args.final_profile)):
+                          ("--start-profile", args.start_profile), ("--final-profile", args.final_profile),
+                          ("--direct-workspace", args.direct_workspace)):
         if value is not None:
             guest_args += [option, value]
     if args.edge:
@@ -130,7 +137,30 @@ def read_events(path):
     return events
 
 
+def verify_capture_retries(events):
+    """Validate bounded capture-only retry evidence before checking the transition trajectory."""
+    observations = {}
+    remaining = []
+    for row in events:
+        if row["event"] != "capture-retry":
+            remaining.append(row)
+            continue
+        observation, attempt, reasons = row.get("observation"), row.get("attempt"), row.get("reasons")
+        if (type(observation) is not int or observation < 1 or observation < max(observations, default=0)
+                or type(attempt) is not int or attempt != observations.get(observation, 0) + 1
+                or attempt > CAPTURE_RETRIES or not isinstance(reasons, list) or not reasons
+                or any(reason not in CAPTURE_RETRY_REASONS for reason in reasons)
+                or reasons != sorted(set(reasons))):
+            raise ValueError("invalid capture retry receipt")
+        observations[observation] = attempt
+    if (not remaining or not events or events[-1]["event"] != "complete" or
+            remaining[-1].get("capture_retries") != sum(observations.values())):
+        raise ValueError("capture retry count differs from receipt")
+    return remaining
+
+
 def verify_events(events, args, manifest):
+    events = verify_capture_retries(events)
     if not events or events[0]["event"] != "preflight" or events[-1]["event"] != "complete":
         raise ValueError("matrix did not emit a complete run receipt")
     if any(row["event"] == "failed" for row in events):
@@ -160,7 +190,8 @@ def verify_events(events, args, manifest):
     if len(aliases) > 1 and last_receipt_profile != initial_profile:
         raise ValueError("preflight current alias does not match its verified profile receipt")
     by_mode = {"profile": [], "direct": []}
-    direct_ids = list(manifest["workspaces"]) if getattr(args, "all_direct_workspaces", False) else [manifest["direct_workspace"]]
+    direct_ids = (list(manifest["workspaces"]) if getattr(args, "all_direct_workspaces", False)
+                  else [getattr(args, "direct_workspace", None) or manifest["direct_workspace"]])
     def edge_identity(row):
         fields = ("source", "target", "mode", "purpose", "workspace")
         return tuple(row.get(field) for field in fields)
@@ -189,7 +220,7 @@ def verify_events(events, args, manifest):
         pending = None
         source, target = row["source"], row["target"]
         if row.get("mode") == "direct":
-            identifier = row.get("workspace", manifest["direct_workspace"])
+            identifier = row.get("workspace")
             if identifier not in direct_ids or previous[identifier] != source:
                 raise ValueError("direct transition source differs from previous state")
             desired = {**previous, identifier: target}
@@ -272,7 +303,7 @@ def main():
                         help="test every ordered state pair on every configured workspace")
     parser.add_argument("--start-profile", help="require this profile at the beginning of the test")
     parser.add_argument("--final-profile", help="restore this verified profile on successful completion; defaults to starting profile")
-    parser.add_argument("--direct-workspace", help="validate the direct-test workspace against the manifest")
+    parser.add_argument("--direct-workspace", help="select a configured workspace for the nine direct-state pairs")
     parser.add_argument("--command-timeout", type=int, default=300)
     parser.add_argument("--wall-timeout", type=int, default=14400)
     parser.add_argument("--output", required=True, type=Path)

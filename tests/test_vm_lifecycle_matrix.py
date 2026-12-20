@@ -1,6 +1,7 @@
 """Regression tests for the real guest matrix planner, receipts and retry guard."""
 
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
@@ -32,7 +33,8 @@ MANIFEST = {
 
 def arguments(mode="all", **changes):
     values = {"mode": mode, "edge": None, "start_profile": None, "final_profile": None,
-              "all_direct_workspaces": False, "expected_release": "r-" + "1" * 24}
+              "all_direct_workspaces": False, "direct_workspace": None,
+              "expected_release": "r-" + "1" * 24}
     return SimpleNamespace(**(values | changes))
 
 
@@ -68,7 +70,7 @@ def simulated_events(args):
         for source, target in ([tuple(args.edge)] if args.edge else witness.route(list(MANIFEST["profiles"]), profile)):
             edge("profile", source, target)
     if args.mode in {"all", "direct"}:
-        identifiers = list(MANIFEST["workspaces"]) if args.all_direct_workspaces else ["project"]
+        identifiers = list(MANIFEST["workspaces"]) if args.all_direct_workspaces else [args.direct_workspace or "project"]
         for identifier in identifiers:
             for source, target in ([tuple(args.edge)] if args.edge else witness.route(witness.STATES, states[identifier])):
                 edge("direct", source, target, workspace=identifier)
@@ -79,7 +81,7 @@ def simulated_events(args):
         target = "b" if final == "a" else "a"
         edge("concurrent", final, target)
         edge("profile", target, final, purpose="restore")
-    events.append({"event": "complete", "profile": profile, "release": args.expected_release,
+    events.append({"event": "complete", "profile": profile, "release": args.expected_release, "capture_retries": 0,
                    **runner.expected_counts(args, MANIFEST)})
     return events
 
@@ -206,7 +208,7 @@ class ConfigFenceTests(unittest.TestCase):
 
             store.load_config = changed_load
             package.lifecycle_store = store
-            for field in ("desktop", "lifecycle_force", "lifecycle_session", "restore", "workspace_switch"):
+            for field in ("desktop", "lifecycle_force", "lifecycle_session", "restore", "storage", "workspace_switch"):
                 setattr(package, field, SimpleNamespace())
             with patch.dict(sys.modules, {"workspace_state": package}):
                 with self.assertRaisesRegex(witness.MatrixFailure, "configuration changed"):
@@ -249,6 +251,26 @@ class ResourceOracleTests(unittest.TestCase):
 
 
 class MatrixReceiptTests(unittest.TestCase):
+    def test_guest_execute_counts_only_the_requested_transition_families(self):
+        for mode in ("preflight", "profile", "direct", "concurrency", "all"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                args = arguments(mode, start_profile="b", command_timeout=10)
+                matrix = Mock()
+                matrix.config = SimpleNamespace(profiles=MANIFEST["profiles"], workspaces=MANIFEST["workspaces"])
+                matrix.preflight.return_value = "b"
+                matrix.state_targets.return_value = ("b", MANIFEST["profiles"]["b"])
+                matrix.capture_retries = 0
+                matrix.unsupported_priorities = set()
+                with (patch.dict(witness.os.environ, {"XDG_RUNTIME_DIR": directory}),
+                      patch.object(witness, "guest_guard", return_value=args.expected_release),
+                      patch.object(witness, "Matrix", return_value=matrix), patch.object(witness, "event") as emit):
+                    witness.execute(args, MANIFEST)
+                kind, = emit.call_args.args
+                self.assertEqual(kind, "complete")
+                self.assertEqual({field: emit.call_args.kwargs[field] for field in runner.expected_counts(args, MANIFEST)},
+                                 runner.expected_counts(args, MANIFEST))
+                self.assertEqual(matrix.concurrent.call_count, int(mode in {"all", "concurrency"}))
+
     def test_preflight_profile_direct_concurrency_and_combined_run_receipts(self):
         for mode in ("preflight", "profile", "direct", "concurrency", "all"):
             with self.subTest(mode=mode):
@@ -297,6 +319,39 @@ class MatrixReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.verify_events(corrupted, args, MANIFEST)
 
+    def test_selected_direct_workspace_requires_exact_nine_pairs(self):
+        args = arguments("direct", start_profile="b", direct_workspace="main", guest="test", expect_hostname="test",
+                         expect_user="tester", command_timeout=10, ssh_config=Path("fixture"))
+        runner.validate_args(args, MANIFEST)
+        self.assertIn("--direct-workspace main", runner.command(args, MANIFEST)[-1])
+        events = simulated_events(args)
+        runner.verify_events(events, args, MANIFEST)
+        self.assertEqual({(row["workspace"], row["source"], row["target"]) for row in events
+                          if row["event"] == "edge-pass" and row["mode"] == "direct"},
+                         {("main", source, target) for source in witness.STATES for target in witness.STATES})
+        with self.assertRaises(ValueError):
+            runner.verify_events(events, arguments("direct", start_profile="b"), MANIFEST)
+        for field, value in (("start_profile", "a"), ("direct_workspace", "missing"), ("mode", "profile")):
+            with self.assertRaises(ValueError):
+                runner.validate_args(SimpleNamespace(**(vars(args) | {field: value})), MANIFEST)
+
+    def test_capture_retry_receipts_require_bounded_attempts_and_exact_count(self):
+        args = arguments("profile")
+        events = simulated_events(args)
+        retry = {"event": "capture-retry", "observation": 1, "attempt": 1, "reasons": ["capture-lock-busy"]}
+        events.insert(0, retry)
+        events.insert(3, {**retry, "observation": 2, "reasons": ["provider-busy"]})
+        events[-1]["capture_retries"] = 2
+        runner.verify_events(events, args, MANIFEST)
+        for changes in ({"attempt": 3}, {"observation": 0}, {"reasons": ["unexpected"]}):
+            corrupted = copy.deepcopy(events)
+            corrupted[3].update(changes)
+            with self.assertRaises(ValueError):
+                runner.verify_events(corrupted, args, MANIFEST)
+        events[-1]["capture_retries"] = 1
+        with self.assertRaises(ValueError):
+            runner.verify_events(events, args, MANIFEST)
+
     def test_starting_profile_and_event_family_are_independently_verified(self):
         args = arguments("profile")
         events = simulated_events(args)
@@ -338,6 +393,98 @@ class MatrixReceiptTests(unittest.TestCase):
         events.insert(4, {**retry, "attempt": 3})
         with self.assertRaises(ValueError):
             runner.verify_events(events, args, MANIFEST)
+
+
+class CaptureRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.matrix = witness.Matrix.__new__(witness.Matrix)
+        self.matrix.record_capture_retries = True
+        self.matrix.capture_retries = self.matrix.capture_observations = 0
+        self.matrix.manifest = MANIFEST
+        self.matrix.config = SimpleNamespace(workspaces={key: SimpleNamespace(name=row["name"])
+                                                         for key, row in MANIFEST["workspaces"].items()})
+        self.shell = {"enable_epoch": "fixture"}
+        self.native = [[42, 100, 0, "normal", [1, 2, 100, 100]]]
+        self.snapshot = {"sessions": [], "recipes": [({"_native_id": 42, "_lifecycle_id": "window-1"},
+                                                       ("chrome", "fixture"), {})]}
+        self.archives = {"main": self.snapshot, "project": {"sessions": [], "recipes": []}}
+        self.matrix.read_archives = Mock(return_value=self.archives)
+        self.matrix.ledger = Mock(return_value={"token": "old"})
+        self.matrix.check_config = Mock()
+        self.matrix.check_archive = Mock()
+        self.matrix.native_witnesses = Mock(return_value=self.native)
+        self.matrix.switch = SimpleNamespace(_window_recipes=lambda snapshot: snapshot["recipes"],
+                                             _native_ids=lambda snapshot: [row[0]["_native_id"] for row in snapshot["recipes"]],
+                                             _recipe=lambda snapshot: {row[0]["_native_id"]: row[1] for row in snapshot["recipes"]})
+        self.busy = type("StateBusy", (RuntimeError,), {})
+        self.locked = False
+        self.lock_attempts = 0
+
+        @contextmanager
+        def capture_lock(*, timeout):
+            self.assertEqual(timeout, 3)
+            self.lock_attempts += 1
+            if self.lock_attempts == 1:
+                raise self.busy()
+            self.assertFalse(self.locked)
+            self.locked = True
+            try:
+                yield
+            finally:
+                self.locked = False
+
+        self.matrix.storage = SimpleNamespace(capture_lock=capture_lock, StateBusy=self.busy)
+
+        def states(*args, **kwargs):
+            self.assertFalse(self.locked, "state settlement under capture lock would invert lock order")
+            return self.shell
+
+        self.matrix.validate_states = Mock(side_effect=states)
+
+        def capture(names):
+            self.assertTrue(self.locked)
+            self.assertEqual(list(names), ["Main"])
+            return {"Main": self.snapshot}, {}
+
+        self.matrix.session = SimpleNamespace(capture_workspaces=Mock(side_effect=capture))
+
+    @patch.object(witness, "event")
+    def test_capture_lock_busy_retries_only_after_complete_unchanged_witness(self, emit):
+        self.matrix.observe(MANIFEST["profiles"]["a"], profile="a")
+        self.assertEqual(self.lock_attempts, 2)
+        self.matrix.session.capture_workspaces.assert_called_once()
+        self.assertEqual(self.matrix.capture_retries, 1)
+        emit.assert_called_once_with("capture-retry", observation=1, attempt=1, reasons=["capture-lock-busy"])
+
+    def test_capture_retry_rejects_changed_ledger_native_or_archived_identity(self):
+        changed = copy.deepcopy(self.archives)
+        changed["main"]["recipes"][0][0]["_lifecycle_id"] = "window-2"
+        for field, before, after in (("ledger", {"token": "old"}, {"token": "new"}),
+                                     ("native_witnesses", self.native, []),
+                                     ("read_archives", self.archives, changed)):
+            with self.subTest(field=field):
+                self.lock_attempts = 0
+                with patch.object(self.matrix, field, side_effect=[before, after]):
+                    with self.assertRaises(witness.MatrixFailure):
+                        self.matrix.observe(MANIFEST["profiles"]["a"], profile="a")
+                self.assertEqual(self.lock_attempts, 1)
+                self.matrix.session.capture_workspaces.assert_not_called()
+
+    @patch.object(witness, "event")
+    def test_known_transient_provider_failure_can_retry_but_is_bounded(self, emit):
+        self.lock_attempts = 1  # No initial contention in this case.
+        self.matrix.session.capture_workspaces.side_effect = None
+        self.matrix.session.capture_workspaces.return_value = {}, {"Main": "VS Code windows changed while capturing"}
+        with self.assertRaisesRegex(witness.MatrixFailure, "retry limit"):
+            self.matrix.observe(MANIFEST["profiles"]["a"], profile="a")
+        self.assertEqual(self.matrix.session.capture_workspaces.call_count, witness.CAPTURE_RETRIES + 1)
+        self.assertEqual(self.matrix.capture_retries, witness.CAPTURE_RETRIES)
+        self.assertEqual(emit.call_count, witness.CAPTURE_RETRIES)
+        self.matrix.session.capture_workspaces.reset_mock()
+        self.matrix.session.capture_workspaces.return_value = {}, {"Main": "unknown provider failure"}
+        with self.assertRaisesRegex(witness.MatrixFailure, "native provider capture failed"):
+            self.matrix.observe(MANIFEST["profiles"]["a"], profile="a")
+        self.matrix.session.capture_workspaces.assert_called_once()
 
 
 class BusyRetryTests(unittest.TestCase):

@@ -62,10 +62,18 @@ def drift_state(matrix, desired, workspace_id, checkpoint, initial_archives, ini
     require(matrix.store.read(matrix.config.workspaces[workspace_id])["checkpoint"] == checkpoint,
             "last-good checkpoint was overwritten")
     names = [matrix.config.workspaces[key].name for key, state in desired.items() if state != "parked"]
-    captures, errors = matrix.session.capture_workspaces(names)
+    try:
+        # The periodic checkpoint and this independent provider capture both
+        # mark live windows. Settle outside the shared capture lock.
+        with matrix.storage.capture_lock(timeout=15):
+            captures, errors = matrix.session.capture_workspaces(names)
+    except matrix.storage.StateBusy as error:
+        raise MatrixFailure("native capture lock busy after manual close") from error
     require(not errors and set(captures) == set(names), "native capture after manual close failed")
     fresh = matrix.desktop.capture_shell()
     require(fresh["enable_epoch"] == matrix.epoch, "compositor epoch changed during capture")
+    require(matrix.store.read(matrix.config.workspaces[workspace_id])["checkpoint"] == checkpoint,
+            "last-good checkpoint was overwritten during capture")
     native = {}
     live = {}
     for key, target in desired.items():
