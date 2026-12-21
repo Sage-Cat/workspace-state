@@ -332,6 +332,31 @@ class LifecycleControllerTests(TestCase):
         self.session.capture_workspaces.assert_not_called()
         self.session.restore_workspace.assert_not_called()
 
+    def test_disabled_migration_prepare_preserves_previous_recipe_until_explicit_acceptance(self):
+        disabled = Configuration(self.config.workspaces, self.config.profiles, {}, False)
+        self.controller.config = disabled
+        before = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        old_path = self.store._checkpoint_path(self.alpha, before["checkpoint"])
+        old_bytes = old_path.read_bytes()
+        neighbor = self.store.read(self.beta)
+        with patch.object(lifecycle_store, "load_config", return_value=disabled):
+            self.assertEqual(self.controller.checkpoint(prepare=True, workspace_id="alpha")["alpha"]["state"], "failed")
+            self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+            accepted = self.controller.checkpoint(prepare=True, accept_closed=True, workspace_id="alpha")
+            self.assertEqual(accepted["alpha"]["state"], "verified")
+            state = self.store.read(self.alpha)
+            self.assertNotEqual(state["checkpoint"], before["checkpoint"])
+            self.assertEqual(state["recovery_checkpoints"], [before["checkpoint"]])
+            self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.alpha, state)), [])
+            self.assertTrue(state["recovery_attention"])
+            # A later ordinary preparation cannot discard pinned migration history.
+            self.assertEqual(self.controller.checkpoint(prepare=True, workspace_id="alpha")["alpha"]["state"], "verified")
+            self.assertEqual(self.store.read(self.alpha)["recovery_checkpoints"], [before["checkpoint"]])
+        self.assertEqual(old_path.read_bytes(), old_bytes)
+        self.assertEqual(self.store.read(self.beta), neighbor)
+        self.session.restore_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+
     def test_profile_repairs_only_legacy_missing_window_checkpoint_partial(self):
         before = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
         before.update(observed="partial", attention=[
@@ -610,6 +635,29 @@ class LifecycleControllerTests(TestCase):
 
 
 class LegacyFenceTests(TestCase):
+    def test_migration_prepare_cli_is_explicit_disabled_only_and_uses_operation_lock(self):
+        workspace = Workspace("alpha", "Alpha")
+        disabled = Configuration({"alpha": workspace}, {}, {}, False)
+        enabled = Configuration({"alpha": workspace}, {}, {}, True)
+        with (patch.object(lifecycle_store, "load_config", return_value=disabled) as config,
+              patch.object(lifecycle.Controller, "checkpoint", return_value={"alpha": {"state": "verified"}}) as capture,
+              patch.object(lifecycle, "operation_lock", side_effect=lambda **kwargs: contextlib.nullcontext()) as lock,
+              patch.object(lifecycle, "_require_owner", side_effect=StateError("lifecycle mode is disabled")) as owner,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(cli.main(["lifecycle", "checkpoint", "--prepare", "--workspace", "alpha", "--accept-closed"]), 0)
+            capture.assert_called_once_with(initialize=False, prepare=True, final=False, accept_closed=True, workspace_id="alpha")
+            lock.assert_called_once_with(final=False)
+            owner.assert_not_called()
+            capture.reset_mock()
+            lock.reset_mock()
+            for flag in ("--auto", "--final", "--initialize"):
+                self.assertEqual(cli.main(["lifecycle", "checkpoint", "--prepare", flag]), 2)
+            self.assertEqual(cli.main(["lifecycle", "checkpoint"]), 2)
+            config.return_value = enabled
+            self.assertEqual(cli.main(["lifecycle", "checkpoint", "--prepare"]), 2)
+            capture.assert_not_called()
+            lock.assert_not_called()
+
     def test_absent_config_reports_disabled_for_ui(self):
         with TemporaryDirectory() as directory, \
                 patch.object(lifecycle_store, "config_path", return_value=Path(directory) / "absent.toml"), \
