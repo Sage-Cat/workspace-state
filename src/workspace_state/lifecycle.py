@@ -658,12 +658,14 @@ class Controller:
             raise StateError("Workspace windows changed during forced parking preparation")
         return entry
 
-    def checkpoint(self, *, initialize: bool = False, final: bool = False, accept_closed: bool = False,
+    def checkpoint(self, *, initialize: bool = False, prepare: bool = False, final: bool = False, accept_closed: bool = False,
                    workspace_id: str | None = None) -> dict:
         if accept_closed and final:
             raise StateError("a final checkpoint cannot accept closed windows")
         if initialize and (final or accept_closed):
             raise StateError("initialization cannot accept closed windows or run during shutdown")
+        if prepare and (self.config.enabled or initialize or final):
+            raise StateError("migration checkpoint preparation requires disabled mode and an explicit refresh")
         if final:
             if reason := _ending():
                 raise StateError(reason)
@@ -684,6 +686,8 @@ class Controller:
                         results[workspace.id] = {"state": "skipped", "detail": "workspace is already initialized"}
                         continue
                     state = self.store.read(workspace)
+                if prepare and not state["checkpoint"]:
+                    raise StateError("initialize the workspace before preparing its migration checkpoint")
                 if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
                     results[workspace.id] = {"state": "skipped", "detail": "workspace is parked, transitioning or migration-fenced"}
                     continue
@@ -733,14 +737,22 @@ class Controller:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
                 _check_captured_inventory(recipe, workspace, current)
-                if state["checkpoint"] and not accept_closed:
+                recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
+                if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
                     if not _retains_previous(previous, recipe, state=state, shell=current):
-                        raise StateError(MISSING_CHECKPOINT_WINDOWS)
+                        if not accept_closed:
+                            raise StateError(MISSING_CHECKPOINT_WINDOWS)
+                        # An explicitly accepted migration refresh keeps the
+                        # prior complete recipe available for manual recovery.
+                        pins = state.setdefault("recovery_checkpoints", [])
+                        if state["checkpoint"] not in pins:
+                            pins.append(state["checkpoint"])
+                        recovery_attention = list(dict.fromkeys([*recovery_attention,
+                            "Earlier migration checkpoint retained because previous windows are missing"]))
                 next_state = dict(state, observation=_observed(current), observed="partial" if stopped else state["desired"],
                                   attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
-                                  checkpoint_attention=[] if accept_closed else state.get("recovery_attention", []),
-                                  recovery_attention=[] if accept_closed else state.get("recovery_attention", []),
+                                  checkpoint_attention=recovery_attention, recovery_attention=recovery_attention,
                                   checkpoint_observation=_observed(current),
                                   checkpoint_windows=_checkpoint_witnesses(recipe, current))
                 self.store.publish(workspace, next_state, recipe)
@@ -1414,6 +1426,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         raise StateError("initialization is an explicit operation and cannot be combined with auto/final/accept-closed")
     if command == "checkpoint" and args.auto and args.accept_closed:
         raise StateError("automatic checkpoints cannot accept closed windows")
+    if command == "checkpoint" and args.prepare and (config.enabled or args.auto or args.final or args.initialize):
+        raise StateError("migration checkpoint preparation requires disabled mode and cannot run automatically, during shutdown or initialization")
     if command == "login" and config.enabled:
         # The shell's monitor identities and optional navigation extension
         # can still be loading when the graphical target starts.
@@ -1425,7 +1439,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         # Only a verified capture is attempted; the graphical owner's D-Bus
         # interface may be shutting down. No restore or process effect occurs.
     elif command not in {"migrate", "recover", "retire-runtime"}:
-        if not (command == "checkpoint" and args.initialize and not config.enabled):
+        if not (command == "checkpoint" and (args.initialize or args.prepare) and not config.enabled):
             _require_owner(config)
     try:
         with operation_lock(final=getattr(args, "final", False)):
@@ -1433,7 +1447,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
                 _print(controller.migrate(source=args.source or state_store.data_home(), apply=True))
                 return 0
             if command == "checkpoint":
-                return _outcomes(_operation(controller.checkpoint, initialize=args.initialize, final=args.final,
+                return _outcomes(_operation(controller.checkpoint, initialize=args.initialize, prepare=args.prepare, final=args.final,
                                             accept_closed=args.accept_closed, workspace_id=args.workspace))
             if command == "login":
                 return _outcomes(_operation(controller.login))
@@ -1486,6 +1500,7 @@ def add_parser(sub) -> None:
     capture = commands.add_parser("checkpoint", help="save verified independent workspace recipes")
     capture.add_argument("--workspace")
     capture.add_argument("--initialize", action="store_true", help="initialize missing independent records")
+    capture.add_argument("--prepare", action="store_true", help="refresh existing migration checkpoints while lifecycle mode is disabled")
     capture.add_argument("--accept-closed", action="store_true", help="explicitly replace recipes for deliberately closed windows")
     capture.add_argument("--auto", action="store_true")
     capture.add_argument("--final", action="store_true")
