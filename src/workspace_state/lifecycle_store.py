@@ -44,6 +44,7 @@ class Workspace:
     background_io_weight: int | None = None
     active_io_weight: int | None = None
     close_safe_apps: tuple[str, ...] = ()
+    external_app_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,16 @@ def _weight(value: object, *, optional: bool = False) -> int | None:
     return value
 
 
+def external_window_ids(shell: dict, slot: dict | None, aliases: tuple[str, ...]) -> set[int]:
+    """Exact native identities in one slot, including non-regular windows."""
+    if not aliases or slot is None:
+        return set()
+    return {window["id"] for window in [*shell.get("windows", []), *shell.get("other_windows", [])]
+            if window.get("workspace") == slot["index"] and type(window.get("id")) is int
+            and any(isinstance(value := window.get(key), str) and value.casefold() in aliases
+                    for key in ("app_id", "wm_class"))}
+
+
 def load_config(path: Path | None = None) -> Configuration:
     path = path or config_path()
     try:
@@ -123,6 +134,11 @@ def load_config(path: Path | None = None) -> Configuration:
                                                    for item in safe_apps)
                 or len(set(safe_apps)) != len(safe_apps)):
             raise StateError(f"workspace {identifier} has invalid close-safe application IDs")
+        external_apps = row.get("external_app_ids", [])
+        if (not isinstance(external_apps, list) or any(not isinstance(item, str)
+                or not re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", item) for item in external_apps)
+                or len({item.casefold() for item in external_apps}) != len(external_apps)):
+            raise StateError(f"workspace {identifier} has invalid external native application IDs")
         background_io = _weight(row.get("background_io_weight"), optional=True)
         active_io = _weight(row.get("active_io_weight"), optional=True)
         if background_io is not None or active_io is not None:
@@ -133,6 +149,7 @@ def load_config(path: Path | None = None) -> Configuration:
             _weight(row.get("active_cpu_weight", 100)),
             background_io, active_io,
             tuple(safe_apps),
+            tuple(item.casefold() for item in external_apps),
         )
     profiles = document.get("profiles", {})
     if not isinstance(profiles, dict):

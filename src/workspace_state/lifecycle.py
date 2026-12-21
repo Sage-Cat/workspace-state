@@ -7,6 +7,7 @@ workspace publishes its own intent, checkpoint and receipts independently.
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import contextmanager, redirect_stdout
 from collections import Counter
 from pathlib import Path
@@ -72,6 +73,22 @@ COMPETING_UNITS = ("wsctl-gnome-session.service", "wsctl-checkpoint.timer", "wsc
                    "kitty-restore-prepare.service", "kitty-restore-place.service")
 
 
+def _activity_workspaces_managed() -> bool:
+    """Only a running overview in managed mode may share compact slots."""
+    try:
+        reply = _read_command(["/usr/bin/gdbus", "call", "--session", "--dest", "org.gnome.Shell",
+                               "--object-path", "/org/sagecat/ActivityWorkspaces",
+                               "--method", "org.sagecat.ActivityWorkspaces1.GetState"])
+        response = ast.literal_eval(reply.strip())
+        if not isinstance(response, tuple) or len(response) != 1 or not isinstance(response[0], str):
+            return False
+        state = json.loads(response[0])
+    except (StateError, TypeError, ValueError, SyntaxError):
+        return False
+    return isinstance(state, dict) and type(state.get("version")) is int and \
+        state["version"] == 1 and state.get("managed_mode") is True
+
+
 def owner_conflicts(*, compact_workspaces: bool = False) -> list[str]:
     """Detect explicit competing login owners without changing the desktop."""
     conflicts = []
@@ -100,8 +117,9 @@ def owner_conflicts(*, compact_workspaces: bool = False) -> list[str]:
         enabled = _read_command(["/usr/bin/gnome-extensions", "list", "--enabled"]).splitlines()
         if "another-window-session-manager@gmail.com" in enabled:
             conflicts.append("AWSM is enabled; its restore owner must be disabled before lifecycle operations")
-        if compact_workspaces and "activity-workspaces@sagecat.local" in enabled:
-            conflicts.append("Activity Workspaces owns the GNOME slot layout; disable it before compact lifecycle operations")
+        if (compact_workspaces and "activity-workspaces@sagecat.local" in enabled
+                and not _activity_workspaces_managed()):
+            conflicts.append("Activity Workspaces owns the GNOME slot layout; enable its managed mode or disable it before compact lifecycle operations")
     except StateError as error:
         conflicts.append(str(error))
     # A manual browser launch must not resurrect the last parked profile.
@@ -170,9 +188,10 @@ def _checkpoint_witnesses(snapshot: dict, shell: dict) -> dict:
 def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict) -> None:
     slot = workspace_switch._slot(shell, workspace.name)
     captured = [item.get("_native_id") for item, _, _ in _records(snapshot)]
+    managed = set(workspace_switch._windows(shell, slot)) - state_store.external_window_ids(shell, slot, workspace.external_app_ids)
     if (any(type(wid) is not int or wid <= 0 for wid in captured)
             or len(captured) != len(set(captured))
-            or set(captured) != set(workspace_switch._windows(shell, slot))
+            or set(captured) != managed
             or slot.get("blocking_windows")):
         raise StateError("Workspace windows changed after capture; previous checkpoint retained")
 
@@ -247,6 +266,10 @@ class Controller:
     def __init__(self, config: Configuration, store: Store):
         self.config = config
         self.store = store
+        # A viewer accidentally moved to a different slot remains external.
+        # Capture exclusions are local, but parking must protect its identity everywhere.
+        self.external_app_ids = tuple(sorted({alias for workspace in config.workspaces.values()
+                                              for alias in workspace.external_app_ids}))
 
     def _session(self):
         from . import lifecycle_session
@@ -258,6 +281,10 @@ class Controller:
         _check_slot(workspace, shell)
         return workspace_switch._slot(shell, workspace.name)
 
+    def _check_external_parking(self, workspace: Workspace, shell: dict) -> None:
+        if self.external_app_ids and state_store.external_window_ids(shell, self._slot(workspace, shell), self.external_app_ids):
+            raise StateError("external application windows remain in this workspace; move or close them manually before parking")
+
     def _finish_park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
         state = self._park(workspace, state, accept_live_departure=accept_live_departure)
         if not self.config.compact_workspaces:
@@ -266,7 +293,9 @@ class Controller:
         # An interrupted edit can therefore be retried without closing windows.
         try:
             self._before_effect(workspace, state)
-            lifecycle_slots.remove(desktop.capture_shell(), workspace.name)
+            shell = desktop.capture_shell()
+            self._check_external_parking(workspace, shell)
+            lifecycle_slots.remove(shell, workspace.name)
             return state
         except (OSError, ValueError, RuntimeError) as error:
             self._retry_error(workspace, state, error)
@@ -300,6 +329,8 @@ class Controller:
         latest = self.store.read(workspace)
         if latest["revision"] != state["revision"]:
             raise StateError("lifecycle intent changed during the operation")
+        if state["desired"] == "parked" and self.external_app_ids:
+            self._check_external_parking(workspace, desktop.capture_shell())
 
     def _retry_error(self, workspace: Workspace, state: dict, error: Exception) -> dict:
         state.update(observed="partial", attention=[_message(error)])
@@ -363,13 +394,15 @@ class Controller:
                 if not _same_observation(state, shell):
                     observed = "unknown" if state["phase"] == "idle" else "partial"
                 windows = workspace_switch._windows(shell, slot) if slot is not None else {}
+                external = state_store.external_window_ids(shell, slot, workspace.external_app_ids)
+                managed_count = len(set(windows) - external)
                 legacy_drift = slot is not None and _legacy_checkpoint_drift(state, shell)
                 if legacy_drift:
                     observed = state["desired"]
                 if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
                     observed = "partial"
                     detail.append("workspace slot is missing")
-                if slot is not None and state["desired"] == "parked" and (windows or slot.get("blocking_windows")):
+                if slot is not None and state["desired"] == "parked" and (windows or external or slot.get("blocking_windows")):
                     observed = "partial"
                     detail.append("windows are present in the parked workspace; none were closed")
                 elif slot is not None and state["desired"] == "parked" and self.config.compact_workspaces:
@@ -395,7 +428,7 @@ class Controller:
                     try:
                         recipe = self.store.recipe(workspace, state)
                         if (state["phase"] == "idle" and state["desired"] != "parked"
-                                and len(_records(recipe)) != len(windows)):
+                                and len(_records(recipe)) != managed_count):
                             detail.append("live windows differ from the saved checkpoint")
                     except (OSError, ValueError, RuntimeError) as error:
                         observed = "unknown"
@@ -407,7 +440,7 @@ class Controller:
                     detail.append("earlier session checkpoint retained for manual recovery")
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": state["desired"],
                              "observed": observed, "phase": state["phase"], "detail": "; ".join(detail),
-                             "windows": len(windows), "runtime": unit_states, "checkpoint": bool(state["checkpoint"]),
+                             "windows": managed_count, "external_windows": len(external), "runtime": unit_states, "checkpoint": bool(state["checkpoint"]),
                              "priority": state.get("priority"), "resource_release": state.get("resource_release")})
             except (OSError, ValueError, RuntimeError) as error:
                 rows.append({"id": workspace.id, "name": workspace.name, "desired": "unknown", "observed": "unknown",
@@ -533,8 +566,11 @@ class Controller:
             raise StateError(uncertain[workspace.name] + "; an unaccounted native window prevents parking")
 
     def _prepare_forced_parking(self, workspace: Workspace, state: dict, token: str) -> dict:
+        if self.external_app_ids:
+            self._check_external_parking(workspace, desktop.capture_shell())
         entry = lifecycle_force_park.prepare(workspace.name, token)
         shell = desktop.capture_shell()
+        self._check_external_parking(workspace, shell)
         # Validate against the earlier checkpoint/journal, before the new
         # forced entry can itself authorize a newly arrived window.
         self._check_parking_opening(workspace, state, shell)
@@ -585,7 +621,11 @@ class Controller:
                 results[workspace.id] = {"state": "failed", "detail": _message(error)}
         if not states:
             return results
-        recipes, errors = self._session().capture_workspaces([self.config.workspace(key).name for key in states])
+        selected_workspaces = [self.config.workspace(key) for key in states]
+        external_apps = {workspace.name: workspace.external_app_ids for workspace in selected_workspaces
+                         if workspace.external_app_ids}
+        recipes, errors = self._session().capture_workspaces([workspace.name for workspace in selected_workspaces],
+                            **({"external_apps": external_apps} if external_apps else {}))
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during checkpoint; no recipes were published")
@@ -655,6 +695,7 @@ class Controller:
             if runtime.observe(workspace, app, receipt)["state"] != "stopped":
                 raise StateError(f"owned application {app.id} remains running")
         shell = desktop.capture_shell()
+        self._check_external_parking(workspace, shell)
         slot = self._slot(workspace, shell)
         if slot is not None and not workspace_switch._empty(shell, slot):
             raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
@@ -729,12 +770,15 @@ class Controller:
         return self.store.write(workspace, state)
 
     def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
-        self._check_parking_opening(workspace, state, desktop.capture_shell())
+        shell = desktop.capture_shell()
+        self._check_external_parking(workspace, shell)
+        self._check_parking_opening(workspace, state, shell)
         if state["phase"] == "opening":
             return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
             self.store.recipe(workspace, state)
             shell = desktop.capture_shell()
+            self._check_external_parking(workspace, shell)
             slot = self._slot(workspace, shell)
             if slot is not None and (workspace_switch._windows(shell, slot) or slot.get("blocking_windows")):
                 raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
@@ -767,6 +811,7 @@ class Controller:
                 entry = self._prepare_forced_parking(workspace, state, token)
                 capture_attention = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
             shell = desktop.capture_shell()
+            self._check_external_parking(workspace, shell)
             self._check_parking_opening(workspace, state, shell)
             if snapshot is not None:
                 _check_captured_inventory(snapshot, workspace, shell)
@@ -837,6 +882,7 @@ class Controller:
                 record(f"runtime:{app.id}", {"action": "stop", "state": "verified", "measured": current["measured"],
                                              **observation})
             shell = desktop.capture_shell()
+            self._check_external_parking(workspace, shell)
             slot = workspace_switch._slot(shell, workspace.name)
             if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
                 raise StateError("new windows appeared during parking; archived recipe preserved")
@@ -911,7 +957,8 @@ class Controller:
                                               originals=previous.get("originals"), epoch=previous.get("epoch"),
                                               original_boot_id=previous.get("boot_id"),
                                               receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
-                                              before_effect=before, record=record)
+                                              before_effect=before, record=record,
+                                              **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
             # Only explicitly opted-in stateless applications previously launched
             # by the manager can be recreated. No saved arbitrary command replay.
             for app, receipt in self._runtime_rows(workspace, state):
@@ -1228,7 +1275,8 @@ class Controller:
             raise StateError("resolve the existing transition and owned applications before adopting live state")
         shell = desktop.capture_shell()
         _check_slot(workspace, shell)
-        result = self._session().capture_workspace(workspace.name, shell=shell)
+        result = self._session().capture_workspace(workspace.name, shell=shell,
+                    **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during capture")
@@ -1284,6 +1332,11 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         raise StateError("initialization is an explicit operation and cannot be combined with auto/final/accept-closed")
     if command == "checkpoint" and args.auto and args.accept_closed:
         raise StateError("automatic checkpoints cannot accept closed windows")
+    if command == "login" and config.enabled:
+        # The shell's monitor identities and optional navigation extension
+        # can still be loading when the graphical target starts.
+        from .cli import _wait_for_shell
+        _wait_for_shell(60, set(desktop.DESKTOP_REQUIRED_CAPABILITIES))
     if command == "checkpoint" and args.final:
         if not config.enabled:
             raise StateError("lifecycle mode is disabled")

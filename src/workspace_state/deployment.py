@@ -422,6 +422,37 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
+def _direct_user_unit(path: Path, locations: Locations) -> bool:
+    return (path.parent == locations.config / 'systemd/user'
+            and path.suffix in {'.service', '.timer', '.target', '.socket', '.path', '.mount',
+                                '.automount', '.slice', '.scope', '.device', '.swap'})
+
+
+def _unit_mask(path: Path, locations: Locations) -> bool:
+    return _direct_user_unit(path, locations) and path.is_symlink() and os.readlink(path) == '/dev/null'
+
+
+def _canonical_unit_binding(target: str, link: str, locations: Locations) -> bool:
+    path, intended = Path(target), Path(link)
+    return (_direct_user_unit(path, locations) and '..' not in intended.parts
+            and intended.is_relative_to(locations.releases / 'current/components')
+            and path.name == intended.name)
+
+
+def _preserved_unit_masks(state: dict, locations: Locations) -> dict[str, str]:
+    # A removed unit is still recorded until its user mask is removed. Its old
+    # intended link is evidence of prior ownership, including on a rollback.
+    candidates = {**state.get('preserved_unit_masks', {}), **state.get('bindings', {})}
+    return {target: link for target, link in candidates.items()
+            if _canonical_unit_binding(target, link, locations) and _unit_mask(Path(target), locations)}
+
+
+def _changed_bindings(state: dict, locations: Locations) -> list[str]:
+    masked = _preserved_unit_masks(state, locations)
+    return [target for target, link in state.get('bindings', {}).items()
+            if target not in masked and (not Path(target).is_symlink() or os.readlink(target) != link)]
+
+
 def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = (), development: bool = False,
             activation: str = 'pending', host_check: bool = True) -> dict:
     """Publish a release. `installation.json` is the installation receipt: with
@@ -454,11 +485,17 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
         originals = dict(previous_install.get('originals', {}))
         old_containers = previous_install.get('containers', {})
         container_originals = {str(path): old_containers.get(str(path)) for path in containers}
-        # Refuse changes to a managed link after installation rather than erase edits.
-        for target, expected in old_bindings.items():
-            path = Path(target)
-            if not path.is_symlink() or os.readlink(path) != expected:
-                raise ValueError(f'installed path changed; preserved: {path}')
+        # A precise systemd unit mask is an intentional override of a recorded
+        # release binding. Keep the canonical link in the receipt for recovery.
+        masked = _preserved_unit_masks(previous_install, locations)
+        for target in _changed_bindings(previous_install, locations):
+            raise ValueError(f'installed path changed; preserved: {target}')
+        for target in bindings:
+            if target not in masked and _unit_mask(Path(target), locations):
+                raise ValueError(f'unrecorded user unit mask; preserved: {target}')
+            if target in masked and not _canonical_unit_binding(target, bindings[target], locations):
+                raise ValueError(f'user unit mask requires a canonical release binding; preserved: {target}')
+        masks = {target: bindings.get(target, link) for target, link in masked.items()}
         transaction = locations.releases / 'backups' / uuid.uuid4().hex
         changes = []
         inventory_path = locations.config / 'workspace-state/alerts.d/owned-systems.toml'
@@ -472,6 +509,7 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
             if inventory_update == current_text:
                 inventory_update = None
         if (old == release_path and previous_install.get('bindings') == bindings
+                and previous_install.get('preserved_unit_masks', {}) == masks
                 and previous_install.get('profiles', []) == list(profiles) and inventory_update is None
                 and previous_install.get('mode') == ('development' if development else 'release')
                 and all(path.is_dir() and not path.is_symlink() for path in containers)):
@@ -490,6 +528,12 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                     path.mkdir(parents=True)
             for target in sorted(set(bindings) | set(old_bindings)):
                 path = Path(target)
+                if target in masks:
+                    if not _unit_mask(path, locations):
+                        raise ValueError(f'user unit mask changed during installation; preserved: {path}')
+                    continue
+                if _unit_mask(path, locations):
+                    raise ValueError(f'user unit mask changed during installation; preserved: {path}')
                 if path.is_symlink() and target in bindings and os.readlink(path) == bindings[target]:
                     continue
                 backup = None
@@ -540,6 +584,7 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                 _symlink(locations.releases / 'previous', old.name)
             _symlink(locations.releases / 'current', revision)
             installed = {'revision': revision, 'mode': 'development' if development else 'release', 'profiles': list(profiles), 'bindings': bindings,
+                         'preserved_unit_masks': masks,
                          'originals': originals, 'containers': container_originals, 'backup_directory': str(transaction), 'backups': {str(path): str(backup) for path, backup in changes if backup is not None}, 'activation': activation,
                          'boot_id': _boot_id(), 'applied_at': _utc_now() if activation == 'applied' else None,
                          'previous': (old_previous.name if old_previous else None) if old == release_path else old.name if old else None}
@@ -716,8 +761,7 @@ def _record_applied_installation(locations: Locations, value: dict) -> None:
         if not _applied_installation_matches(value, state, current, locations):
             return
         verify_release(current)
-        if any(not Path(target).is_symlink() or os.readlink(target) != link
-               for target, link in state.get('bindings', {}).items()):
+        if _changed_bindings(state, locations):
             return
         if state.get('activation') != 'applied':
             _json(path, {**state, 'activation': 'applied', 'applied_at': _utc_now(), 'boot_id': _boot_id()})
@@ -1190,8 +1234,8 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
     status = _diagnostic_json(runtime_root / 'login-hud-status.json')
     operation = _diagnostic_json(runtime_root / 'current-operation.json')
     checkpoint = _diagnostic_json(locations.data / 'workspace-state/snapshots/current.json')
-    changed = [path for path, link in state.get('bindings', {}).items()
-               if not Path(path).is_symlink() or os.readlink(path) != link]
+    changed = _changed_bindings(state, locations)
+    masked = _preserved_unit_masks(state, locations)
     # The receipt is installation.json: a direct install records itself as applied,
     # the next-login path records it after the manager reload.
     direct = bool(current and state.get('activation') == 'applied' and state.get('applied_at')
@@ -1208,7 +1252,7 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
             'applied_receipt_matches_installation': applied, 'receipt': receipt,
             'pending_install': pending or None, 'activation_pending': bool(pending and pending.get('state') != 'applied'),
             'mode': state.get('mode', 'uninstalled'), 'current': current.name if current else None, 'previous': (_pointer(locations, 'previous') or Path('')).name or None,
-            'components': entries, 'changed_installed_paths': changed, 'host_config': _host_config_report(locations),
+            'components': entries, 'changed_installed_paths': changed, 'preserved_unit_masks': masked, 'host_config': _host_config_report(locations),
             'stored_releases': sum(1 for path in locations.releases.glob('r-*') if _REVISION.fullmatch(path.name)) if locations.releases.is_dir() else 0,
             'backup_directories': sum(1 for _ in (locations.releases / 'backups').iterdir()) if (locations.releases / 'backups').is_dir() else 0,
             'chrome_registration': _chrome_registration(locations),
@@ -1228,6 +1272,8 @@ def summarize(info: dict) -> tuple[str, int]:
         errors.append('installed release damaged')
     if info.get('changed_installed_paths'):
         errors.append(f"{len(info['changed_installed_paths'])} installed path(s) changed")
+    if info.get('preserved_unit_masks'):
+        warnings.append('user unit masks preserved: ' + ', '.join(sorted(Path(path).name for path in info['preserved_unit_masks'])))
     if (info.get('host_config') or {}).get('error'):
         errors.append('host.toml invalid')
     if info.get('diagnostic_errors'):

@@ -329,14 +329,15 @@ def _stray_family_problems(shell: dict, slot: dict, unknown: dict, baseline: fro
 
 
 def _classify(cli, shell: dict, slot: dict,
-              baseline: frozenset | None = None, *, lifecycle: bool = False) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
+              baseline: frozenset | None = None, *, lifecycle: bool = False,
+              excluded_windows: frozenset[int] = frozenset()) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
     """Split a workspace's windows into known (archived, restored) and unknown
     (closed without a recipe), with every reason Off cannot go on.
 
     Without `close_x11_window` the whole workspace must be archivable, as
     before; the message then advises updating gnome-winctl.
     """
-    windows = _windows(shell, slot)
+    windows = {wid: window for wid, window in _windows(shell, slot).items() if wid not in excluded_windows}
     name = slot["name"]
     problems = []
     other = shell.get("other_windows")
@@ -359,6 +360,7 @@ def _classify(cli, shell: dict, slot: dict,
             problems.append(f"{name}: {_describe(window)} {reason}")
         return known, unknown, problems
     apps = cli.configured_apps()
+    builtin_app_ids = {app.id for app in (*social_apps.APPS, *social_apps.DEFAULT_APPS)}
     transient = {}
     for wid, window in windows.items():
         if window.get("sticky") is not False:
@@ -374,8 +376,13 @@ def _classify(cli, shell: dict, slot: dict,
         if type(window.get("pid")) is not int or window["pid"] <= 0:
             problems.append(f"{name}: {_describe(window)} has no valid process ID")
             continue
-        # An X11 window is never archived, whatever configured app it shows.
-        recognized = _provider_identity(window, lifecycle=lifecycle) or (not _x11(window) and _known_identity(cli, apps, window, lifecycle=lifecycle))
+        # Lifecycle may archive an explicitly configured generic XWayland app.
+        # Native providers still require their existing client contracts.
+        generic_x11 = (lifecycle and window.get("client_type") == "x11"
+                       and any(app.id not in builtin_app_ids
+                               and cli.matching_social_windows(app, {"windows": [window]}) for app in apps))
+        recognized = (_provider_identity(window, lifecycle=lifecycle) or generic_x11
+                      or (not _x11(window) and _known_identity(cli, apps, window, lifecycle=lifecycle)))
         if blocker == "transient":
             transient[wid] = (window, recognized)
         elif _x11(window):
@@ -383,6 +390,8 @@ def _classify(cli, shell: dict, slot: dict,
                 # A built-in provider never archives an X11 window; it must not
                 # be closed in silence either.
                 problems.append(f"{name}: {_describe(window)} {CLOSE_BLOCKERS['unsupported_client']}")
+            elif generic_x11:
+                known[wid] = window
             else:
                 unknown[wid] = window
         elif recognized:
@@ -425,11 +434,12 @@ def _classify(cli, shell: dict, slot: dict,
         other_pids = {item.get("pid") for item in everything.values()
                       if item["id"] not in fresh and item["id"] not in windows
                       and item["id"] not in set(slot.get("blockers") or ())}
-    for wid in [wid for wid, window in unknown.items() if _x11(window) and window["pid"] in other_pids]:
-        # Mutter's close of an X11 window can fall back to killing the client,
-        # and with it the windows it shows on other workspaces.
-        problems.append(f"{name}: {_describe(unknown.pop(wid))} shares its X11 client with a window "
-                        "on another workspace")
+    for candidates in ((known, unknown) if lifecycle else (unknown,)):
+        for wid in [wid for wid, window in candidates.items() if _x11(window) and window["pid"] in other_pids]:
+            # Mutter's close of an X11 window can fall back to killing the client,
+            # and with it the windows it shows on other workspaces.
+            problems.append(f"{name}: {_describe(candidates.pop(wid))} shares its X11 client with a window "
+                            "on another workspace")
     return known, unknown, problems
 
 

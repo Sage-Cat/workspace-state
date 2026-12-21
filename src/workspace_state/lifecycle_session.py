@@ -13,6 +13,7 @@ from contextlib import nullcontext
 
 from . import browser, cli, desktop, lifecycle_force, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
+from .lifecycle_store import external_window_ids
 from .provider_results import (EvidenceState, NATIVE_HANDOFF_PREFIX, ProviderEffectNotStarted,
                                ProviderRestoreError, placement_frame_matches)
 from .util import CommandError
@@ -20,14 +21,23 @@ from .util import CommandError
 Record = Callable[[str, dict], None]
 
 
-def _inventory(shell: dict, name: str) -> tuple[dict, dict[int, dict]]:
+def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = ()) -> tuple[dict, dict[int, dict]]:
     slot = switch._slot(shell, name)
     if slot["name"] != name:
         raise CommandError("Workspace name changed")
-    known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True)
     # Older WinCtl releases classify every closable window as known. Only
     # an actual supported provider can authorize parking it.
     apps = cli.configured_apps()
+    external = external_window_ids(shell, slot, external_app_ids)
+    # External identities are for independent, unmanaged applications. A
+    # supported provider must never adopt or launch an excluded application.
+    if any(switch._known_identity(cli, apps, {"app_id": alias, "wm_class": alias}, lifecycle=True)
+           for alias in external_app_ids) or any(
+               window["id"] in external and switch._known_identity(cli, apps, window, lifecycle=True)
+               for window in shell["windows"]):
+        raise CommandError("External application identity overlaps a managed recovery provider")
+    known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True,
+                                                excluded_windows=frozenset(external))
     for wid, window in known.items():
         if not switch._known_identity(cli, apps, window, lifecycle=True):
             unknown[wid] = window
@@ -106,31 +116,36 @@ def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_cl
     return recipe
 
 
-def _check_capture(shell: dict, slot: dict, windows: dict[int, dict], current: dict) -> None:
-    latest_slot, latest_windows = _inventory(current, slot["name"])
+def _check_capture(shell: dict, slot: dict, windows: dict[int, dict], current: dict, *,
+                   external_app_ids: tuple[str, ...] = ()) -> None:
+    latest_slot, latest_windows = _inventory(current, slot["name"], external_app_ids=external_app_ids)
     if (current["enable_epoch"] != shell["enable_epoch"] or latest_slot["index"] != slot["index"]
             or desktop.desktop_topology_signature(current) != desktop.desktop_topology_signature(shell)
             or switch._witness(latest_windows) != switch._witness(windows)):
         raise CommandError("Workspace windows or topology changed during capture")
 
 
-def capture_workspace(name: str, *, shell=None, for_close: bool = False) -> dict:
+def capture_workspace(name: str, *, shell=None, for_close: bool = False,
+                      external_app_ids: tuple[str, ...] = ()) -> dict:
     """Capture every window of one unique, permanent slot, or refuse."""
     shell = desktop.capture_shell() if shell is None else shell
-    slot, windows = _inventory(shell, name)
+    if for_close and external_app_ids:
+        raise CommandError("External application exclusions cannot authorize parking")
+    slot, windows = _inventory(shell, name, external_app_ids=external_app_ids)
     snapshot = _capture_scoped(shell, slot, windows, for_close=for_close)
-    _check_capture(shell, slot, windows, desktop.capture_shell())
+    _check_capture(shell, slot, windows, desktop.capture_shell(), external_app_ids=external_app_ids)
     return snapshot
 
 
-def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str, str]]:
+def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[str, ...]] | None = None) -> tuple[dict[str, dict], dict[str, str]]:
     """Share an inventory and provider capture; keep per-workspace failures."""
     shell = desktop.capture_shell()
+    external_apps = external_apps or {}
     targets = {}
     recipes, errors = {}, {}
     for name in dict.fromkeys(names):
         try:
-            targets[name] = _inventory(shell, name)
+            targets[name] = _inventory(shell, name, external_app_ids=external_apps.get(name, ()))
         except (OSError, RuntimeError, ValueError) as error:
             errors[name] = str(error)
     windows = {wid: window for _, group in targets.values() for wid, window in group.items()}
@@ -145,7 +160,7 @@ def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str,
     retried = False
     for name, (slot, group) in targets.items():
         try:
-            _check_capture(shell, slot, group, current)
+            _check_capture(shell, slot, group, current, external_app_ids=external_apps.get(name, ()))
             if group:
                 try:
                     if captured is None:
@@ -160,7 +175,7 @@ def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str,
                         raise
                     retried = True
                     recipe = _capture_scoped(shell, slot, group, for_close=False)
-                    _check_capture(shell, slot, group, desktop.capture_shell())
+                    _check_capture(shell, slot, group, desktop.capture_shell(), external_app_ids=external_apps.get(name, ()))
                 recipes[name] = recipe
             else:
                 recipes[name] = _empty_recipe(shell)
@@ -172,7 +187,7 @@ def capture_workspaces(names: Iterable[str]) -> tuple[dict[str, dict], dict[str,
         for name in list(recipes):
             slot, group = targets[name]
             try:
-                _check_capture(shell, slot, group, final)
+                _check_capture(shell, slot, group, final, external_app_ids=external_apps.get(name, ()))
             except (OSError, RuntimeError, ValueError) as error:
                 del recipes[name]
                 errors[name] = str(error)
@@ -356,7 +371,8 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                 _verify_safe_apps(snapshot, shell, slot, approved)
                 before_effect()
                 desktop.close_window(wid, workspace=slot["index"], name=slot["name"],
-                                     pid=candidates[wid]["pid"], epoch=entry["epoch"])
+                                     pid=candidates[wid]["pid"], epoch=entry["epoch"],
+                                     **({"allow_x11": True} if switch._x11(candidates[wid]) else {}))
             deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
             escalated = False
             while True:
@@ -453,13 +469,14 @@ def _targets(snapshot: dict, name: str, shell: dict) -> list[tuple[dict, tuple, 
     return result
 
 
-def _observe(name: str, before_effect: Callable[[], None]) -> tuple[dict, dict, list]:
+def _observe(name: str, before_effect: Callable[[], None], *,
+             external_app_ids: tuple[str, ...] = ()) -> tuple[dict, dict, list]:
     before_effect()
     shell = desktop.capture_shell()
-    slot, windows = _inventory(shell, name)
+    slot, windows = _inventory(shell, name, external_app_ids=external_app_ids)
     snapshot = _capture_scoped(shell, slot, windows, for_close=False)
     current = desktop.capture_shell()
-    _check_capture(shell, slot, windows, current)
+    _check_capture(shell, slot, windows, current, external_app_ids=external_app_ids)
     return current, snapshot, list(switch._window_recipes(snapshot))
 
 
@@ -655,6 +672,7 @@ def _resume_chrome_item(snapshot: dict, item: dict, key: tuple, token: str, targ
 def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict | None = None,
                       epoch: str | None = None, original_boot_id: str | None = None,
                       receipts: dict | None = None, trusted_tmux: dict | None = None,
+                      external_app_ids: tuple[str, ...] = (),
                       before_effect: Callable[[], None], record: Record) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
@@ -675,7 +693,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         # This context is limited to the read-only restoration observation;
         # checkpoints/parking cannot capture these in-progress markers.
         with vscode.lifecycle_restore_observation(token, editor_claims):
-            return _observe(name, before_effect)
+            return _observe(name, before_effect, **({"external_app_ids": external_app_ids} if external_app_ids else {}))
 
     shell, live, items = observe()
     slot = switch._slot(shell, name)
