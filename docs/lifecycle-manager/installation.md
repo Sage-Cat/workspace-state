@@ -188,6 +188,25 @@ restoration. Review every imported workspace, its desired state, recipe and
 outstanding items. A missing or unverified recipe must not start applications
 by default.
 
+For independently initialized live checkpoints, refresh the captured state
+before the owner handoff while lifecycle mode is still disabled.
+
+```sh
+wsctl lifecycle checkpoint --prepare
+```
+
+Review every workspace outcome. The preparation uses the ordinary complete
+capture and preserves earlier recipes if any saved window is missing. After
+verifying an intentional close, restrict acceptance to that workspace.
+
+```sh
+wsctl lifecycle checkpoint --prepare --workspace writing --accept-closed
+```
+
+The accepted preparation pins the previous verified checkpoint for recovery.
+It can run only on existing initialized records in disabled mode and uses the
+normal capture locks. It neither initiates restoration nor changes ownership.
+
 ## Authorized next-login activation
 
 Perform the owner handoff between graphical sessions, after the user's work
