@@ -19,7 +19,7 @@ import uuid
 from . import checkpoint, desktop, operations, storage, workspace_switch
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
-from . import lifecycle_slots, lifecycle_force_park
+from . import lifecycle_slots, lifecycle_force_park, lifecycle_external
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
 from .util import CommandError
 
@@ -285,8 +285,79 @@ class Controller:
         if self.external_app_ids and state_store.external_window_ids(shell, self._slot(workspace, shell), self.external_app_ids):
             raise StateError("external application windows remain in this workspace; move or close them manually before parking")
 
-    def _finish_park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
-        state = self._park(workspace, state, accept_live_departure=accept_live_departure)
+    def _check_external_stop_receipts(self, workspace: Workspace, state: dict, shell: dict) -> None:
+        receipts = state.get("external_stop_receipts", {})
+        recovery_boot = state.get("external_stop_recovery_boot")
+        if not receipts and recovery_boot is None:
+            return
+        observation = _observed(shell)
+        if recovery_boot == observation["boot_id"]:
+            raise StateError("damaged external stop intent remains unverified in this boot; review its owner before recovery")
+        for alias, receipt in receipts.items():
+            if receipt["boot_id"] != observation["boot_id"] or receipt["state"] == "verified":
+                continue
+            if receipt["state"] == "requested":
+                raise StateError("an external stop request is unresolved in this boot; verify its owner and resource state before recovery")
+            # A helper which returned a failure may be explicitly tried again
+            # only for the exact original viewer. Its disappearance cannot
+            # establish that the underlying independently owned VM stopped.
+            slot = self._slot(workspace, shell)
+            targets = lifecycle_external.plan(workspace, shell, slot, self.external_app_ids)
+            if not any(target.alias == alias and target.receipt(observation["boot_id"], observation["epoch"], "failed") == receipt
+                       for target in targets):
+                raise StateError("external stop failed and its original viewer is no longer verified; underlying resource state is unverified")
+
+    def _stop_external_for_parking(self, workspace: Workspace, state: dict, shell: dict) -> tuple[dict, dict]:
+        slot = self._slot(workspace, shell)
+        targets = lifecycle_external.plan(workspace, shell, slot, self.external_app_ids)
+        if not targets:
+            return state, shell
+        if (state["phase"] != "idle" or state["desired"] not in {"active", "background"}
+                or state["observed"] != state["desired"] or state.get("migration_blocked") or not _same_observation(state, shell)):
+            raise StateError("external stop requires a verified workspace in this session")
+        self.store.recipe(workspace, state)
+        observation = _observed(shell)
+        boot, epoch = observation["boot_id"], observation["epoch"]
+
+        def current(remaining):
+            _require_owner(self.config)
+            self._before_effect(workspace, state, external_stop=True)
+            fresh = desktop.capture_shell()
+            fresh_slot = self._slot(workspace, fresh)
+            if (_observed(fresh) != observation or fresh_slot is None or fresh_slot["index"] != slot["index"]
+                    or lifecycle_external.plan(workspace, fresh, fresh_slot, self.external_app_ids) != remaining):
+                raise StateError("external application inventory changed before stop; no further helper was authorized")
+            self._check_parking_opening(workspace, state, fresh)
+            return fresh
+
+        for index, target in enumerate(targets):
+            current(targets[index:])
+            receipt = target.receipt(boot, epoch, "requested")
+            state.setdefault("external_stop_receipts", {})[target.alias] = receipt
+            state = self.store.write(workspace, state)
+            try:
+                current(targets[index:])
+                lifecycle_external.invoke(target, workspace, boot, epoch)
+                shell = current(targets[index + 1:])
+                if target.window_id in _complete_native_inventory(shell):
+                    raise StateError("external stop helper did not remove the exact native window")
+                receipt = target.receipt(boot, epoch, "verified")
+            except lifecycle_external.ExternalStopUncertain:
+                # Preserve the durable requested receipt. A timeout can
+                # outlive its helper group through an owner-specific job.
+                raise
+            except (OSError, RuntimeError, ValueError):
+                state["external_stop_receipts"][target.alias] = target.receipt(boot, epoch, "failed")
+                self.store.write(workspace, state)
+                raise
+            state["external_stop_receipts"][target.alias] = receipt
+            state = self.store.write(workspace, state)
+        self._check_external_parking(workspace, shell)
+        return state, shell
+
+    def _finish_park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False,
+                     external_stop: bool = False) -> dict:
+        state = self._park(workspace, state, accept_live_departure=accept_live_departure, external_stop=external_stop)
         if not self.config.compact_workspaces:
             return state
         # The durable parked intent and recipe must precede the slot removal.
@@ -313,6 +384,8 @@ class Controller:
     def _verify_retained(self, workspace: Workspace, state: dict, shell: dict, slot: dict | None) -> None:
         """Verify a retained workspace without capturing, restoring or changing its priority."""
         self.store.recipe(workspace, state)
+        if state["desired"] == "parked":
+            self._check_external_stop_receipts(workspace, state, shell)
         if state["desired"] == "parked" and slot is not None:
             if not workspace_switch._empty(shell, slot):
                 raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
@@ -322,14 +395,14 @@ class Controller:
             if current["state"] != expected:
                 raise StateError(f"owned application {app.id} is not {expected}")
 
-    def _before_effect(self, workspace: Workspace, state: dict) -> None:
+    def _before_effect(self, workspace: Workspace, state: dict, *, external_stop: bool = False) -> None:
         _check_effects()
         if state_store.load_config() != self.config:
             raise StateError("lifecycle configuration changed during the operation")
         latest = self.store.read(workspace)
         if latest["revision"] != state["revision"]:
             raise StateError("lifecycle intent changed during the operation")
-        if state["desired"] == "parked" and self.external_app_ids:
+        if state["desired"] == "parked" and self.external_app_ids and not external_stop:
             self._check_external_parking(workspace, desktop.capture_shell())
 
     def _retry_error(self, workspace: Workspace, state: dict, error: Exception) -> dict:
@@ -391,6 +464,11 @@ class Controller:
                 slot = self._slot(workspace, shell)
                 observed = state["observed"]
                 detail = [*state["attention"], *state.get("checkpoint_attention", [])]
+                if any(receipt["boot_id"] == _current_boot_id() and receipt["state"] != "verified"
+                       for receipt in state.get("external_stop_receipts", {}).values()):
+                    detail.append("external stop outcome is unverified; review before parking")
+                    if state["desired"] == "parked":
+                        observed = "partial"
                 if not _same_observation(state, shell):
                     observed = "unknown" if state["phase"] == "idle" else "partial"
                 windows = workspace_switch._windows(shell, slot) if slot is not None else {}
@@ -769,10 +847,14 @@ class Controller:
                                        "unmanaged_resources": "not attributed or stopped"})
         return self.store.write(workspace, state)
 
-    def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False) -> dict:
+    def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False,
+              external_stop: bool = False) -> dict:
         shell = desktop.capture_shell()
-        self._check_external_parking(workspace, shell)
+        self._check_external_stop_receipts(workspace, state, shell)
         self._check_parking_opening(workspace, state, shell)
+        if external_stop and workspace.external_stop_argv:
+            state, shell = self._stop_external_for_parking(workspace, state, shell)
+        self._check_external_parking(workspace, shell)
         if state["phase"] == "opening":
             return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
@@ -1047,7 +1129,7 @@ class Controller:
             accept_departure = (state["desired"] in {"active", "background"}
                                 and state["observed"] == state["desired"] and state["phase"] == "idle"
                                 and _same_observation(state, shell))
-            return self._finish_park(workspace, state, accept_live_departure=accept_departure)
+            return self._finish_park(workspace, state, accept_live_departure=accept_departure, external_stop=True)
         if slot is None and state["desired"] != "parked" and state["phase"] != "opening" and _same_observation(state, shell):
             raise StateError("active workspace slot unexpectedly disappeared; explicitly reconcile it")
         if (not state.get("migration_blocked") and state["desired"] in {"active", "background"}

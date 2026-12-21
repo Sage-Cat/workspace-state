@@ -16,6 +16,11 @@ active_cpu_weight = 100
 name = "Research"
 background_cpu_weight = 20
 active_cpu_weight = 100
+# Optional independent applications, excluded from lifecycle restoration.
+# external_app_ids = ["example.vm-viewer", "example.quick-access"]
+# An owner helper may stop a verified exact viewer's resource on explicit parking.
+# [workspaces.research.external_stop_argv]
+# "example.vm-viewer" = ["/example/bin/stop-owned-vm", "research-vm"]
 
 [workspaces.personal]
 name = "Personal"

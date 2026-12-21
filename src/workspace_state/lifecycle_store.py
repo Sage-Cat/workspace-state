@@ -45,6 +45,7 @@ class Workspace:
     active_io_weight: int | None = None
     close_safe_apps: tuple[str, ...] = ()
     external_app_ids: tuple[str, ...] = ()
+    external_stop_argv: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,13 @@ def load_config(path: Path | None = None) -> Configuration:
                 or not re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", item) for item in external_apps)
                 or len({item.casefold() for item in external_apps}) != len(external_apps)):
             raise StateError(f"workspace {identifier} has invalid external native application IDs")
+        stop_argv = row.get("external_stop_argv", {})
+        if (not isinstance(stop_argv, dict) or len({alias.casefold() for alias in stop_argv}) != len(stop_argv)
+                or any(alias.casefold() not in {item.casefold() for item in external_apps}
+                       or not isinstance(argv, list) or not argv or any(
+                           not isinstance(arg, str) or not arg or "\0" in arg for arg in argv)
+                       or not Path(argv[0]).is_absolute() for alias, argv in stop_argv.items())):
+            raise StateError(f"workspace {identifier} has invalid external stop arguments")
         background_io = _weight(row.get("background_io_weight"), optional=True)
         active_io = _weight(row.get("active_io_weight"), optional=True)
         if background_io is not None or active_io is not None:
@@ -150,6 +158,7 @@ def load_config(path: Path | None = None) -> Configuration:
             background_io, active_io,
             tuple(safe_apps),
             tuple(item.casefold() for item in external_apps),
+            tuple((alias.casefold(), tuple(argv)) for alias, argv in stop_argv.items()),
         )
     profiles = document.get("profiles", {})
     if not isinstance(profiles, dict):
@@ -312,6 +321,19 @@ def _validate_state(workspace: Workspace, state: dict) -> None:
         if witness is not None and (not isinstance(witness, dict) or any(
                 type(witness.get(key)) is not int for key in ("id", "pid", "workspace"))):
             raise StateError(f"invalid operation window witness for {workspace.id}")
+    external_stops = state.get("external_stop_receipts", {})
+    if not isinstance(external_stops, dict) or any(
+            not isinstance(alias, str) or not isinstance(receipt, dict)
+            or receipt.get("state") not in {"requested", "verified", "failed"}
+            or any(not isinstance(receipt.get(key), str) or not receipt[key] for key in ("boot_id", "epoch", "cgroup"))
+            or any(type(receipt.get(key)) is not int or receipt[key] <= 0 for key in ("window_id", "pid", "start_ticks"))
+            or not isinstance(receipt.get("executable"), list) or len(receipt["executable"]) != 2
+            or any(type(value) is not int or value < 0 for value in receipt["executable"])
+            for alias, receipt in external_stops.items()):
+        raise StateError(f"invalid external stop receipt for {workspace.id}")
+    recovery_boot = state.get("external_stop_recovery_boot")
+    if recovery_boot is not None and (not isinstance(recovery_boot, str) or not recovery_boot or recovery_boot != recovery_boot.strip()):
+        raise StateError(f"invalid external stop recovery fence for {workspace.id}")
     if not isinstance(state.get("trusted_tmux", {}), dict) or any(
             not isinstance(name, str) or not isinstance(identity, dict)
             for name, identity in state.get("trusted_tmux", {}).items()):
@@ -435,6 +457,13 @@ class Store:
                 # pinned. Keep every existing content address for inspection.
                 state["recovery_checkpoints"] = [row["digest"] for row in self.history(workspace)]
                 state["attention"] = ["Damaged intent was retained; explicitly review the parked workspace before activation"]
+                if workspace.external_stop_argv or b'"external_stop_receipts"' in raw or b'"external_stop_recovery_boot"' in raw:
+                    # A damaged intent cannot prove that an already requested
+                    # external shutdown completed in this boot.
+                    from .operations import boot_id
+                    state["external_stop_recovery_boot"] = boot_id()
+                    if not state["external_stop_recovery_boot"]:
+                        raise StateError("current boot identity is unavailable; external stop recovery is fenced")
                 atomic_json(path, state)
                 return state
             if current["runtime"]:
@@ -446,7 +475,8 @@ class Store:
             # Preserve the existing intent and previous reference for inspection.
             state["revision"] = current["revision"]
             for field in ("migration", "migration_blocked", "retained_conversations", "retired_runtime",
-                          "checkpoint_attention", "recovery_attention", "recovery_checkpoints"):
+                          "checkpoint_attention", "recovery_attention", "recovery_checkpoints",
+                          "external_stop_receipts", "external_stop_recovery_boot"):
                 if field in current and field != "migration_blocked":
                     state[field] = current[field]
             if current.get("migration_blocked"):
