@@ -159,6 +159,123 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
             release.install(first['revision'], self.locations)
         self.assertEqual(target.read_text(), 'my replacement')
 
+    def unit_fixture(self):
+        (self.source / 'systemd').mkdir()
+        (self.source / 'systemd/tool.service').write_text('[Service]\nExecStart=/bin/true\n')
+        (self.source / 'systemd/tool.timer').write_text('[Timer]\nOnBootSec=1min\n')
+        self.manifest.write_text(self.manifest.read_text().replace('files = [', 'files = ["systemd/*", ')
+                                 .replace('install = [', 'install = [{source="systemd/*", target="{config}/systemd/user/{name}"}, '))
+        return [self.locations.config / 'systemd/user' / name for name in ('tool.service', 'tool.timer')]
+
+    @staticmethod
+    def mask_unit(path):
+        path.unlink()
+        path.symlink_to('/dev/null')
+
+    def test_recorded_user_unit_masks_survive_upgrade_and_rollback_and_are_reported(self):
+        units = self.unit_fixture()
+        first = self.stage()
+        initial = release.install(first['revision'], self.locations, activation='applied')
+        expected = {str(path): initial['bindings'][str(path)] for path in units}
+        for path in units:
+            self.mask_unit(path)
+        inodes = [path.lstat().st_ino for path in units]
+        info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
+        self.assertEqual(info['preserved_unit_masks'], expected)
+        self.assertEqual(info['changed_installed_paths'], [])
+        self.assertTrue(info['applied_receipt_matches_installation'])
+        self.assertIn('user unit masks preserved: tool.service, tool.timer', release.summarize(info)[0])
+
+        self.tool.write_text('next release')
+        second = self.stage()
+        upgraded = release.install(second['revision'], self.locations, activation='applied')
+        self.assertEqual(upgraded['preserved_unit_masks'], expected)
+        self.assertEqual({str(path): upgraded['bindings'][str(path)] for path in units}, expected)
+        rolled = release.rollback(self.locations)
+        self.assertEqual(rolled['preserved_unit_masks'], expected)
+        self.assertEqual([os.readlink(path) for path in units], ['/dev/null', '/dev/null'])
+        self.assertEqual([path.lstat().st_ino for path in units], inodes)
+
+        # An explicit unmask plus the recorded canonical link restores management.
+        for path in units:
+            path.unlink()
+            path.symlink_to(expected[str(path)])
+        info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
+        self.assertEqual(info['preserved_unit_masks'], {})
+        self.assertEqual(info['changed_installed_paths'], [])
+        repaired = release.install(first['revision'], self.locations, activation='applied')
+        self.assertEqual(repaired['preserved_unit_masks'], {})
+
+    def test_removed_unit_mask_is_preserved_and_reintroduced_by_rollback(self):
+        service, timer = self.unit_fixture()
+        first = self.stage()
+        initial = release.install(first['revision'], self.locations, activation='applied')
+        expected = initial['bindings'][str(service)]
+        self.mask_unit(service)
+        inode = service.lstat().st_ino
+        (self.source / 'systemd/tool.service').unlink()
+        second = self.stage()
+        newer = release.install(second['revision'], self.locations, activation='applied')
+        self.assertNotIn(str(service), newer['bindings'])
+        self.assertEqual(newer['preserved_unit_masks'], {str(service): expected})
+        self.assertTrue(timer.is_symlink())
+        info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
+        self.assertEqual(info['preserved_unit_masks'], {str(service): expected})
+        self.assertEqual(info['changed_installed_paths'], [])
+        self.assertTrue(info['applied_receipt_matches_installation'])
+        rolled = release.rollback(self.locations)
+        self.assertEqual(rolled['bindings'][str(service)], expected)
+        self.assertEqual(rolled['preserved_unit_masks'], {str(service): expected})
+        self.assertEqual(os.readlink(service), '/dev/null')
+        self.assertEqual(service.lstat().st_ino, inode)
+
+    def test_only_a_literal_mask_of_a_direct_previously_managed_unit_is_accepted(self):
+        service, timer = self.unit_fixture()
+        first = self.stage()
+        service.parent.mkdir(parents=True)
+        service.symlink_to('/dev/null')
+        with self.assertRaisesRegex(ValueError, 'unrecorded user unit mask; preserved'):
+            release.install(first['revision'], self.locations)
+        self.assertEqual(os.readlink(service), '/dev/null')
+        service.unlink()
+        release.install(first['revision'], self.locations)
+        service.unlink()
+        service.symlink_to('/dev/./null')
+        with self.assertRaisesRegex(ValueError, 'installed path changed; preserved'):
+            release.install(first['revision'], self.locations)
+        self.assertEqual(os.readlink(service), '/dev/./null')
+        service.unlink()
+        service.symlink_to('/dev/null')
+        target = self.locations.prefix / 'bin/tool'
+        self.mask_unit(target)
+        with self.assertRaisesRegex(ValueError, 'installed path changed; preserved'):
+            release.install(first['revision'], self.locations)
+        info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
+        self.assertEqual(info['changed_installed_paths'], [str(target)])
+        self.assertEqual(set(info['preserved_unit_masks']), {str(service)})
+        self.assertTrue(timer.is_symlink())
+
+    def test_applied_receipt_can_repair_metadata_with_a_preserved_unit_mask(self):
+        self.scheduling_fixture()
+        service, _timer = self.unit_fixture()
+        staged = self.stage()
+        release.schedule(staged['revision'], self.locations)
+        release.apply_pending(self.locations, blocker_reader=lambda _: [])
+        self.mask_unit(service)
+        path = self.locations.releases / 'installation.json'
+        state = json.loads(path.read_text())
+        state['activation'] = 'pending'
+        release._json(path, state)
+        with patch.object(release, 'install') as install, patch.object(release, '_reload_user_manager') as reload_manager:
+            release.apply_pending(self.locations, blocker_reader=lambda _: ['live desktop'], reload_manager=True)
+        install.assert_not_called()
+        reload_manager.assert_not_called()
+        self.assertEqual(json.loads(path.read_text())['activation'], 'applied')
+        info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
+        self.assertTrue(info['applied_receipt_matches_installation'])
+        self.assertEqual(info['preserved_unit_masks'], {str(service): state['bindings'][str(service)]})
+        self.assertEqual(os.readlink(service), '/dev/null')
+
     def test_install_failure_rolls_back_prior_links_and_pointer(self):
         first = self.stage()
         release.install(first['revision'], self.locations)

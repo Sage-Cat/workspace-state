@@ -824,6 +824,73 @@ class LifecycleSessionTests(unittest.TestCase):
                                 close_safe_apps=["calculator"])
         self.close.assert_called_once()
 
+    def test_configured_x11_app_can_checkpoint_and_close_only_with_approval(self):
+        app = social_apps.App("calculator", "Calculator", ("calc",), ("calc",), ("calc",))
+        apps = (*social_apps.APPS, *social_apps.DEFAULT_APPS, app)
+        self.apps.return_value = apps
+        self.enterContext(patch.object(social_apps, "configured_apps", return_value=apps))
+        self.enterContext(patch.object(social_apps, "running_apps", return_value={"calculator"}))
+        self.state["capabilities"].append("close_x11_window")
+        self.window(12, app="calc")
+        self.state["windows"][0].update(client_type="x11", close_blocker="unsupported_client",
+                                       geometry_relative=FRAME)
+
+        def capture_app(**kwargs):
+            captured = recipe()
+            captured["social_apps"] = social_apps.capture_social_apps(
+                self.state, include_native_ids=True, native_window_ids=kwargs["native_window_ids"])
+            return captured
+
+        self.capture.side_effect = capture_app
+        captured = session.capture_workspace("Alpha")
+        self.assertEqual(switch._native_ids(captured), [12])
+        with self.assertRaisesRegex(CommandError, "explicit stateless"):
+            session.prepare_park("Alpha", "token")
+        entry = session.prepare_park("Alpha", "token", close_safe_apps=[app.id])
+        self.window(24, 1, app="unrelated", pid=1200)
+        self.state["windows"][1].update(client_type="x11", close_blocker="unsupported_client")
+        with self.assertRaisesRegex(CommandError, "shares its X11 client"):
+            session.close_workspace(entry, before_effect=self.before, record=self.record,
+                                    close_safe_apps=[app.id])
+        self.state["windows"].pop()
+        self.close.assert_not_called()
+        session.close_workspace(entry, before_effect=self.before, record=self.record,
+                                close_safe_apps=[app.id])
+        self.close.assert_called_once_with(12, workspace=0, name="Alpha", pid=1200,
+                                           epoch="current", allow_x11=True)
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_configured_x11_app_rejects_shared_client_and_transient(self):
+        app = social_apps.App("calculator", "Calculator", ("calc",), ("calc",), ("calc",))
+        self.apps.return_value = [app]
+        self.state["capabilities"].append("close_x11_window")
+        self.window(12, app="calc")
+        self.state["windows"][0].update(client_type="x11", close_blocker="unsupported_client")
+        self.window(24, 1, app="unrecognized", pid=1200)
+        self.state["windows"][1].update(client_type="x11", close_blocker="unsupported_client")
+        with self.assertRaisesRegex(CommandError, "shares its X11 client"):
+            session.capture_workspace("Alpha")
+        self.state["windows"].pop()
+        self.state["windows"][0]["close_blocker"] = "transient"
+        with self.assertRaisesRegex(CommandError, "dialog"):
+            session.capture_workspace("Alpha")
+        self.capture.assert_not_called()
+        self.close.assert_not_called()
+
+    def test_generic_x11_support_does_not_change_legacy_or_builtin_classification(self):
+        app = social_apps.App("calculator", "Calculator", ("calc",), ("calc",), ("calc",))
+        self.apps.return_value = [*social_apps.APPS, app]
+        self.state["capabilities"].append("close_x11_window")
+        self.window(12, app="calc")
+        self.window(13, app="discord")
+        for window in self.state["windows"]:
+            window.update(client_type="x11", close_blocker="unsupported_client")
+        slot = self.state["workspaces"][0]
+        known, unknown, problems = switch._classify(cli, self.state, slot)
+        self.assertEqual((set(known), set(unknown), problems), (set(), {12, 13}, []))
+        known, unknown, problems = switch._classify(cli, self.state, slot, lifecycle=True)
+        self.assertEqual((set(known), set(unknown), problems), ({12}, {13}, []))
+
     def test_viber_close_request_without_window_exit_keeps_the_archive(self):
         app = social_apps.APP_BY_ID["viber"]
         self.apps.return_value = [app]

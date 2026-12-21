@@ -485,8 +485,9 @@ three="background"
     retained_state = json.loads(state_file.read_text())
     assert retained_state['checkpoint'] == previous and retained_state['observed'] == 'active'
     assert retained_state['checkpoint_attention'] and old_checkpoint.read_bytes() == old_bytes
-    # The other two scopes are intentionally uninitialized. Their independent
-    # failures must not prevent the initialized target's profile transition.
+    # The other two scopes are intentionally uninitialized. Retaining the
+    # sole verified active scope succeeds, but parking it would leave no
+    # verified incoming workspace to replace it.
     retain = json.loads(wsctl('lifecycle', 'profile', 'retain', code=3))
     assert retain['two']['state'] == 'verified' and retain['two']['desired'] == 'active', retain
     row = next(item for item in json.loads(wsctl('lifecycle', 'list', '--json'))['workspaces'] if item['id'] == 'two')
@@ -494,8 +495,25 @@ three="background"
     assert json.loads(state_file.read_text())['checkpoint'] == previous
     assert [item['name'] for item in winctl('state')['workspaces']] == names and calculator() is None
     assert (root / 'launches').read_text().splitlines() == counts
+    refused = json.loads(wsctl('lifecycle', 'profile', 'focus', code=3))
+    assert refused['two']['state'] == 'failed' and 'no incoming profile workspace is verified' in refused['two']['detail'], refused
+    assert refused['one']['state'] == refused['three']['state'] == 'failed', refused
+    assert json.loads(state_file.read_text()) == retained_state
+    assert old_checkpoint.read_bytes() == old_bytes
+    assert [item['name'] for item in winctl('state')['workspaces']] == names and calculator() is None
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert command(panes) == process_identity and (root / 'launches').read_text().splitlines() == counts
+    record('lifecycle-profile-refuses-parking-without-verified-incoming-workspace')
+
+    # Initialize the supported terminal scope to authorize the requested
+    # compact profile. The unsupported neighbor remains independently fenced.
+    initialized = json.loads(wsctl('lifecycle', 'checkpoint', '--initialize', '--workspace', 'three'))
+    assert initialized['three']['state'] == 'verified', initialized
+    assert live_projection(terminal()) == after and command(panes) == process_identity
     departing = json.loads(wsctl('lifecycle', 'profile', 'focus', expected_pin=previous, code=3))
     assert departing['two']['state'] == 'verified' and departing['two']['desired'] == 'parked', departing
+    assert departing['three'] == {'state': 'verified', 'desired': 'background'}, departing
+    assert departing['one']['state'] == 'failed', departing
     assert (root / 'pin-before-remove').read_text() == previous
     parked_state = json.loads(state_file.read_text())
     assert previous in parked_state['recovery_checkpoints'] and parked_state['checkpoint'] != previous
