@@ -46,7 +46,11 @@ Activity Workspaces managed mode projects the current native slots into its exis
 grouped overview without changing their count, names or order. The lifecycle
 controller checks the running extension's D-Bus state before compact operations.
 Explicit external application aliases exclude independent windows, such as VM
-viewers, from the managed inventory and block parking their containing workspace.
+viewers, from the managed inventory. Parking requires their absence. An optional
+per-workspace owner shutdown helper can stop an exact independent resource on
+explicit parking. Its durable receipt records the target identity and outcome,
+and the controller verifies viewer process and window absence before continuing.
+Unknown, ambiguous or unresolved external effects fence subsequent parking.
 Generic XWayland applications require an explicit close-safe application alias.
 WinCtl refuses X11 closure when the same client has a window in another workspace.
 

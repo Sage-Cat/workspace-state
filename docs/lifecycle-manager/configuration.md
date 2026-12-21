@@ -11,8 +11,57 @@ Set `compact_workspaces = true` at the top level to remove parked spaces from th
 - A window from an unfinished opening may temporarily be present in another workspace. Its native restore receipt or exact editor launch record protects that workspace from checkpoint contamination and accidental closure. Checkpoints remain fenced wherever the ownership of an unfinished same-session launch cannot be established. Parking can proceed for an empty workspace or one containing only already witnessed windows; an unaccounted window requires resolving the original opening. Retry the original opening to resolve its placement.
 - `active_cpu_weight` defaults to 100 and `background_cpu_weight` to 20. Optional I/O weights have effect only when the kernel exposes them in the dedicated workspace slice. Existing shared or unverified processes are protected; verified exclusive application scopes can be stopped on parking. An explicitly configured `applications` entry has an absolute executable and argv, one workspace ID, an explicit `headless=true` declaration and a `stateless` flag (false by default). Parking may stop a verified owned service with `stateless=false`; it must be explicitly launched again when needed. `restart_on_failure` must be false because a new invocation requires a new ownership receipt. `stateless=true` authorizes automatic relaunch. Only a confirmed dedicated invocation with no live GUI window may be stopped. Avoid shell wrappers, singleton applications, services that dispatch to another unit, or tasks that escape the cgroup for managed launches. No saved command line is executed.
 - `close_safe_apps` identifies applications for the normal provider-specific checkpoint and close path. Explicit parking prioritizes completion and preserves the best available recipe even when a new checkpoint is incomplete. If a native close fails or times out, a verified target-exclusive application scope may receive SIGKILL. Shared applications are closed per window; a still-open shared window leaves parking incomplete. Unsaved changes in forcibly stopped applications may be lost.
-- `external_app_ids` lists exact identities of independently managed applications whose windows are excluded from capture and restoration. An external window anywhere in a workspace prevents parking that workspace, including when it was moved from another workspace. Use this for an independent VM viewer or a terminal quick-access window. Aliases overlapping managed providers are rejected.
+- `external_app_ids` lists exact identities of independently managed applications whose windows are excluded from capture and restoration. An external window anywhere in a workspace prevents parking unless its configured owner helper successfully stops the resource and its viewer disappears. Use these identities for an independent VM viewer or a terminal quick-access window. Aliases overlapping managed providers are rejected.
 - Explicitly listing a generic XWayland application in `close_safe_apps` permits normal native capture and window closure. Shared X11 client processes across workspaces are protected. A managed browser, editor or other provider still uses its own capture contract.
+
+### Independent external applications
+
+An optional per-workspace `external_stop_argv` table names an owner-operated
+shutdown helper for an exact alias already listed in `external_app_ids`.
+For example, a research workspace might use the following private configuration.
+
+```toml
+[workspaces.research]
+name = "Research"
+external_app_ids = ["example.vm-viewer", "example.quick-access"]
+
+[workspaces.research.external_stop_argv]
+"example.vm-viewer" = ["/example/bin/stop-owned-vm", "research-vm"]
+```
+
+Only explicit parking or profile application can request the helper, from a
+verified active or background workspace. The quick-access window in this
+example still blocks parking until it is moved or closed independently. Every
+external window must have an unambiguous local helper, one exact native viewer
+per alias and one native window per viewer process. A viewer moved to another
+workspace without its own configured helper blocks parking there.
+
+The helper receives the configured absolute argv and the following environment
+values for the observed native target. Verify the actual external resource and
+its ownership independently using these values before requesting its shutdown.
+
+| Variable | Evidence |
+| --- | --- |
+| `WSCTL_EXTERNAL_APP_ID` | Configured exact normalized alias |
+| `WSCTL_EXTERNAL_WINDOW_ID`, `WSCTL_EXTERNAL_WINDOW_PID`, `WSCTL_EXTERNAL_START_TICKS` | Viewer native window, process and Linux start identity |
+| `WSCTL_EXTERNAL_EXECUTABLE_DEVICE`, `WSCTL_EXTERNAL_EXECUTABLE_INODE`, `WSCTL_EXTERNAL_CGROUP` | Viewer executable and cgroup identity |
+| `WSCTL_EXTERNAL_WORKSPACE_ID`, `WSCTL_EXTERNAL_WORKSPACE_NAME` | Authorized workspace |
+| `WSCTL_EXTERNAL_BOOT_ID`, `WSCTL_EXTERNAL_EPOCH` | Current boot and compositor session |
+
+The helper should operate synchronously, confirm the stopped resource and
+return zero only after its viewer has exited. It has a 120-second execution
+budget. Workspace State rechecks the pinned viewer process and exact native
+window absence before managed parking continues. The helper is never called
+from login, checkpointing, background transitions or restoration.
+
+An interrupted or timed-out request remains durably unresolved for that boot.
+A completed helper failure permits explicit retry only while its original
+viewer identity is still verified. If the viewer disappears after a failure,
+the underlying resource state is unverified and parking stays fenced. Recipe
+recovery and live adoption preserve these receipts. Review the independent
+resource through its owner tool. The current interface has no verification-only
+acknowledgment for unresolved external requests in the same boot, so they remain
+fenced until a new boot invalidates the old local process identity.
 
 ### Kitty and Agent Deck
 

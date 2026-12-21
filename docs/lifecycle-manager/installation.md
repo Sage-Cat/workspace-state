@@ -200,7 +200,8 @@ procedure is for a later authorized change.
    order agrees with the configuration for compact mode. If Activity Workspaces
    is present, verify its running managed mode. Independent external windows
    can be recorded with `external_app_ids`; parking waits until they are moved
-   or closed independently.
+   or closed independently, or until an explicitly configured owner shutdown
+   helper confirms their resource stopped and the exact viewer is gone.
 2. Disable only observed old restore owners and their automatic enablement
    links, including `wsctl-gnome-session.service`,
    `wsctl-checkpoint.timer`, `wsctl-login-finalize.service`,
