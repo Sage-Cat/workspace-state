@@ -8,7 +8,7 @@ The existing wsctl has mature application-specific recipes, `workspace_switch.py
 
 | Layer | Owner | Contract |
 |---|---|---|
-| Workspace | GNOME WinCtl, optionally Activity Workspaces with permanent slots | Stable configured ID → unique slot name mapping. Optional compact mode removes verified parked slots and recreates them in canonical order with Activity Workspaces disabled. WinCtl owns placement and observes exact window identity, physical monitor intent, and deferred results. |
+| Workspace | GNOME WinCtl, optionally Activity Workspaces in managed mode | Stable configured ID → unique slot name mapping. Optional compact mode removes verified parked slots and recreates them in canonical order with Activity Workspaces disabled or its running managed mode verified. WinCtl owns placement and observes exact window identity, physical monitor intent, and deferred results. |
 | Session | wsctl lifecycle coordinator | One desired state and one set of recipes per ID, one coordinated checkpoint/restore mechanism; native providers own content when possible. Serialize shared desktop/provider mutations while isolating failures in per-workspace state. |
 | Runtime | systemd user manager + wsctl controller | Launch expressly configured programs in dedicated transient units under a per-workspace slice. Store invocation/boot/unit/control-group receipt. Default all existing/unverified programs to shared. Report measured state, no heuristic kill or arbitrary saved command execution. |
 
@@ -17,7 +17,7 @@ One restoration owner per category: wsctl coordinates Chrome companion (Chrome o
 ```mermaid
 flowchart TD
     HUD[Login HUD / CLI] --> Controller[wsctl lifecycle]
-    Activities[Activity Workspaces] -->|Permanent mode only| Slots[Static GNOME slots]
+    Activities[Activity Workspaces] -->|Managed navigation| Slots[GNOME workspace slots]
     Controller --> Slots
     Controller --> Store[(Per-workspace intent and checkpoints)]
     Controller --> Session[Scoped native application providers]
@@ -41,6 +41,14 @@ inserting the slot in configured order. Native witnesses are verified against
 the unique workspace name and current window identity, while GNOME's indices
 can shift when an earlier slot changes. A failed topology edit leaves the
 checkpoint and desired intent available for retry.
+
+Activity Workspaces managed mode projects the current native slots into its existing
+grouped overview without changing their count, names or order. The lifecycle
+controller checks the running extension's D-Bus state before compact operations.
+Explicit external application aliases exclude independent windows, such as VM
+viewers, from the managed inventory and block parking their containing workspace.
+Generic XWayland applications require an explicit close-safe application alias.
+WinCtl refuses X11 closure when the same client has a window in another workspace.
 
 ## State and transitions
 

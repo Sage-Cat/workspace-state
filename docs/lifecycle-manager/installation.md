@@ -8,8 +8,9 @@ graphical session are separate operations.
 ## Ownership agreement
 
 A workspace ID permanently identifies an explicitly named static GNOME workspace. In optional compact mode, its physical slot exists when active or in the background and can be removed after verified parking.
-Activity Workspaces provides navigation and GNOME WinCtl provides native
-observations and placement. The lifecycle controller chooses which workspace
+Activity Workspaces provides navigation in managed mode and GNOME WinCtl provides native
+observations and placement. Managed mode preserves the grouped selector while
+letting the lifecycle controller own the visible slot order and count. The lifecycle controller chooses which workspace
 recipes may restore. In lifecycle mode it must be the only restoration
 coordinator.
 
@@ -195,7 +196,11 @@ procedure is for a later authorized change.
 
 1. Install and verify the candidate release, retaining the previous immutable
    release and configuration. Keep `enabled = false` until migration is
-   accepted and competing routes are disabled.
+   accepted and competing routes are disabled. Verify that the native visible slot
+   order agrees with the configuration for compact mode. If Activity Workspaces
+   is present, verify its running managed mode. Independent external windows
+   can be recorded with `external_app_ids`; parking waits until they are moved
+   or closed independently.
 2. Disable only observed old restore owners and their automatic enablement
    links, including `wsctl-gnome-session.service`,
    `wsctl-checkpoint.timer`, `wsctl-login-finalize.service`,

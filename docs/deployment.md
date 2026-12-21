@@ -263,3 +263,9 @@ This does not prove that an existing process loaded the new code. Check the
 coordinator and companion running revisions independently, including browser
 activation-pending state. A scheduled release is not an active release, and
 an applied installation is not permission to restart current applications.
+
+Existing exact `/dev/null` masks of recorded canonical user systemd units are
+preserved during installation and rollback. Doctor reports them separately from
+modified installed paths; the receipt records the intended canonical unit link
+for later manual recovery. An unrecorded mask or other changed binding still
+requires review before installation.
