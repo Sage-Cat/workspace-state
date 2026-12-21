@@ -10,11 +10,14 @@ from gi.repository import Gio, Gtk
 if os.environ.get('WAYLAND_DISPLAY') != 'wsctl-integration' or not str(Path(os.environ['XDG_RUNTIME_DIR'])).startswith('/tmp/wsctl-headless-'):
     raise SystemExit('refusing to launch the fixture outside the isolated desktop')
 
-application = Gtk.Application(application_id='org.sagecat.WorkspaceIntegration', flags=Gio.ApplicationFlags.NON_UNIQUE)
+external = os.environ.get('WSCTL_FIXTURE_EXTERNAL') == '1'
+app_id = 'org.sagecat.ExternalIntegration' if external else 'org.sagecat.WorkspaceIntegration'
+title = 'External integration fixture' if external else 'Workspace integration fixture'
+application = Gtk.Application(application_id=app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
 def activate(app):
-    window = Gtk.ApplicationWindow(application=app, title='Workspace integration fixture')
+    window = Gtk.ApplicationWindow(application=app, title=title)
     window.set_default_size(400, 300)
     window.add(Gtk.Label(label='Private headless workspace integration fixture'))
     window.show_all()

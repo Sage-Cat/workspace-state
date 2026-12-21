@@ -532,3 +532,74 @@ three="background"
     record('lifecycle-profile-retains-and-departs-after-native-close', retained_active=True,
            prior_checkpoint_pinned_before_slot_removal=True, prior_checkpoint_bytes_preserved=True,
            parked_names=compact_names, restored_names=names, no_relaunch=True, neighboring_windows_preserved=True)
+
+    # An explicitly independent application is excluded from the checkpoint.
+    # Its configured owner helper must stop the exact live process and window;
+    # activation must neither execute the helper nor relaunch that application.
+    with (root / 'external.log').open('a') as external_log:
+        external_process = subprocess.Popen(['/usr/bin/python3', str(Path(__file__).with_name('window_fixture.py'))],
+            env={**os.environ, 'WSCTL_FIXTURE_EXTERNAL': '1'}, stdout=external_log, stderr=external_log)
+    def external_window():
+        return window(lambda item: item['title'] == 'External integration fixture')
+    external = wait_for_window(external_window)
+    assert external['pid'] == external_process.pid
+    placed = winctl('place', str(external['id']), '--target-json', json.dumps({
+        'workspace': 1, 'monitor': 1, 'state': 'normal', 'stage_before_handoff': True,
+    }), '--wait', '--timeout', '9')
+    assert placed['status'] == 'verified', placed
+    external = external_window()
+    assert external['workspace'] == 1
+    alias = external.get('app_id') or external.get('wm_class')
+    assert isinstance(alias, str) and 'externalintegration' in alias.lower(), external
+    helper = root / 'stop-external-fixture.py'
+    helper.write_text(r"""import json, os, select, signal, subprocess, sys, time
+from pathlib import Path
+sys.stderr = open(sys.argv[2], 'a')
+root = Path(os.environ['XDG_RUNTIME_DIR']).parent
+assert root.name.startswith('wsctl-headless-') and os.environ['WAYLAND_DISPLAY'] == 'wsctl-integration'
+pid = int(os.environ['WSCTL_EXTERNAL_WINDOW_PID'])
+assert pid == int(sys.argv[1])
+identity = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(') ', 1)[1].split()
+assert int(identity[19]) == int(os.environ['WSCTL_EXTERNAL_START_TICKS'])
+wid = int(os.environ['WSCTL_EXTERNAL_WINDOW_ID'])
+fd = os.pidfd_open(pid)
+try:
+    identity = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(') ', 1)[1].split()
+    assert int(identity[19]) == int(os.environ['WSCTL_EXTERNAL_START_TICKS'])
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    assert select.select([fd], [], [], 5)[0]
+finally:
+    os.close(fd)
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    state = json.loads(subprocess.check_output(['gnome-winctl', 'state', '--json'], timeout=3))
+    if all(row['id'] != wid for row in state['windows'] + state.get('other_windows', [])):
+        break
+    time.sleep(.05)
+else:
+    raise RuntimeError('fixture external native window remains')
+with (root / 'external-stops').open('a') as log:
+    log.write(str(wid) + '\n')
+""")
+    helper.chmod(0o700)
+    configuration = lifecycle_config.read_text()
+    assert configuration.count('[workspaces.two]\n') == 1
+    hook = json.dumps(['/usr/bin/python3', str(helper), str(external_process.pid), str(output / 'external-helper.log')])
+    configuration = configuration.replace('[workspaces.two]\n',
+        '[workspaces.two]\nexternal_app_ids = ' + json.dumps([alias]) + '\nexternal_stop_argv = {' + json.dumps(alias) + ' = ' + hook + '}\n')
+    lifecycle_config.write_text(configuration)
+    captured = json.loads(wsctl('lifecycle', 'checkpoint', '--workspace', 'two'))
+    assert captured['two']['state'] == 'verified', captured
+    assert external_window() and not (root / 'external-stops').exists()
+    parked = json.loads(wsctl('lifecycle', 'set', 'two', 'parked', timeout=30))
+    assert parked['observed'] == 'parked', parked
+    assert external_process.wait(timeout=5) != 0 and external_window() is None
+    assert (root / 'external-stops').read_text().splitlines() == [str(external['id'])]
+    assert [item['name'] for item in winctl('state')['workspaces']] == compact_names
+    wsctl('lifecycle', 'set', 'two', 'active')
+    assert external_window() is None and [item['name'] for item in winctl('state')['workspaces']] == names
+    assert (root / 'external-stops').read_text().splitlines() == [str(external['id'])]
+    assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
+    assert command(panes) == process_identity
+    record('lifecycle-external-owner-stop-without-restore', exact_process_stopped=True,
+           no_replay=True, neighboring_windows_preserved=True)
