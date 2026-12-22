@@ -36,6 +36,11 @@ def _set_stage(stage: dict, state: str, message: str) -> None:
     login_status._record_stage_event(stage, state, message)
 
 
+def _stage(identifier: str, name: str, total: int) -> dict:
+    return {"id": identifier, "label": name, "state": "pending", "message": "Pending",
+            "current": 0, "total": total, "events": []}
+
+
 def _publish(document: dict, event: str | None = None) -> None:
     document["updated_at"] = login_status._now()
     try:
@@ -74,9 +79,7 @@ class LoginReport:
             "show_startup_hud": True, "cancelled": False, "started_at": now,
             "overall_state": "running", "overall_message": "Restoring workspaces",
             "error_log_path": str(login_status.log_path()),
-            "stages": [{"id": identifier, "label": name, "state": "pending", "message": "Pending",
-                        "current": 0, "total": total, "events": []}
-                       for identifier, name, total in workspaces],
+            "stages": [_stage(*workspace) for workspace in workspaces],
         }
         _publish(self._document, "Restoring workspaces")
 
@@ -106,6 +109,10 @@ class LoginReport:
         if not self._running():
             return
         stopped = self.aborted()
+        # A parked workspace gets a stage only when its verification failed.
+        staged = {stage["id"] for stage in self._document["stages"]}
+        self._document["stages"] += [_stage(identifier, identifier, 0) for identifier, outcome in outcomes.items()
+                                     if outcome.get("state") == "failed" and identifier not in staged]
         for stage in self._document["stages"]:
             outcome = outcomes.get(stage["id"], {})
             state = OUTCOME_STATES.get(outcome.get("state"), "degraded")

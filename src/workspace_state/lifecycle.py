@@ -55,6 +55,15 @@ def _check_effects() -> None:
         raise StateError(reason)
 
 
+def _check_session() -> None:
+    """Stop restoration, without failing a workspace, once the session is ending."""
+    try:
+        _check_effects()
+    except StateError as error:
+        from .lifecycle_session import RestoreAbort
+        raise RestoreAbort(str(error)) from error
+
+
 def _check_slot(workspace: Workspace, shell: dict) -> None:
     slots = workspace_switch._slots(shell)
     slot = slots.get(workspace.name.casefold())
@@ -476,11 +485,7 @@ class Controller:
                 raise StateError(f"owned application {app.id} is not {expected}")
 
     def _before_effect(self, workspace: Workspace, state: dict, *, external_stop: bool = False) -> None:
-        try:
-            _check_effects()
-        except StateError as error:
-            from .lifecycle_session import RestoreAbort
-            raise RestoreAbort(str(error)) from error  # An ending session is not a failed restore.
+        _check_session()
         if state_store.load_config() != self.config:
             raise StateError("lifecycle configuration changed during the operation")
         latest = self.store.read(workspace)
@@ -1465,6 +1470,7 @@ class Controller:
         def abort_check() -> None:
             if report.aborted():
                 raise RestoreAbort("Startup restoration was stopped by the user")
+            _check_session()
 
         self._login = report, {}, abort_check
         hint = None
