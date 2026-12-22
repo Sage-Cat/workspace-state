@@ -1104,6 +1104,8 @@ class Controller:
                 # complete read-only capture if the safe-close check refused it.
                 try:
                     snapshot = self._session().capture_workspace(workspace.name)
+                except StateError:
+                    raise
                 except (CommandError, OSError, ValueError):
                     snapshot = None
                 entry = self._prepare_forced_parking(workspace, state, token)
