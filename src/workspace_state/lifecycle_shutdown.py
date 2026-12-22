@@ -68,7 +68,8 @@ class LifecycleShutdownClient(session.GnomeSessionClient):
 
 
 def _notify_ready() -> None:
-    address = os.environ.get("NOTIFY_SOCKET")
+    # Popped: the final checkpoint child must not inherit the service socket.
+    address = os.environ.pop("NOTIFY_SOCKET", None)
     if not address:
         return
     if address.startswith("@"):
