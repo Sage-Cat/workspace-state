@@ -10,6 +10,7 @@ import argparse
 import ast
 from contextlib import contextmanager, redirect_stdout
 from collections import Counter
+from functools import partial
 from pathlib import Path
 import json
 import subprocess
@@ -21,6 +22,7 @@ from . import browser, checkpoint, desktop, lifecycle_hud, operations, storage, 
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
 from . import lifecycle_slots, lifecycle_force_park, lifecycle_external
+from .concurrency import completed_jobs
 from .lifecycle_store import Configuration, StateError, Store, Workspace, STATES
 from .util import CommandError
 
@@ -1477,10 +1479,11 @@ class Controller:
         self._login = report, {}, abort_check
         hint = None
         try:
-            for workspace in workspaces:
+            abort_check()
+            for workspace in self._login_concurrently(workspaces, outcomes):
                 abort_check()
                 self._login_workspace(workspace, outcomes)
-            hint = self._retry_after_companion(workspaces, outcomes)
+            hint = self._retry_failed(workspaces, outcomes)
         except RestoreAbort:
             pass  # Unfinished workspaces are reported as stopped, not failed.
         finally:
@@ -1527,35 +1530,87 @@ class Controller:
         report.workspace(workspace.id, "ready" if outcome["state"] == "verified" else "failed",
                          outcome.get("detail") or "; ".join(["Restored", *unsaved]))
 
-    def _retry_after_companion(self, workspaces: list[Workspace], outcomes: dict) -> str | None:
-        """Retry failed workspaces once if a blocked Chrome profile's companion connects.
+    def _login_concurrently(self, workspaces: list[Workspace], outcomes: dict) -> list[Workspace]:
+        """Restore the workspaces that only reopen their own slots together; return the rest.
 
-        Unresolved attempts stay fenced by their receipts. Return the manual
-        step when a companion never connected.
+        Inserting or removing a GNOME slot renumbers the others, so a missing
+        slot, parking and recovery run alone afterwards. New windows appear on
+        the active workspace until GNOME moves them, so that workspace restores
+        alone first. The session's provider lanes keep same-provider launches
+        one at a time.
+        """
+        from .lifecycle_session import RestoreAbort
+
+        def slot_index(workspace: Workspace, shell: dict) -> int | None:
+            try:
+                return (self._slot(workspace, shell) or {}).get("index")
+            except (OSError, ValueError, RuntimeError):
+                return None
+
+        together = []
+        try:
+            shell = desktop.capture_shell()
+            for workspace in workspaces:
+                try:
+                    state = self.store.read(workspace)
+                except (OSError, ValueError, RuntimeError):
+                    continue  # The serial loop reports it.
+                if (state["desired"] != "parked" and state["phase"] in {"idle", "opening"}
+                        and not state.get("migration_blocked") and slot_index(workspace, shell) is not None):
+                    together.append(workspace)
+            if len(together) < 2:
+                return workspaces
+            rest = list(together)
+            while rest:
+                shell = desktop.capture_shell()
+                first = next((workspace for workspace in rest
+                              if slot_index(workspace, shell) == shell.get("active_workspace")), None)
+                if first is None:
+                    break
+                self._login_workspace(first, outcomes)
+                rest.remove(first)
+        except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, RestoreAbort):
+                raise
+            # Without a desktop observation the rest restore one at a time.
+            return [workspace for workspace in workspaces if workspace.id not in outcomes]
+        failures = [error for _, _, error in completed_jobs(
+            {workspace.id: partial(self._login_workspace, workspace, outcomes) for workspace in rest},
+            workers=len(rest)) if error is not None]
+        if failures:  # Each workspace reports its own failure; only a stop or a defect reaches here.
+            raise next((error for error in failures if isinstance(error, RestoreAbort)), failures[0])
+        return [workspace for workspace in workspaces if workspace not in together]
+
+    def _retry_failed(self, workspaces: list[Workspace], outcomes: dict) -> str | None:
+        """Retry failed workspaces once, after a blocked Chrome profile's companion connects.
+
+        Receipts fence every unresolved launch, so only refused and not-started
+        items run again. Return the manual step when a companion never connected.
         """
         report, blocked, abort_check = self._login
-        waiting = {key[1] for key in blocked if key[0] == "chrome"}
-        if not waiting:
-            return None
         failed = [workspace for workspace in workspaces
                   if outcomes.get(workspace.id, {}).get("state") == "failed"]
-        report.note("Waiting for the Chrome companion")
-        for workspace in failed:
-            report.workspace(workspace.id, "waiting", "Waiting for the Chrome companion")
-        deadline = time.monotonic() + COMPANION_WAIT_SECONDS
-        while True:
-            abort_check()
-            connected = waiting.intersection(browser.connected_profiles())
-            if connected == waiting or time.monotonic() >= deadline:
-                break
-            time.sleep(2)
-        for profile in connected:
-            del blocked["chrome", profile]
-        if connected:
-            report.note("Restoring workspaces")
+        if not failed:
+            return None
+        waiting = {key[1] for key in blocked if key[0] == "chrome"}
+        connected = set()
+        if waiting:
+            report.note("Waiting for the Chrome companion")
             for workspace in failed:
+                report.workspace(workspace.id, "waiting", "Waiting for the Chrome companion")
+            deadline = time.monotonic() + COMPANION_WAIT_SECONDS
+            while True:
                 abort_check()
-                self._login_workspace(workspace, outcomes)
+                connected = waiting.intersection(browser.connected_profiles())
+                if connected == waiting or time.monotonic() >= deadline:
+                    break
+                time.sleep(2)
+            for profile in connected:
+                del blocked["chrome", profile]
+        report.note("Restoring workspaces again")
+        for workspace in failed:
+            abort_check()
+            self._login_workspace(workspace, outcomes)
         return COMPANION_HINT if connected != waiting else None
 
     def reconcile(self, workspace_id: str) -> dict:

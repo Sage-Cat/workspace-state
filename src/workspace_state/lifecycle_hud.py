@@ -1,7 +1,8 @@
 """Startup status of a lifecycle login, as a document for the existing login HUD.
 
-The coordinator that holds the operation lock is the only writer. The document
-is presentation only: a failed write never changes restoration.
+The coordinator that holds the operation lock is the only writer; its
+concurrently restored workspaces report through one lock. The document is
+presentation only: a failed write never changes restoration.
 """
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import threading
 
 from . import login_status, operations, startup_control
 from .util import atomic_json
@@ -66,6 +68,7 @@ class LoginReport:
     def __init__(self, workspaces: list[tuple[str, str, int]]) -> None:
         self.context = None
         self._document = None
+        self._lock = threading.RLock()
         try:
             self.context = operations.OperationContext.create(_session_id(), "startup", budget=BUDGET)
         except (ImportError, OSError, RuntimeError, ValueError):
@@ -87,27 +90,33 @@ class LoginReport:
         return self._document is not None and self._document["operation_state"] == "running"
 
     def workspace(self, identifier: str, state: str, message: str, current: int | None = None) -> None:
-        if not self._running() or state not in login_status.VALID_STATES:
-            return
-        for stage in self._document["stages"]:
-            if stage["id"] == identifier:
-                if current is not None or state == "ready":
-                    stage["current"] = stage["total"] if current is None else current
-                _set_stage(stage, state, message)
-                login_status._recompute(self._document)
-                if self._document["overall_state"] in {"ready", "degraded"}:  # parked checks may remain; finish() decides
+        with self._lock:
+            if not self._running() or state not in login_status.VALID_STATES:
+                return
+            for stage in self._document["stages"]:
+                if stage["id"] == identifier:
+                    if current is not None or state == "ready":
+                        stage["current"] = stage["total"] if current is None else current
+                    _set_stage(stage, state, message)
+                    login_status._recompute(self._document)
+                    # Other workspaces and a retry may still run; finish() decides the verdict.
                     self._document["overall_state"] = "running"
-                _publish(self._document, f"{stage['label']}: {state}: {message}")
+                    _publish(self._document, f"{stage['label']}: {state}: {message}")
 
     def note(self, message: str) -> None:
-        if self._running():
-            self._document["overall_message"] = message
-            _publish(self._document, message)
+        with self._lock:
+            if self._running():
+                self._document["overall_message"] = message
+                _publish(self._document, message)
 
     def aborted(self) -> bool:
         return self.context is not None and startup_control.abort_requested(self.context)
 
     def finish(self, outcomes: dict, hint: str | None = None) -> None:
+        with self._lock:
+            self._finish(outcomes, hint)
+
+    def _finish(self, outcomes: dict, hint: str | None) -> None:
         if not self._running():
             return
         stopped = self.aborted()
@@ -143,8 +152,9 @@ class LoginReport:
         _publish(self._document, self._document["overall_message"])
 
     def fail(self, message: str) -> None:
-        if self._running():
-            _fail(self._document, message)
+        with self._lock:
+            if self._running():
+                _fail(self._document, message)
 
 
 def finalize() -> None:

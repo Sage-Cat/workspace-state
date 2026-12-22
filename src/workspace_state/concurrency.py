@@ -18,6 +18,7 @@ def completed_jobs(jobs: dict[str, Callable[[], T]], *, workers: int = MAX_WORKE
     Jobs return independent values; callers merge/persist on the coordinator.
     One job's failure does not cancel unrelated restoration jobs. Dry runs can
     use the serial path to keep output deterministic and avoid worker threads.
+    A caller may raise `workers` above the default for jobs that mostly wait.
     """
     # A social-app category can use this helper too. Nested pools would multiply
     # the limit (or deadlock if sharing one executor); let its existing worker
@@ -38,7 +39,7 @@ def completed_jobs(jobs: dict[str, Callable[[], T]], *, workers: int = MAX_WORKE
         finally:
             _context.worker = False
 
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, MAX_WORKERS)),
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs))),
                             thread_name_prefix="wsctl") as pool:
         futures = {pool.submit(copy_context().run, execute, job): name for name, job in jobs.items()}
         for future in as_completed(futures):

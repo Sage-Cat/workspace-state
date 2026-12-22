@@ -8,9 +8,10 @@ from __future__ import annotations
 import argparse
 import copy
 import sys
+import threading
 import time
 from collections.abc import Callable, Collection, Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 from . import browser, cli, desktop, lifecycle_force, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
@@ -24,6 +25,64 @@ Record = Callable[[str, dict], None]
 
 class RestoreAbort(StateError):
     """Restoration was stopped before the next attempt was journaled."""
+
+
+# Workspaces restore concurrently. A new window first appears on the active
+# workspace, and GNOME then moves it to its target workspace. An observation that
+# may meet such a window, before any receipt of its own, looks again for this long.
+SETTLE_SECONDS = 8
+SETTLE_PAUSE = .25
+
+
+class _Unsettled(CommandError):
+    """The observed workspace changed while it was captured."""
+
+
+def _group(key: tuple) -> tuple:
+    """A provider lane: one restoration at a time, as the legacy category workers ran."""
+    return key[:2] if key[0] in {"chrome", "desktop app"} else key[:1]
+
+
+_lanes: dict[tuple, threading.Lock] = {}
+_lanes_lock = threading.Lock()
+# Exact Chrome capture marks every companion window wherever it is, and the
+# companion refuses a capture during another identification: Chrome restoration
+# and every Chrome capture take turns. The holder may observe again.
+_chrome = threading.RLock()
+_effects: dict[int, int] = {}  # Threads with a provider effect in flight.
+
+
+def _lane(key: tuple) -> threading.Lock:
+    # Same-lane windows never overlap, so one in transit to another workspace
+    # is never adopted here, and providers keep their serial launch contracts.
+    with _lanes_lock:
+        return _lanes.setdefault(_group(key), threading.Lock())
+
+
+@contextmanager
+def _effect():
+    me = threading.get_ident()
+    with _lanes_lock:
+        _effects[me] = _effects.get(me, 0) + 1
+    try:
+        yield
+    finally:
+        with _lanes_lock:
+            _effects[me] -= 1
+            if not _effects[me]:
+                del _effects[me]
+
+
+def _transit_possible(name: str) -> bool:
+    """Another workspace's new window can pass only through the active workspace."""
+    with _lanes_lock:
+        if not any(thread != threading.get_ident() for thread in _effects):
+            return False
+    try:
+        shell = desktop.capture_shell()
+        return shell.get("active_workspace") == switch._slot(shell, name)["index"]
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _native_chrome(shell: dict, slot: dict) -> set[int]:
@@ -165,7 +224,7 @@ def _check_capture(shell: dict, slot: dict, windows: dict[int, dict], current: d
     if (current["enable_epoch"] != shell["enable_epoch"] or latest_slot["index"] != slot["index"]
             or desktop.desktop_topology_signature(current) != desktop.desktop_topology_signature(shell)
             or switch._witness(latest_windows) != switch._witness(windows)):
-        raise CommandError("Workspace windows or topology changed during capture")
+        raise _Unsettled("Workspace windows or topology changed during capture")
 
 
 def capture_workspace(name: str, *, shell=None, for_close: bool = False,
@@ -567,6 +626,14 @@ def _observe(name: str, before_effect: Callable[[], None], *,
              external_app_ids: tuple[str, ...] = ()) -> tuple[dict, dict, list]:
     before_effect()
     shell = desktop.capture_shell()
+    if not _native_chrome(shell, switch._slot(shell, name)):
+        return _observe_shell(name, shell, external_app_ids)
+    with _chrome:
+        before_effect()
+        return _observe_shell(name, desktop.capture_shell(), external_app_ids)
+
+
+def _observe_shell(name: str, shell: dict, external_app_ids: tuple[str, ...]) -> tuple[dict, dict, list]:
     # Without a companion a native Chrome window has no provider identity. It is
     # left out here only; restore_workspace then launches no Chrome item there.
     hidden = frozenset(_native_chrome(shell, switch._slot(shell, name)))
@@ -574,7 +641,14 @@ def _observe(name: str, before_effect: Callable[[], None], *,
         hidden = frozenset()
     scope = {"external_app_ids": external_app_ids, "unmanaged_ok": True, "hidden": hidden}
     slot, windows = _inventory(shell, name, **scope)
-    snapshot = _capture_scoped(shell, slot, windows, for_close=False)
+    try:
+        snapshot = _capture_scoped(shell, slot, windows, for_close=False)
+    except StateError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        # A provider may refuse a window that left during its capture.
+        _check_capture(shell, slot, windows, desktop.capture_shell(), **scope)
+        raise
     current = desktop.capture_shell()
     _check_capture(shell, slot, windows, current, **scope)
     return current, snapshot, list(switch._window_recipes(snapshot))
@@ -840,11 +914,23 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             current = desktop.capture_shell()
             if witness_of(current) == last[0]:
                 return current, last[1], last[2]
-        # This context is limited to the read-only restoration observation;
-        # checkpoints/parking cannot capture these in-progress markers.
-        with vscode.lifecycle_restore_observation(token, editor_claims):
-            result = _observe(name, before_effect,
-                              **({"external_app_ids": external_app_ids} if external_app_ids else {}))
+        deadline = None
+        while True:
+            try:
+                # This context is limited to the read-only restoration observation;
+                # checkpoints/parking cannot capture these in-progress markers.
+                with vscode.lifecycle_restore_observation(token, editor_claims):
+                    result = _observe(name, before_effect,
+                                      **({"external_app_ids": external_app_ids} if external_app_ids else {}))
+                break
+            except (_Unsettled, switch.SwitchBlocked) as error:
+                # A window changed during capture, or another workspace's new
+                # window, not yet capturable, is passing through this one.
+                deadline = deadline or time.monotonic() + SETTLE_SECONDS
+                if (time.monotonic() >= deadline
+                        or not isinstance(error, _Unsettled) and not _transit_possible(name)):
+                    raise
+                time.sleep(SETTLE_PAUSE)
         last[:] = [witness_of(result[0]), *result[1:]]
         return result
 
@@ -869,13 +955,15 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                          browser.browser_windows(switch.snapshot_view._browser_state(snapshot))
                          if _has_bootstrap_tab(saved)}
     write_receipt = record
+    journaled = [0]
 
     def record(key: str, value: dict) -> None:
         write_receipt(key, value)
         states[key] = value["state"]
+        journaled[0] += 1
 
     def restore_one(item: dict, key: tuple, shell: dict, live: dict, items: list, slot: dict) -> None:
-        group = key[:2] if key[0] in {"chrome", "desktop app"} else key[:1]
+        group = _group(key)
         item_id = item["_lifecycle_id"]
         target = desktop.resolve_placement_target(
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
@@ -981,7 +1069,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                                  or row.get("_vscode_resume_marker") == marker))
                    for row, observed_key, _ in items
                    if row["_native_id"] not in claimed and not _bootstrap_row(row, observed_key)):
-                raise CommandError("Workspace contains a window not accounted for by its recipe")
+                raise _Unsettled("Workspace contains a window not accounted for by its recipe")
             if (receipt.get("action") == "restore" and receipt.get("state") != "not_started"
                     and not resume_only
                     and (receipt.get("epoch") == shell["enable_epoch"] or not _other_boot(receipt.get("boot_id")))):
@@ -1027,7 +1115,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 if progress is not None:
                     progress("restoring-applications")
                 last.clear()  # An effect always requires a new full capture.
-                with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
+                with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])), _effect():
                     if chrome_resume_id is not None:
                         evidence = _resume_chrome_item(snapshot, item, key, token, target,
                                                        chrome_resume_id, before_effect)
@@ -1068,7 +1156,10 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 _verify_item(snapshot, live, shell, item, key, target, current)
             except (OSError, RuntimeError, ValueError) as error:
                 state = "not_started" if isinstance(error, ProviderEffectNotStarted) else "failed"
-                if ((state == "failed" and not resume_only)
+                # An observation that could not judge a provider-verified window blames no provider.
+                observed = (evidence is not None and _verified(evidence)
+                            and isinstance(error, (_Unsettled, switch.SwitchBlocked)))
+                if ((state == "failed" and not resume_only and not observed)
                         or (key[0] == "chrome" and key[1] not in browser.connected_profiles())):
                     blocked[group] = str(error)
                 if resume_only:
@@ -1117,44 +1208,73 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 if browser.dispose_stale_bootstraps(profile, before_effect):
                     time.sleep(.3)  # Let the closed native window leave the next capture.
 
+    def attempt(item: dict, key: tuple) -> tuple[str, str] | None:
+        """Restore one item: its outcome and reason, or None if no later item can launch."""
+        deadline = None
+        while True:
+            try:
+                shell, live, items = observe(reuse=True)
+                slot = switch._slot(shell, name)
+            except StateError:
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                errors.append(error)  # Without an inventory no later item can launch safely.
+                return None
+            if shell["enable_epoch"] != restored_epoch:
+                raise CommandError("GNOME session changed during restoration")
+            if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
+                   for saved in assignments.values()):
+                raise CommandError("A previously assigned window moved or disappeared")
+            written = journaled[0]
+            try:
+                restore_one(item, key, shell, live, items, slot)
+                return "verified", ""
+            except StateError:
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                if isinstance(error, _Unsettled) and journaled[0] == written and (
+                        deadline is None or time.monotonic() < deadline and _transit_possible(name)):
+                    # Refused before any receipt: observe once more, and again
+                    # while another workspace's window may be passing through.
+                    deadline = deadline or time.monotonic() + SETTLE_SECONDS
+                    last.clear()
+                    time.sleep(SETTLE_PAUSE)
+                    continue
+                errors.append(error)
+                # An earlier receipt of an item refused before journaling is unchanged.
+                return states.get(item["_lifecycle_id"], "refused"), f": {error}"
+
     errors = []
     for item, key, _ in targets:
-        started = time.monotonic()
-        try:
-            shell, live, items = observe(reuse=True)
-            slot = switch._slot(shell, name)
-        except StateError:
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            errors.append(error)  # Without an inventory no later item can launch safely.
+        queued = time.monotonic()
+        with _lane(key), _chrome if key[0] == "chrome" else nullcontext():
+            started = time.monotonic()
+            result = attempt(item, key)
+        if result is None:
             break
-        if shell["enable_epoch"] != restored_epoch:
-            raise CommandError("GNOME session changed during restoration")
-        if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
-               for saved in assignments.values()):
-            raise CommandError("A previously assigned window moved or disappeared")
-        item_id, reason = item["_lifecycle_id"], ""
-        try:
-            restore_one(item, key, shell, live, items, slot)
-            outcome = "verified"
-        except StateError:
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            errors.append(error)
-            # An earlier receipt of an item refused before journaling is unchanged.
-            outcome, reason = states.get(item_id, "refused"), f": {error}"
-        print(f"wsctl: restore {name} {key[0]} {item_id} {outcome} {time.monotonic() - started:.1f}s{reason}",
-              file=sys.stderr, flush=True)
+        outcome, reason = result
+        queue = f" (queued {started - queued:.1f}s)" if started - queued >= .1 else ""
+        # One write keeps concurrently restored workspaces' lines whole.
+        sys.stderr.write(f"wsctl: restore {name} {key[0]} {item['_lifecycle_id']} {outcome} "
+                         f"{time.monotonic() - started:.1f}s{queue}{reason}\n")
+        sys.stderr.flush()
     if len(errors) == 1:
         raise errors[0]
     if errors:
         raise CommandError("; ".join(dict.fromkeys(map(str, errors)))) from errors[0]
 
-    shell, live, items = observe()
-    present = {row["_native_id"] for row, key, _ in items
-               if row["_native_id"] in claimed or not _bootstrap_row(row, key)}
-    if shell["enable_epoch"] != restored_epoch or present != claimed:
-        raise CommandError("Workspace contains unmatched or missing windows")
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        shell, live, items = observe()
+        present = {row["_native_id"] for row, key, _ in items
+                   if row["_native_id"] in claimed or not _bootstrap_row(row, key)}
+        if shell["enable_epoch"] == restored_epoch and present == claimed:
+            break
+        # Only an extra window can be one in transit to another workspace.
+        if (shell["enable_epoch"] != restored_epoch or not claimed <= present
+                or time.monotonic() >= deadline or not _transit_possible(name)):
+            raise CommandError("Workspace contains unmatched or missing windows")
+        time.sleep(SETTLE_PAUSE)
     for item, key, target in _targets(snapshot, name, shell):
         witness = assignments[item["_lifecycle_id"]]
         matches = _candidate(item, key, items, set(), witness["id"], redirect_proofs.get(item["_lifecycle_id"]))
