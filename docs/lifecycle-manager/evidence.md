@@ -108,6 +108,20 @@ atomic compare-and-close operation. Tests cover preconditions, changed identity,
 interrupted restoration, replacement verification and the final strict native
 inventory. Real cold Chrome startup with this fallback is still unverified.
 
+Scoped lifecycle restoration can finish when an assembled Chrome tab reaches
+the root of the same HTTP(S) origin after the saved non-root URL was requested.
+The companion records the exact ordered native tab IDs in the claimed window
+before its ready marker. The controller rechecks that claim and the tab,
+group, active-tab, and placement evidence before accepting the restored window.
+The original checkpoint is pinned before completing activation, even if a
+later successful capture records the site's currently displayed root. The
+workspace reports an advisory. A redirect that has already happened before
+the native session's archived tabs can be verified, missing claim evidence,
+changed tab identities, another path or origin, or a root with query or
+fragment remains an explicit failure. Ordinary window matching and legacy
+workspace restore retain their existing exact content checks.
+
+
 Profile-switch regression coverage includes all nine ordered pairs of
 individual states and all 25 ordered pairs of five compact profiles. The
 controller tests verify logical states, slot order, retained native identities
