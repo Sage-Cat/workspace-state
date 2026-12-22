@@ -10,6 +10,7 @@ import json
 from workspace_state import cli, lifecycle, lifecycle_store, storage, workspace_switch
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
 from test_lifecycle_session import shell, recipe, native
+from test_social_apps import records, placement
 
 
 class LifecycleControllerTests(TestCase):
@@ -315,6 +316,124 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(outcomes["beta"]["desired"], "parked")
         self.assertEqual(self.store.read(self.beta), before)
         self.assertEqual(json.loads((self.store.root / "profile.json").read_text())["outcomes"], outcomes)
+
+    def _singleton_recipe(self, workspace, wid, index):
+        snapshot = recipe()
+        snapshot["social_apps"] = records()
+        saved = dict(placement(), workspace=index, workspace_name=workspace.name, _native_id=wid)
+        snapshot["social_apps"]["discord"] = {"running": True, "mode": "windowed", "windows": [saved]}
+        return snapshot
+
+    def test_singleton_owner_retains_native_window_through_other_profile_operations(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        state = self.store.read(self.alpha)
+        self.store.publish(self.alpha, state, self._singleton_recipe(self.alpha, 41, 0))
+        active = native(41, 0, app="discord")
+        self.desktop.return_value = shell(active)
+        before = self.store.read(self.alpha)
+        outcomes = self.controller.profile("focus")
+        self.assertTrue(all(row["state"] == "verified" for row in outcomes.values()))
+        self.assertEqual(self.store.read(self.alpha), before)
+        self.assertEqual(self.session.close_workspace.call_args.args[0]["name"], "Beta")
+        self.assertEqual(self.controller.checkpoint(workspace_id="beta")["beta"]["state"], "skipped")
+        self.assertEqual(self.controller.set("beta", "active")["observed"], "active")
+        self.assertNotIn("social_apps", self.session.restore_workspace.call_args.args[1])
+        self.assertEqual(self.desktop()["windows"], [active])
+        self.assertEqual(self.controller.checkpoint(workspace_id="beta")["beta"]["state"], "verified")
+        self.session.capture_workspaces.side_effect = lambda names: ({
+            name: self._singleton_recipe(self.alpha, 41, 0) if name == self.alpha.name else recipe()
+            for name in names}, {})
+        self.assertEqual({key: value["state"] for key, value in self.controller.checkpoint().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(self.store.recipe(self.alpha, self.store.read(self.alpha))["social_apps"]["discord"]["windows"][0]["_native_id"], 41)
+
+    def test_singleton_saved_foreign_owner_is_fenced_without_losing_checkpoint(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        saved = self._singleton_recipe(self.beta, 42, 1)
+        before = self.store.publish(self.beta, self.store.read(self.beta), saved)
+        self.desktop.return_value = shell(native(41, 0, app="discord"))
+        with self.assertRaisesRegex(StateError, "configured singleton owner is Alpha"):
+            self.controller.set("beta", "active")
+        with self.assertRaisesRegex(StateError, "configured singleton owner is Alpha"):
+            self.controller.reconcile("beta")
+        self.assertEqual(self.store.read(self.beta), before)
+        self.assertEqual(self.store.recipe(self.beta, before)["social_apps"]["discord"]["windows"],
+                         saved["social_apps"]["discord"]["windows"])
+        self.session.restore_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+
+    def test_singleton_foreign_native_window_fences_owner_and_foreign_scope_before_parking(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        foreign = native(41, 1, app="discord")
+        self.desktop.return_value = shell(foreign)
+        alpha, beta = self.store.read(self.alpha), self.store.read(self.beta)
+        self.assertEqual(self.controller.checkpoint()["alpha"]["state"], "failed")
+        self.assertEqual(self.controller.checkpoint()["beta"]["state"], "failed")
+        with self.assertRaisesRegex(StateError, "move the shared window to Alpha"):
+            self.controller.set("beta", "parked")
+        with self.assertRaisesRegex(StateError, "move the shared window to Alpha"):
+            self.controller.set("alpha", "active")
+        self.assertEqual(self.store.read(self.alpha), alpha)
+        self.assertEqual(self.store.read(self.beta), beta)
+        self.session.capture_workspaces.assert_not_called()
+        self.session.prepare_park.assert_not_called()
+        self.assertEqual(self.desktop()["windows"], [foreign])
+
+    def test_singleton_window_moved_during_parking_is_protected_before_effect(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        self.desktop.return_value = shell(native(41, 0, app="discord"))
+        applied = Mock()
+
+        def close(_entry, *, before_effect, **kwargs):
+            self.desktop.return_value = shell(native(41, 1, app="discord"))
+            before_effect()
+            applied()
+
+        self.session.close_workspace.side_effect = close
+        before = self.store.read(self.beta)
+        with self.assertRaisesRegex(StateError, "move the shared window to Alpha"):
+            self.controller.set("beta", "parked")
+        applied.assert_not_called()
+        self.assertEqual(self.store.read(self.beta)["checkpoint"], before["checkpoint"])
+        self.assertEqual(self.desktop()["windows"][0]["id"], 41)
+
+    def test_singleton_owner_cannot_verify_parking_if_its_window_moves_after_last_effect(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        saved = self._singleton_recipe(self.alpha, 41, 0)
+        self.store.publish(self.alpha, self.store.read(self.alpha), saved)
+        self.desktop.return_value = shell(native(41, 0, app="discord"))
+        self.session.prepare_park.side_effect = lambda name, token, **kwargs: {
+            "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot",
+            "originals": {"41": {"pid": 4100, "workspace": 0}}, "snapshot": saved, "close_safe_apps": []}
+
+        def close(_entry, *, before_effect, **kwargs):
+            before_effect()
+            self.desktop.return_value = shell(native(41, 1, app="discord"))
+
+        self.session.close_workspace.side_effect = close
+        with self.assertRaisesRegex(StateError, "move the shared window to Alpha"):
+            self.controller.set("alpha", "parked")
+        self.assertEqual(self.store.read(self.alpha)["observed"], "partial")
+        self.assertEqual(self.store.read(self.alpha)["phase"], "parking")
+        self.assertEqual(self.desktop()["windows"][0]["id"], 41)
+
+    def test_singleton_owner_rechecks_native_placement_after_priority_change(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        self.desktop.return_value = shell(native(41, 0, app="discord"))
+        before = self.store.read(self.alpha)
+
+        def change_priority(*_args, **_kwargs):
+            self.desktop.return_value = shell(native(41, 1, app="discord"))
+            return {"managed_units": 0}
+
+        with patch.object(lifecycle.runtime, "priorities", side_effect=change_priority):
+            with self.assertRaisesRegex(StateError, "move the shared window to Alpha"):
+                self.controller.set("alpha", "background")
+        state = self.store.read(self.alpha)
+        self.assertEqual((state["desired"], state["observed"], state["phase"]), ("background", "partial", "prioritizing"))
+        self.assertEqual(state["checkpoint"], before["checkpoint"])
+        self.session.restore_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
 
     def test_profile_never_claims_verified_for_partial_return(self):
         with patch.object(self.controller, "set", return_value={"desired": "parked", "observed": "partial", "phase": "opening"}):

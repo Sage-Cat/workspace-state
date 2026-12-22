@@ -227,3 +227,16 @@ headless=true
         cfg.write_text(text.replace('/usr/bin/sleep', 'sleep'))
         with self.assertRaises(StateError):
             load_config(cfg)
+
+    def test_singleton_owner_configuration_is_opt_in_and_validates_stable_ids(self):
+        cfg = self.root / "lifecycle.toml"
+        text = 'version=1\n[workspaces.writing]\nname="Writing"\n'
+        cfg.write_text(text)
+        self.assertEqual(load_config(cfg).singleton_owners, {})
+        cfg.write_text(text + '[singleton_owners]\ndiscord="writing"\n')
+        self.assertEqual(load_config(cfg).singleton_owners, {"discord": "writing"})
+        for rows in ('discord="missing"', 'discord="Writing"', 'discord=1', 'trilium="writing"', 'unknown="writing"'):
+            with self.subTest(rows=rows):
+                cfg.write_text(text + '[singleton_owners]\n' + rows + '\n')
+                with self.assertRaisesRegex(StateError, "singleton owners"):
+                    load_config(cfg)
