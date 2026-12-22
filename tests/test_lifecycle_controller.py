@@ -46,6 +46,80 @@ class LifecycleControllerTests(TestCase):
         listed = self.controller.list()
         self.assertEqual(listed["profiles"], ["focus", "mixed"])
         self.assertEqual(listed["profile_workspaces"], {"focus": ["alpha"], "mixed": ["alpha", "beta"]})
+        self.assertEqual(listed["profile_progress"], 1)
+
+    def test_profile_publishes_correlated_real_phases_before_final_receipt(self):
+        snapshots = []
+        write_profile = self.store.write_profile
+
+        def record(value):
+            write_profile(value)
+            snapshots.append(self.store.read_profile())
+
+        with patch.object(self.store, "write_profile", side_effect=record):
+            outcome = self.controller.profile("focus", request_id="a" * 32)
+        progress = [row["progress"] for row in snapshots[:-1]]
+        self.assertEqual(progress[0]["phase"], "planning")
+        self.assertTrue(all(row["request_id"] == "a" * 32 and row["total"] == 2 for row in progress))
+        self.assertEqual([row["completed"] for row in progress], sorted(row["completed"] for row in progress))
+        phases = {(row["workspace"], row["phase"]) for row in progress}
+        self.assertIn(("beta", "checkpoint"), phases)
+        self.assertIn(("beta", "closing-windows"), phases)
+        self.assertIn(("beta", "stopping-processes"), phases)
+        self.assertIn(("alpha", "verifying-retained"), phases)
+        self.assertEqual(progress[-1]["completed"], 2)
+        self.assertEqual(snapshots[-1].keys(), {"version", "id", "token", "targets", "outcomes"})
+        self.assertEqual(snapshots[-1]["outcomes"], outcome)
+        self.assertEqual(self.controller.list()["current_profile"], "focus")
+
+    def test_invalid_profile_request_is_rejected_before_effects(self):
+        with self.assertRaisesRegex(StateError, "request ID"):
+            self.controller.profile("focus", request_id="wrong")
+        self.session.prepare_park.assert_not_called()
+        self.assertFalse((self.store.root / "profile.json").exists())
+
+    def test_migration_fenced_workspace_cannot_confirm_profile(self):
+        self.controller.profile("focus")
+        state = self.store.read(self.alpha)
+        state["migration_blocked"] = True
+        self.store.write(self.alpha, state)
+        self.assertIsNone(self.controller.list()["current_profile"])
+        self.assertEqual(self.controller.list()["workspaces"][0]["observed"], "partial")
+
+    def test_final_profile_verification_downgrades_changed_workspace(self):
+        self.controller.profile("focus")
+        original_set = self.controller.set
+
+        def transition(key, desired, **kwargs):
+            result = original_set(key, desired, **kwargs)
+            if key == "alpha":
+                changed = self.store.read(self.beta)
+                self.store.write(self.beta, {**changed, "observed": "partial"})
+            return result
+
+        with patch.object(self.controller, "set", side_effect=transition):
+            outcomes = self.controller.profile("focus", request_id="b" * 32)
+        self.assertEqual(outcomes["beta"]["state"], "failed")
+        self.assertIn("final profile verification", outcomes["beta"]["detail"])
+        self.assertEqual(self.store.read_verified_profile()["id"], "focus")
+        self.assertIsNone(self.controller.list()["current_profile"])
+
+    def test_partial_request_retains_verified_identical_profile_identity(self):
+        self.config.profiles["alias"] = dict(self.config.profiles["focus"])
+        self.controller.profile("focus")
+        with patch.object(self.controller, "set", side_effect=StateError("refused")):
+            outcomes = self.controller.profile("alias")
+        self.assertTrue(all(row["state"] == "failed" for row in outcomes.values()))
+        result = self.controller.list()
+        self.assertEqual(result["current_profile"], "focus")
+        self.assertEqual(result["last_requested_profile"], "alias")
+        self.assertEqual(result["last_verified_profile"], "focus")
+
+    def test_historical_write_failure_does_not_change_verified_outcome(self):
+        with patch.object(self.store, "write_verified_profile", side_effect=OSError("unavailable")):
+            outcomes = self.controller.profile("focus", request_id="c" * 32)
+        self.assertTrue(all(row["state"] == "verified" for row in outcomes.values()))
+        self.assertEqual(self.controller.list()["last_verified_profile"], "focus")
 
     def test_list_confirms_exact_profile_including_background_states(self):
         self.config.profiles["quiet"] = {"alpha": "background", "beta": "parked"}
@@ -528,9 +602,9 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(parked["transition"]["originals"], {})
         self.session.close_workspace.assert_not_called()
 
-    def test_activation_refuses_interrupted_forced_parking_until_explicit_close(self):
+    def test_activation_refuses_interrupted_forced_parking_with_uncaptured_window(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
-        self.desktop.return_value = shell(native(22, 1, app="unknown"))
+        self.desktop.return_value = shell(native(22, 1, app="unknown"), native(23, 1, app="unknown"))
         self.session.prepare_park.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
         self.session.capture_workspace.side_effect = workspace_switch.SwitchBlocked(["uncapturable window"])
 
@@ -544,7 +618,7 @@ class LifecycleControllerTests(TestCase):
         self.session.restore_workspace.assert_not_called()
         interrupted = self.store.read(self.beta)
         with patch.object(lifecycle.lifecycle_force_park, "close", side_effect=finish_close) as close:
-            with self.assertRaisesRegex(StateError, "finish the interrupted forced parking operation"):
+            with self.assertRaisesRegex(lifecycle.CommandError, "complete original workspace"):
                 self.controller.set("beta", "background")
             close.assert_not_called()
             self.assertEqual(self.store.read(self.beta), interrupted)
@@ -556,6 +630,36 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(active["checkpoint"], before["checkpoint"])
         self.assertEqual(active["checkpoint_attention"], interrupted["checkpoint_attention"])
         self.assertTrue(active["recovery_attention"])
+
+    def test_activation_can_recover_exact_interrupted_forced_parking(self):
+        before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        self.desktop.return_value = shell(native(22, 1))
+        self.session.prepare_park.side_effect = workspace_switch.SwitchBlocked(["manual close needed"])
+        self.session.capture_workspace.side_effect = workspace_switch.SwitchBlocked(["capture interrupted"])
+        with patch.object(lifecycle.lifecycle_force_park, "close", side_effect=StateError("interrupted")) as close:
+            with self.assertRaisesRegex(StateError, "interrupted"):
+                self.controller.set("beta", "parked")
+            interrupted = self.store.read(self.beta)
+            active = self.controller.set("beta", "background")
+            close.assert_called_once()
+        self.assertEqual(active["checkpoint"], before["checkpoint"])
+        self.assertEqual(active["observed"], "background")
+        self.session.restore_workspace.assert_called_once()
+        self.assertEqual(self.session.restore_workspace.call_args.kwargs["originals"], interrupted["transition"]["originals"])
+
+    def test_forced_parking_recovery_refuses_stale_checkpoint_observation(self):
+        self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
+        self.desktop.return_value = shell(native(22, 1))
+        self.session.prepare_park.side_effect = workspace_switch.SwitchBlocked(["manual close needed"])
+        self.session.capture_workspace.side_effect = workspace_switch.SwitchBlocked(["capture interrupted"])
+        with patch.object(lifecycle.lifecycle_force_park, "close", side_effect=StateError("interrupted")):
+            with self.assertRaisesRegex(StateError, "interrupted"):
+                self.controller.set("beta", "parked")
+        interrupted = self.store.read(self.beta)
+        self.store.write(self.beta, {**interrupted, "checkpoint_observation": {"boot_id": "old", "epoch": "old"}})
+        with self.assertRaisesRegex(StateError, "checkpoint belongs to another"):
+            self.controller.set("beta", "active")
+        self.session.restore_workspace.assert_not_called()
 
     def test_adopt_explicitly_clears_persistent_recovery_attention(self):
         state = self.store.read(self.beta)

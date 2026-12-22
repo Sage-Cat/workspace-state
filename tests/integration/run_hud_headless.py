@@ -11,6 +11,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import hashlib
 import signal
@@ -258,6 +259,7 @@ def setup_workspace_fixture(root: Path) -> None:
                 'checkpoint': True, **overrides}
 
     state = {'version': 1, 'enabled': True, 'busy': False, 'compact_workspaces': True,
+             'profile_progress': 1,
              'profiles': ['professional', 'gaming'],
              'profile_workspaces': {'professional': ['alpha'], 'gaming': ['bravo', 'charlie']},
              'current_profile': None,
@@ -267,6 +269,7 @@ def setup_workspace_fixture(root: Path) -> None:
                             row('charlie', 'Charlie', 'parked', observed='partial', phase='parking',
                                 detail='Synthetic pending window')]}
     (root / 'runtime/lifecycle-state.json').write_text(json.dumps(state))
+    (root / 'data/workspace-state/lifecycle').mkdir(parents=True, mode=0o700)
 
 
 def run_workspace_lifecycle(root, control, until, record) -> None:
@@ -275,6 +278,13 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
 
     def commands():
         return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+
+    def profile_requests(identifier):
+        return [argv for argv in commands() if argv[:3] == ['lifecycle', 'profile', identifier]]
+
+    def elapsed_seconds(state):
+        match = re.search(r'≈(?:(\d+)m )?(\d+)s elapsed', state['workspaceManage']['progress'])
+        return int(match.group(1) or 0) * 60 + int(match.group(2)) if match else -1
 
     def reported(state, *, open_=True):
         manage = state['workspaceManage']
@@ -384,12 +394,36 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     assert waiting_overview['overviewVisible'] and waiting_overview['workspaceManage']['job'], waiting_overview
     assert 'Waiting for Overview to close' in waiting_overview['workspaceManage']['progress'], waiting_overview
     assert waiting_overview['profileSpawnOverviewVisible'] is None, waiting_overview
-    busy = until(lambda state: state['workspaceManage']['job'] and ['lifecycle', 'profile', 'gaming'] in commands())
+    busy = until(lambda state: state['workspaceManage']['job'] and profile_requests('gaming'))
     assert busy['workspaceManage']['progressMapped'] and 'Applying desktop profile gaming' in busy['workspaceManage']['progress'], busy
     assert not busy['workspaceManage']['apply']['reactive'], busy
     assert visible_members(busy) == ['Bravo', 'Charlie'] and not busy['overviewVisible'], busy
     assert busy['profileSpawnOverviewVisible'] is False, busy
     record('native-overview-animation-finishes-before-profile-subprocess', busy, waiting=waiting_overview)
+    profile_command, = profile_requests('gaming')
+    assert len(profile_command) == 5 and profile_command[3] == '--request-id', profile_command
+    assert re.fullmatch(r'[a-f0-9]{32}', profile_command[4]), profile_command
+    receipt = root / 'data/workspace-state/lifecycle/profile.json'
+    saving = until(lambda state: 'Alpha: Saving application state' in state['workspaceManage']['progress']
+                   and state['workspaceManage']['progressTrackMapped'])
+    assert '0/3 processed' in saving['workspaceManage']['progress'], saving
+    assert saving['workspaceManage']['progressFillScale'] == 0, saving
+    assert json.loads(receipt.read_text())['progress']['request_id'] == profile_command[4]
+    record('native-profile-correlates-checkpoint-progress-with-submitted-request', saving)
+    (runtime / 'profile-next').touch()
+    restoring = until(lambda state: 'Charlie: Restoring applications (1/3)' in state['workspaceManage']['progress']
+                      and state['workspaceManage']['progressTrackMapped'])
+    assert '1/3 processed · 1 verified · 0 blocked · 0 failed' in restoring['workspaceManage']['progress'], restoring
+    assert abs(restoring['workspaceManage']['progressFillScale'] - 1/3) < .001, restoring
+    before = receipt.read_bytes()
+    base_elapsed = elapsed_seconds(restoring)
+    assert base_elapsed >= 0, restoring
+    aged = until(lambda state: elapsed_seconds(state) > base_elapsed
+                 and 'Charlie: Restoring applications (1/3)' in state['workspaceManage']['progress'])
+    assert receipt.read_bytes() == before and aged['workspaceManage']['job'], aged
+    assert aged['workspaceManage']['progressFillScale'] == restoring['workspaceManage']['progressFillScale'], aged
+    assert commands() == [['lifecycle', 'list', '--json'], profile_command], commands()
+    record('native-profile-progress-updates-phase-subcount-and-elapsed-during-gated-command', aged, first_phase=restoring)
     assert not (runtime / 'profile-release').exists()
     start = time.monotonic()
     during = control()
@@ -402,10 +436,13 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
                       and commands().count(['lifecycle', 'list', '--json']) >= 2)
     assert not (runtime / 'verification-release').exists() and not verifying['workspaceManage']['apply']['reactive'], verifying
     assert visible_members(verifying) == ['Bravo', 'Charlie'], verifying
+    assert 'Checking the final desktop profile' in verifying['workspaceManage']['progress'], verifying
+    assert verifying['workspaceManage']['progressTrackMapped'] and verifying['workspaceManage']['progressFillScale'] == 1, verifying
+    assert 'progress' not in json.loads(receipt.read_text())
     (runtime / 'verification-release').touch()
     complete = until(lambda state: reported(state, open_=False) and state['workspaceSlots'] == slots
                      and commands().count(['lifecycle', 'list', '--json']) >= 2)
-    assert commands().count(['lifecycle', 'profile', 'gaming']) == 1, commands()
+    assert profile_requests('gaming') == [profile_command], commands()
     record('native-profile-completes-after-observed-state-verification', complete, awaited_list=verifying)
 
     control('workspace-manage')
@@ -455,6 +492,12 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
     control('workspace-click', control='profile', id='professional')
     until(lambda state: visible_members(state) == ['Alpha'] and state['workspaceManage']['apply']['reactive'])
     control('workspace-click', control='apply')
+    legacy_progress = until(lambda state: state['workspaceManage']['job'] and profile_requests('professional'))
+    assert profile_requests('professional') == [['lifecycle', 'profile', 'professional']], commands()
+    assert legacy_progress['workspaceManage']['progressMapped'] and not legacy_progress['workspaceManage']['progressTrackMapped'], legacy_progress
+    assert 'Applying desktop profile professional' in legacy_progress['workspaceManage']['progress'], legacy_progress
+    record('native-profile-without-progress-capability-uses-existing-cli-and-activity-label', legacy_progress)
+    (runtime / 'professional-release').touch()
     failed_profile = until(lambda state: reported(state) and 'Synthetic profile failure' in state['workspaceManage']['message'])
     assert visible_members(failed_profile) == ['Alpha'], failed_profile
     assert not failed_profile['workspaceManage']['apply']['reactive'], failed_profile

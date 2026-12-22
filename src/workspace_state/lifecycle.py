@@ -14,6 +14,7 @@ from pathlib import Path
 import json
 import subprocess
 import sys
+import time
 import uuid
 
 from . import checkpoint, desktop, operations, storage, workspace_switch
@@ -270,6 +271,31 @@ class Controller:
         # Capture exclusions are local, but parking must protect its identity everywhere.
         self.external_app_ids = tuple(sorted({alias for workspace in config.workspaces.values()
                                               for alias in workspace.external_app_ids}))
+        self._profile_plan = None
+        self._profile_workspace = None
+        self._profile_started = 0.0
+
+    def _report_phase(self, phase: str, *, current: int | None = None, count: int | None = None,
+                      required: bool = False) -> None:
+        """Publish observation-only progress without changing transition authority."""
+        plan = self._profile_plan
+        if plan is None:
+            return
+        progress = plan["progress"]
+        update = {"version": 1, "request_id": progress["request_id"],
+                  "workspace": self._profile_workspace, "phase": phase,
+                  "completed": len(plan["outcomes"]), "total": len(plan["targets"]),
+                  "current": current, "count": count}
+        if not required and all(progress.get(key) == value for key, value in update.items()):
+            return
+        plan["progress"] = {**update, "elapsed_seconds": int(time.monotonic() - self._profile_started)}
+        # Progress is optional telemetry. The existing durable intent and
+        # outcome writes remain mandatory even if a progress publication fails.
+        try:
+            self.store.write_profile(plan)
+        except (OSError, ValueError, RuntimeError):
+            if required:
+                raise
 
     def _session(self):
         from . import lifecycle_session
@@ -331,6 +357,7 @@ class Controller:
             return fresh
 
         for index, target in enumerate(targets):
+            self._report_phase("stopping-external", current=index, count=len(targets))
             current(targets[index:])
             receipt = target.receipt(boot, epoch, "requested")
             state.setdefault("external_stop_receipts", {})[target.alias] = receipt
@@ -338,10 +365,6 @@ class Controller:
             try:
                 current(targets[index:])
                 lifecycle_external.invoke(target, workspace, boot, epoch)
-                shell = current(targets[index + 1:])
-                if target.window_id in _complete_native_inventory(shell):
-                    raise StateError("external stop helper did not remove the exact native window")
-                receipt = target.receipt(boot, epoch, "verified")
             except lifecycle_external.ExternalStopUncertain:
                 # Preserve the durable requested receipt. A timeout can
                 # outlive its helper group through an owner-specific job.
@@ -350,6 +373,15 @@ class Controller:
                 state["external_stop_receipts"][target.alias] = target.receipt(boot, epoch, "failed")
                 self.store.write(workspace, state)
                 raise
+            # The owner may have completed its effect. A subsequent failed
+            # observation cannot authorize a second stop in the same boot.
+            try:
+                shell = current(targets[index + 1:])
+                if target.window_id in _complete_native_inventory(shell):
+                    raise StateError("external stop helper did not remove the exact native window")
+            except (OSError, RuntimeError, ValueError) as error:
+                raise lifecycle_external.ExternalStopUncertain("external stop completed but its native result is unverified") from error
+            receipt = target.receipt(boot, epoch, "verified")
             state["external_stop_receipts"][target.alias] = receipt
             state = self.store.write(workspace, state)
         self._check_external_parking(workspace, shell)
@@ -363,6 +395,7 @@ class Controller:
         # The durable parked intent and recipe must precede the slot removal.
         # An interrupted edit can therefore be retried without closing windows.
         try:
+            self._report_phase("removing-slot")
             self._before_effect(workspace, state)
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
@@ -409,7 +442,7 @@ class Controller:
         state.update(observed="partial", attention=[_message(error)])
         return self.store.write(workspace, state)
 
-    def _listing_stamp(self) -> tuple[dict[str, int | None], dict | None]:
+    def _listing_stamp(self) -> tuple[dict[str, int | None], dict | None, dict | None]:
         # Store.write increments each workspace revision. Bracket the native
         # observation and row reads with this stamp instead of holding the
         # effect lock during potentially slow systemd/Wayland observations.
@@ -423,9 +456,46 @@ class Controller:
             receipt = self.store.read_profile()
         except (OSError, ValueError, RuntimeError):
             receipt = None
-        return revisions, receipt
+        try:
+            verified = self.store.read_verified_profile()
+        except (OSError, ValueError, RuntimeError):
+            verified = None
+        return revisions, receipt, verified
 
-    def _current_profile(self, rows: list[dict], *, busy: bool, receipt: dict | None) -> str | None:
+    @staticmethod
+    def _receipt_profile(receipt: dict | None, *, verified: bool = False) -> str | None:
+        if not isinstance(receipt, dict):
+            return None
+        name, token, targets = receipt.get("id"), receipt.get("token"), receipt.get("targets")
+        if (type(receipt.get("version")) is not int or receipt["version"] != 1
+                or not isinstance(name, str) or not state_store.ID.fullmatch(name)
+                or not isinstance(token, str) or not isinstance(targets, dict) or not targets
+                or any(not isinstance(key, str) or not state_store.ID.fullmatch(key)
+                       or not isinstance(value, str) or value not in STATES for key, value in targets.items())):
+            return None
+        try:
+            if uuid.UUID(token).hex != token:
+                return None
+        except ValueError:
+            return None
+        if verified and (receipt.keys() != {"version", "id", "token", "targets", "outcomes"}
+                         or receipt.get("outcomes") != {key: {"state": "verified", "desired": target}
+                                                        for key, target in targets.items()}):
+            return None
+        return name
+
+    def _remember_verified_profile(self, receipt: dict | None) -> None:
+        if self._receipt_profile(receipt, verified=True) is None:
+            return
+        # Historical display information is advisory. A write failure must
+        # not stop a transition or invalidate an already verified receipt.
+        try:
+            self.store.write_verified_profile(receipt)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    def _current_profile(self, rows: list[dict], *, busy: bool, receipt: dict | None,
+                         last_verified: dict | None = None) -> str | None:
         if (busy or not self.config.enabled or
                 any(row["desired"] not in STATES or row["observed"] != row["desired"]
                     or row["phase"] != "idle" for row in rows)):
@@ -437,20 +507,24 @@ class Controller:
 
         # Identical profile configurations need a completed application receipt
         # to disambiguate their names. The observed states remain authoritative.
-        if receipt is None:
-            return None
-        try:
-            token = receipt.get("token")
-            identifier = receipt.get("id")
-            expected_outcomes = {key: {"state": "verified", "desired": target} for key, target in states.items()}
-            if (receipt.keys() == {"version", "id", "token", "targets", "outcomes"}
-                    and type(receipt["version"]) is int and receipt["version"] == 1
-                    and isinstance(token, str) and uuid.UUID(token).hex == token
-                    and isinstance(identifier, str) and identifier in matches
-                    and receipt["targets"] == states and receipt["outcomes"] == expected_outcomes):
-                return identifier
-        except (OSError, ValueError, RuntimeError):
-            pass
+        identifier = self._receipt_profile(receipt, verified=True)
+        if identifier in matches and receipt["targets"] == states:
+            return identifier
+        # A complete, unsuccessful request does not erase the previous
+        # successful identity when the fresh states still match that profile.
+        requested = self._receipt_profile(receipt)
+        if requested in self.config.profiles and receipt.get("targets") == self.config.profiles[requested]:
+            outcomes = receipt.get("outcomes")
+            if (isinstance(outcomes, dict) and outcomes.keys() == receipt["targets"].keys()
+                    and all(isinstance(value, dict) and value.get("desired") == receipt["targets"][key]
+                            and isinstance(value.get("state"), str)
+                            and (value.get("state") == "verified" or
+                                 value.get("state") in {"failed", "blocked"} and isinstance(value.get("detail"), str))
+                            for key, value in outcomes.items())
+                    and any(value.get("state") in {"failed", "blocked"} for value in outcomes.values())):
+                identifier = self._receipt_profile(last_verified, verified=True)
+                if identifier in matches and last_verified["targets"] == states:
+                    return identifier
         return None
 
     def list(self) -> dict:
@@ -477,6 +551,8 @@ class Controller:
                 legacy_drift = slot is not None and _legacy_checkpoint_drift(state, shell)
                 if legacy_drift:
                     observed = state["desired"]
+                if state.get("migration_blocked"):
+                    observed = "partial"
                 if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
                     observed = "partial"
                     detail.append("workspace slot is missing")
@@ -528,11 +604,16 @@ class Controller:
         # apparently settled report inconclusive. Mark it busy for the
         # existing bounded refresh path, and never claim a torn profile.
         busy = busy or stamp != self._listing_stamp() or workspace_switch._busy()
+        requested = stamp[1] if stamp and not busy else None
+        verified = stamp[2] if stamp and not busy else None
         return {"version": 1, "workspaces": rows, "profiles": list(self.config.profiles),
                 "profile_workspaces": {
                     name: [identifier for identifier in self.config.workspaces if targets[identifier] != "parked"]
                     for name, targets in self.config.profiles.items()},
-                "current_profile": self._current_profile(rows, busy=busy, receipt=stamp[1] if stamp else None),
+                "current_profile": self._current_profile(rows, busy=busy, receipt=requested, last_verified=verified),
+                "last_requested_profile": self._receipt_profile(requested),
+                "last_verified_profile": self._receipt_profile(requested, verified=True) or self._receipt_profile(verified, verified=True),
+                "profile_progress": 1,
                 "enabled": self.config.enabled, "busy": busy,
                 "compact_workspaces": self.config.compact_workspaces}
 
@@ -861,6 +942,7 @@ class Controller:
 
     def _park(self, workspace: Workspace, state: dict, *, accept_live_departure: bool = False,
               external_stop: bool = False) -> dict:
+        self._report_phase("preparing-workspace")
         shell = desktop.capture_shell()
         self._check_external_stop_receipts(workspace, state, shell)
         self._check_parking_opening(workspace, state, shell)
@@ -868,6 +950,7 @@ class Controller:
             state, shell = self._stop_external_for_parking(workspace, state, shell)
         self._check_external_parking(workspace, shell)
         if state["phase"] == "opening":
+            self._report_phase("recovering")
             return self._rollback_opening(workspace, state)
         if state["phase"] == "idle" and state["desired"] == "parked":
             self.store.recipe(workspace, state)
@@ -884,6 +967,7 @@ class Controller:
         if state["phase"] not in {"idle", "parking", "prioritizing"}:
             raise StateError("workspace has an unsupported incomplete operation")
         if state["phase"] != "parking":
+            self._report_phase("checkpoint")
             # Check headless ownership before any GUI effect. Parking may stop
             # a proven owned invocation even when it cannot be replayed safely.
             for app, receipt in self._runtime_rows(workspace, state):
@@ -942,10 +1026,19 @@ class Controller:
             nonlocal state
             state["receipts"][key] = value
             state = self.store.write(workspace, state)
+            if self._profile_plan is not None and value.get("action") == "close":
+                originals = state["transition"].get("originals", {})
+                closed = {str((receipt.get("witness") or {}).get("id", record_ids.get(receipt_id)))
+                          for receipt_id, receipt in state["receipts"].items()
+                          if receipt.get("action") == "close" and receipt.get("state") == "verified"}
+                self._report_phase("closing-windows", current=len(closed & originals.keys()), count=len(originals))
         def before() -> None:
             self._before_effect(workspace, state)
         try:
             entry = {**state["transition"], "snapshot": self.store.recipe(workspace, state)}
+            record_ids = {item.get("_lifecycle_id", f"window-{index}"): item.get("_native_id")
+                          for index, (item, _, _) in enumerate(_records(entry["snapshot"]), 1)}
+            self._report_phase("closing-windows", current=0, count=len(entry.get("originals", {})))
             if not entry.get("forced"):
                 try:
                     self._session().close_workspace(entry, before_effect=before, record=record,
@@ -965,7 +1058,9 @@ class Controller:
                     entry = forced
             if entry.get("forced"):
                 lifecycle_force_park.close(entry, before_effect=before, record=record, receipts=state["receipts"])
-            for app, receipt in self._runtime_rows(workspace, state):
+            owned = self._runtime_rows(workspace, state)
+            self._report_phase("stopping-processes", current=0, count=len(owned))
+            for index, (app, receipt) in enumerate(owned):
                 current = runtime.observe(workspace, app, receipt)
                 observation = _observed(desktop.capture_shell())
                 if current["state"] == "running":
@@ -975,6 +1070,8 @@ class Controller:
                 state["runtime"][app.id] = current
                 record(f"runtime:{app.id}", {"action": "stop", "state": "verified", "measured": current["measured"],
                                              **observation})
+                self._report_phase("stopping-processes", current=index + 1, count=len(owned))
+            self._report_phase("verifying-workspace")
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
             slot = workspace_switch._slot(shell, workspace.name)
@@ -984,9 +1081,18 @@ class Controller:
                 # These native witnesses may describe uncaptured windows.
                 # Once parking is verified, no original remains to adopt.
                 state["transition"]["originals"] = {}
+            from . import lifecycle_force
+            scoped_closes = [(lifecycle_force.receipt_scope(receipt), receipt)
+                             for receipt in state["receipts"].values()
+                             if receipt.get("action") == "close" and receipt.get("state") == "verified"]
+            retained_scopes = {scope["group"] for scope, receipt in scoped_closes
+                               if scope is not None and receipt.get("scope_outcome") == "shared-retained"}
+            released_scopes = {scope["group"] for scope, receipt in scoped_closes if scope is not None} - retained_scopes
             state.update(observed="parked", phase="idle", observation=_observed(shell), attention=[],
                          priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
                          resource_release={"verified_owned_units": len(state["runtime"]),
+                                           "verified_native_scopes_released": len(released_scopes),
+                                           "shared_native_scopes_retained": len(retained_scopes),
                                            "unmanaged_resources": "not attributed or stopped"})
             # Keep the original transition token for native recently-closed recovery.
             return self.store.write(workspace, state)
@@ -1001,7 +1107,17 @@ class Controller:
         current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
         if state["phase"] == "parking" and (state.get("transition") or {}).get("forced"):
-            raise StateError("finish the interrupted forced parking operation before activation")
+            self._report_phase("recovering")
+            transition = state["transition"]
+            if state.get("checkpoint_observation") != {"boot_id": transition["boot_id"], "epoch": transition["epoch"]}:
+                raise StateError("interrupted parking checkpoint belongs to another desktop session")
+            originals, normalized = lifecycle_force_park.recovery_receipts(transition, state["receipts"], snapshot)
+            checkpoint_windows = state.get("checkpoint_windows", {})
+            if (checkpoint_windows.keys() != originals.keys() or
+                    any(checkpoint_windows[wid]["pid"] != witness["pid"] for wid, witness in originals.items())):
+                raise StateError("interrupted parking checkpoint does not prove the original window identities")
+            state["transition"]["originals"] = originals
+            state["receipts"] = normalized
         if any(receipt.get("method") in {"scope-close", "scope-sigkill", "viber-sigkill"}
                or "force_scope" in receipt or "viber_scope" in receipt
                for receipt in state["receipts"].values()):
@@ -1028,10 +1144,17 @@ class Controller:
                 previous = {key: value for key, value in previous.items() if key != "missing_slot_reconcile"}
         state.update(desired=desired, observed="partial", phase="opening", transition=previous, attention=[])
         state = self.store.write(workspace, state)
+        def restore_progress(phase: str) -> None:
+            if self._profile_plan is not None:
+                self._report_phase(phase, current=sum(
+                    receipt.get("action") == "restore" and receipt.get("state") == "verified"
+                    for receipt in state["receipts"].values()), count=len(_records(snapshot)))
         def record(key: str, value: dict) -> None:
             nonlocal state
             state["receipts"][key] = value
             state = self.store.write(workspace, state)
+            if value.get("action") == "restore":
+                restore_progress("restoring-applications")
         def before() -> None:
             self._before_effect(workspace, state)
             if missing_slot_witnesses is not None:
@@ -1044,14 +1167,17 @@ class Controller:
             if self.config.compact_workspaces:
                 shell = desktop.capture_shell()
                 if self._slot(workspace, shell) is None:
+                    self._report_phase("inserting-slot")
                     before()
                     lifecycle_slots.insert(shell, workspace.name,
                                            [item.name for item in self.config.workspaces.values()])
+            restore_progress("restoring-applications")
             self._session().restore_workspace(workspace.name, snapshot, previous["token"],
                                               originals=previous.get("originals"), epoch=previous.get("epoch"),
                                               original_boot_id=previous.get("boot_id"),
                                               receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
                                               before_effect=before, record=record,
+                                              **({"progress": restore_progress} if self._profile_plan is not None else {}),
                                               **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
             # Only explicitly opted-in stateless applications previously launched
             # by the manager can be recreated. No saved arbitrary command replay.
@@ -1071,6 +1197,7 @@ class Controller:
                     state["runtime"][app.id] = observed
                     state = self.store.write(workspace, state)
                     raise StateError(f"managed application {app.id} stopped during activation")
+            self._report_phase("verifying-workspace")
             priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired, before_effect=before)
             shell = desktop.capture_shell()
             witnesses = {str(receipt["witness"]["id"]): {"pid": receipt["witness"]["pid"],
@@ -1092,6 +1219,7 @@ class Controller:
 
     def _priority_transition(self, workspace: Workspace, state: dict, desired: str) -> dict:
         """Changing priority alone must not launch, close or relocate a window."""
+        self._report_phase("prioritizing")
         state.update(desired=desired, observed="partial", phase="prioritizing",
                      transition={"token": uuid.uuid4().hex}, attention=[])
         state = self.store.write(workspace, state)
@@ -1126,6 +1254,7 @@ class Controller:
         if (profile_switch and not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
                 and state["phase"] == "idle" and _same_observation(state, shell)
                 and (slot is not None) == visible_required):
+            self._report_phase("verifying-retained")
             self._verify_retained(workspace, state, shell, slot)
             self._before_effect(workspace, state)
             return state
@@ -1233,38 +1362,96 @@ class Controller:
         except (OSError, ValueError, RuntimeError):
             return False  # set() will report the actual per-workspace failure.
 
-    def profile(self, identifier: str) -> dict:
+    def _verify_profile_targets(self, targets: dict, outcomes: dict) -> None:
+        """Recheck all successful effects against a single final native topology."""
+        shell = desktop.capture_shell()
+        self._profile_workspace = None
+        self._report_phase("verifying-profile", current=0, count=len(targets))
+        for index, (key, desired) in enumerate(targets.items()):
+            self._profile_workspace = key
+            if outcomes[key]["state"] == "verified":
+                try:
+                    workspace = self.config.workspace(key)
+                    state = self.store.read(workspace)
+                    slot = self._slot(workspace, shell)
+                    visible = desired != "parked" or not self.config.compact_workspaces
+                    if (state["desired"] != desired or state["observed"] != desired or state["phase"] != "idle"
+                            or state.get("migration_blocked") or not _same_observation(state, shell)
+                            or (slot is not None) != visible):
+                        raise StateError("workspace changed before final profile verification")
+                    self._verify_retained(workspace, state, shell, slot)
+                except (OSError, ValueError, RuntimeError) as error:
+                    outcomes[key] = {"state": "failed", "desired": desired, "detail": _message(error)}
+            self._report_phase("verifying-profile", current=index + 1, count=len(targets))
+        self._profile_workspace = None
+
+    def profile(self, identifier: str, *, request_id: str | None = None) -> dict:
         if identifier not in self.config.profiles:
             raise StateError(f"unknown lifecycle profile {identifier!r}")
+        if request_id is not None:
+            try:
+                valid_request = type(request_id) is str and uuid.UUID(request_id).hex == request_id
+            except ValueError:
+                valid_request = False
+            if not valid_request:
+                raise StateError("invalid profile progress request ID")
         targets = self.config.profiles[identifier]
         plan = {"version": 1, "id": identifier, "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
-        self.store.write_profile(plan)
-        # If switching between disjoint compact profiles, create a target
-        # workspace before parking the previous verified workspace. An
-        # inserted slot from a partial activation is not a replacement.
-        park_first = True
-        incoming = [key for key, target in targets.items() if target != "parked"]
-        if self.config.compact_workspaces:
-            shell = desktop.capture_shell()
-            park_first = any(self._profile_replacement_ready(key, shell) for key in incoming)
-        for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
+        if request_id is not None:
+            self._profile_plan = plan
+            self._profile_started = time.monotonic()
+            plan["progress"] = {"version": 1, "request_id": request_id, "workspace": None,
+                                "phase": "planning", "completed": 0, "total": len(targets),
+                                "current": None, "count": None, "elapsed_seconds": 0}
+        try:
+            # Preserve the most recent successful historical receipt (including
+            # older deployments) before replacing the last requested profile.
             try:
-                if self.config.compact_workspaces and state == "parked":
-                    shell = desktop.capture_shell()
-                    if not any(self._profile_replacement_ready(replacement, shell) for replacement in incoming):
-                        raise StateError("no incoming profile workspace is verified and visible; existing workspaces were left open")
-                observed = self.set(key, state, profile_switch=True)
-                if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
-                    raise StateError("requested lifecycle state was not verified")
-                if not park_first and state != "parked":
-                    shell = desktop.capture_shell()
-                    if not _same_observation(observed, shell) or self._slot(self.config.workspace(key), shell) is None:
-                        raise StateError("incoming profile workspace is no longer verified and visible")
-                plan["outcomes"][key] = {"state": "verified", "desired": state}
-            except (OSError, ValueError, RuntimeError) as error:
-                plan["outcomes"][key] = {"state": "failed", "desired": state, "detail": _message(error)}
+                previous = self.store.read_profile()
+            except (OSError, ValueError, RuntimeError):
+                previous = None
+            self._remember_verified_profile(previous)
             self.store.write_profile(plan)
-        return plan["outcomes"]
+            # The single transaction decides compact replacement order.
+            park_first = True
+            incoming = [key for key, target in targets.items() if target != "parked"]
+            if self.config.compact_workspaces:
+                shell = desktop.capture_shell()
+                park_first = any(self._profile_replacement_ready(key, shell) for key in incoming)
+            for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
+                self._profile_workspace = key
+                self._report_phase("preparing-workspace")
+                try:
+                    if self.config.compact_workspaces and state == "parked":
+                        shell = desktop.capture_shell()
+                        if not any(self._profile_replacement_ready(replacement, shell) for replacement in incoming):
+                            raise StateError("no incoming profile workspace is verified and visible; existing workspaces were left open")
+                    observed = self.set(key, state, profile_switch=True)
+                    if observed["desired"] != state or observed["observed"] != state or observed["phase"] != "idle":
+                        raise StateError("requested lifecycle state was not verified")
+                    if not park_first and state != "parked":
+                        shell = desktop.capture_shell()
+                        if not _same_observation(observed, shell) or self._slot(self.config.workspace(key), shell) is None:
+                            raise StateError("incoming profile workspace is no longer verified and visible")
+                    plan["outcomes"][key] = {"state": "verified", "desired": state}
+                except lifecycle_external.ExternalStopBlocked as error:
+                    plan["outcomes"][key] = {"state": "blocked", "desired": state, "detail": _message(error)}
+                except (OSError, ValueError, RuntimeError) as error:
+                    plan["outcomes"][key] = {"state": "failed", "desired": state, "detail": _message(error)}
+                # Publish each outcome atomically, including the matching count.
+                if request_id is not None:
+                    self._profile_workspace = None
+                    self._report_phase("planning", required=len(plan["outcomes"]) < len(targets))
+                elif len(plan["outcomes"]) < len(targets):
+                    self.store.write_profile(plan)
+            self._verify_profile_targets(targets, plan["outcomes"])
+            plan.pop("progress", None)
+            self.store.write_profile(plan)
+            self._remember_verified_profile(plan)
+            return plan["outcomes"]
+        finally:
+            self._profile_plan = None
+            self._profile_workspace = None
 
     def launch(self, workspace_id: str, app_id: str) -> dict:
         workspace = self.config.workspace(workspace_id)
@@ -1388,7 +1575,7 @@ def _print(value: dict) -> None:
 
 def _outcomes(value: dict) -> int:
     _print(value)
-    return 3 if any(item.get("state") == "failed" for item in value.values()) else 0
+    return 3 if any(item.get("state") in {"failed", "blocked"} for item in value.values()) else 0
 
 
 def _operation(function, *args, **kwargs):
@@ -1452,7 +1639,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
             if command == "login":
                 return _outcomes(_operation(controller.login))
             if command == "profile":
-                return _outcomes(_operation(controller.profile, args.profile))
+                return _outcomes(_operation(controller.profile, args.profile, request_id=getattr(args, "request_id", None)))
             if command == "set":
                 state = _operation(controller.set, args.workspace, args.state)
                 _print({"id": state["id"], "desired": state["desired"], "observed": state["observed"],
@@ -1497,6 +1684,7 @@ def add_parser(sub) -> None:
     reconcile.add_argument("workspace")
     profile = commands.add_parser("profile", help="apply a persistent desktop profile")
     profile.add_argument("profile")
+    profile.add_argument("--request-id", help="correlate optional profile progress with this client request")
     capture = commands.add_parser("checkpoint", help="save verified independent workspace recipes")
     capture.add_argument("--workspace")
     capture.add_argument("--initialize", action="store_true", help="initialize missing independent records")

@@ -563,6 +563,14 @@ class Store:
         _private_directory(self.root)
         atomic_json(self.root / "profile.json", result)
 
+    def read_verified_profile(self) -> dict:
+        _private_directory(self.root, create=False)
+        return _read_private(self.root / "profile-last-verified.json")
+
+    def write_verified_profile(self, result: dict) -> None:
+        _private_directory(self.root)
+        atomic_json(self.root / "profile-last-verified.json", result)
+
     def write_migration(self, manifest: dict) -> None:
         _private_directory(self.root)
         path = self.root / "migration.json"

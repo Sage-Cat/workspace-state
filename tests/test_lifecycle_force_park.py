@@ -149,6 +149,8 @@ class ForcedParkingTests(unittest.TestCase):
         self.shell["windows"] = [window(1), window(2, workspace=1)]
         self.close_native.side_effect = lambda *args, **kwargs: self.dialog(10, 1)
         proof = self.proof(101)
+        self.prepare_scope.side_effect = None
+        self.prepare_scope.return_value = proof
 
         def force(witness, *, inventory, before_effect, record_scope, prepared_scope):
             self.assertEqual(inventory()["other_windows"][0]["transient_for"], 1)
@@ -205,6 +207,112 @@ class ForcedParkingTests(unittest.TestCase):
         self.empty.side_effect = None
         self.park(entry)
         self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+
+    def test_native_close_refusal_without_prepared_scope_does_not_escalate(self):
+        self.shell["windows"] = [window(1)]
+        self.close_native.side_effect = CommandError("GNOME refused to close")
+        with self.assertRaisesRegex(CommandError, "GNOME refused to close; no exclusive pre-close scope"):
+            self.park()
+        self.force.assert_not_called()
+
+    def test_shared_scope_retention_verifies_window_without_signaling_survivors(self):
+        self.shell["windows"] = [window(1), window(2, pid=101, workspace=1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.remove(1)
+        self.receipts["forced-window-1"] = {"action": "close", "state": "requested",
+            "epoch": entry["epoch"], "boot_id": entry["boot_id"], "method": "scope-close",
+            "witness": {"id": 1, "pid": 101, "workspace": 0}, "force_scope": self.proof(101)}
+        self.empty.side_effect = CommandError("scope populated")
+        with patch.object(park.lifecycle_force, "shared_scope_retained", return_value=True):
+            self.park(entry)
+        self.assertEqual(self.receipts["forced-window-1"]["scope_outcome"], "shared-retained")
+        self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
+        self.force.assert_not_called()
+        self.close_native.assert_not_called()
+
+    def test_existing_live_scope_close_cannot_bypass_group_escalation_fence(self):
+        self.shell["windows"] = [window(1, pid=101), window(2, pid=101)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.remove(2)
+        for wid, method in ((1, "scope-close"), (2, "scope-sigkill")):
+            self.receipts[f"forced-window-{wid}"] = {
+                "action": "close", "state": "requested", "epoch": entry["epoch"],
+                "boot_id": entry["boot_id"], "method": method, "force_scope": self.proof(101),
+                "witness": {"id": wid, "pid": 101, "workspace": 0}}
+        self.close_native.side_effect = CommandError("GNOME refused to close")
+        with self.assertRaisesRegex(CommandError, "cannot be reauthorized"):
+            self.park(entry)
+        self.force.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-2"]["method"], "scope-sigkill")
+
+    def test_shared_retained_fence_survives_partial_group_write(self):
+        self.shell["windows"] = [window(1, pid=101), window(2, pid=101)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.remove(1)
+        self.remove(2)
+        for wid in (1, 2):
+            self.receipts[f"forced-window-{wid}"] = {
+                "action": "close", "state": "requested", "epoch": entry["epoch"],
+                "boot_id": entry["boot_id"], "method": "scope-close", "force_scope": self.proof(101),
+                "witness": {"id": wid, "pid": 101, "workspace": 0}}
+        self.receipts["forced-window-1"].update(state="verified", scope_outcome="shared-retained")
+        self.empty.side_effect = CommandError("scope populated")
+        with patch.object(park.lifecycle_force, "shared_scope_retained", return_value=False):
+            with self.assertRaisesRegex(CommandError, "Earlier retained shared scope"):
+                self.park(entry)
+        self.force.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-1"]["scope_outcome"], "shared-retained")
+        # Only observing empty retires the marker, without signaling.
+        self.empty.side_effect = None
+        self.park(entry)
+        self.force.assert_not_called()
+        self.assertNotIn("scope_outcome", self.receipts["forced-window-1"])
+
+    def test_live_shared_retained_receipt_never_drops_fence_on_retry(self):
+        self.shell["windows"] = [window(1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.receipts["forced-window-1"] = {
+            "action": "close", "state": "verified", "scope_outcome": "shared-retained",
+            "epoch": entry["epoch"], "boot_id": entry["boot_id"],
+            "method": "scope-close", "force_scope": self.proof(101),
+            "witness": {"id": 1, "pid": 101, "workspace": 0}}
+        self.close_native.side_effect = CommandError("GNOME refused")
+        with self.assertRaisesRegex(CommandError, "cannot be reauthorized"):
+            self.park(entry)
+        self.force.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-1"]["scope_outcome"], "shared-retained")
+
+    def test_recovery_normalizes_absent_receipt_and_preserves_survivor(self):
+        from test_lifecycle_session import recipe
+        self.shell["windows"] = [window(1), window(2)]
+        entry = park.prepare("Alpha", "fixture-token")
+        self.remove(1)
+        receipt = {"action": "close", "state": "requested",
+                   "epoch": entry["epoch"], "boot_id": entry["boot_id"],
+                   "witness": {"id": 1, "pid": 101, "workspace": 0}}
+        originals, normalized = park.recovery_receipts(entry, {"forced-window-1": receipt},
+                                                       recipe((1, 0, "file:///one"), (2, 0, "file:///two")))
+        self.assertEqual(originals, entry["originals"])
+        self.assertEqual(normalized, {"window-1": receipt | {"state": "verified"}})
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()
+
+    def test_recovery_refuses_live_unknown_or_unresolved_escalation(self):
+        from test_lifecycle_session import recipe
+        self.shell["windows"] = [window(1)]
+        entry = park.prepare("Alpha", "fixture-token")
+        snapshot = recipe((1, 0, "file:///one"))
+        receipt = {"action": "close", "state": "requested", "epoch": entry["epoch"],
+                   "boot_id": entry["boot_id"], "method": "scope-sigkill", "force_scope": self.proof(101),
+                   "witness": {"id": 1, "pid": 101, "workspace": 0}}
+        self.empty.side_effect = CommandError("scope populated")
+        with self.assertRaisesRegex(CommandError, "scope populated"):
+            park.recovery_receipts(entry, {"forced-window-1": receipt}, snapshot)
+        self.shell["windows"].append(window(3))
+        with self.assertRaisesRegex(CommandError, "unassociated"):
+            park.recovery_receipts(entry, {}, snapshot)
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()
 
     def test_original_moved_or_same_boot_epoch_changed_refuses_every_effect(self):
         self.shell["windows"] = [window(1)]

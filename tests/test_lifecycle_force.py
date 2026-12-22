@@ -193,6 +193,42 @@ class ApplicationEscalationTests(unittest.TestCase):
         self.open.assert_not_called()
         self.send.assert_not_called()
 
+    def test_live_original_with_prior_scope_proof_refuses_new_member(self):
+        prepared = force.prepare_scope(self.window, inventory=self.inventory)
+        self.members[15] = graphical_stop.Process(15, 10, 44, (1, 15), os.getuid(), self.group), self.members[11][1]
+        (self.directory / "cgroup.procs").write_text("10\n11\n15\n")
+        with self.assertRaisesRegex(CommandError, "unverified process"):
+            self.force(prepared)
+        self.open.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_scope_history_refuses_expansion_across_two_window_closes(self):
+        prepared = self.proof()
+        receipt = {"action": "close", "method": "scope-close", "force_scope": prepared}
+        self.members[15] = graphical_stop.Process(15, 10, 44, (1, 15), os.getuid(), self.group), self.members[11][1]
+        with self.assertRaisesRegex(CommandError, "cannot be reauthorized"):
+            force.check_scope_history(self.proof(), {"first": receipt})
+        self.members.pop(15)
+        self.members.pop(10)
+        force.check_scope_history(self.proof(), {"first": receipt})
+        with self.assertRaisesRegex(CommandError, "cannot be reauthorized"):
+            force.check_scope_history(self.proof(), {"first": receipt | {"method": "scope-sigkill"}})
+
+    def test_shared_retention_requires_actual_known_member_window(self):
+        prepared = force.prepare_scope(self.window, inventory=self.inventory)
+        shell = self.inventory.return_value
+        shell["enable_epoch"] = "current"
+        shell["windows"] = [{"id": 13, "pid": 11, "workspace": 1, "sticky": False}]
+        receipt = {"action": "close", "method": "scope-close", "state": "verified",
+                   "scope_outcome": "shared-retained", "epoch": "current",
+                   "witness": self.window, "force_scope": prepared}
+        self.assertTrue(force.verify_scope_retained(receipt, shell))
+        self.assertFalse(force.verify_scope_retained(receipt | {"epoch": "previous"}, shell))
+        self.members[11] = graphical_stop.Process(11, 10, 44, (1, 11), os.getuid(), self.group), self.members[11][1]
+        self.assertFalse(force.verify_scope_retained(receipt, shell))
+        self.send.assert_not_called()
+        self.open.assert_not_called()
+
     def test_new_scope_member_after_signal_prevents_success_without_targeting_it(self):
         def still_populated(done, seconds):
             (self.directory / "cgroup.procs").write_text("99\n")

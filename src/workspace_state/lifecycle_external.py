@@ -6,19 +6,27 @@ configured helper must prove its own resource ownership before stopping it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 import select
+import selectors
 import signal
 import subprocess
+import time
 
 from . import graphical_stop, lifecycle_force
 from .lifecycle_store import StateError, Workspace, external_window_ids
 
 TIMEOUT = 120
+RESULT_LIMIT = 4096
 
 
 class ExternalStopUncertain(StateError):
-    """The helper may have begun stopping its resource before the timeout."""
+    """The helper may have begun stopping its resource without proving release."""
+
+
+class ExternalStopBlocked(StateError):
+    """The owner explicitly refused shutdown before starting it."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +86,75 @@ def _stop_worker(process: subprocess.Popen) -> None:
         pass
 
 
+def _wait_result(process: subprocess.Popen) -> tuple[int, bytes, bool]:
+    """Drain both streams without retaining an unbounded diagnostic."""
+    deadline = time.monotonic() + TIMEOUT
+    result = bytearray()
+    truncated = False
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        selector.register(process.stderr, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, TIMEOUT)
+            for key, _ in selector.select(remaining):
+                data = os.read(key.fd, 16384)
+                if not data:
+                    selector.unregister(key.fileobj)
+                elif key.fileobj is process.stdout:
+                    available = RESULT_LIMIT - len(result)
+                    result.extend(data[:available])
+                    truncated |= len(data) > available
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, TIMEOUT)
+        return process.wait(timeout=remaining), bytes(result), truncated
+
+
+def _owner_result(result: int, stdout: bytes, truncated: bool) -> None:
+    """Recognize only versioned owner claims, never surface arbitrary output."""
+    if truncated:
+        raise ExternalStopUncertain("external stop helper result was oversized; its resource state is unverified")
+    lines = stdout.strip().splitlines()
+    if not any(line.lstrip().startswith(b"{") for line in lines):
+        return
+
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError
+        return value
+
+    try:
+        if len(lines) == 2:
+            started = json.loads(lines[0], object_pairs_hook=unique_object)
+            if started != {"version": 1, "outcome": "started"} or type(started["version"]) is not int:
+                raise ValueError
+            report = json.loads(lines[1], object_pairs_hook=unique_object)
+        else:
+            report = json.loads(stdout, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        report = None
+    if isinstance(report, dict) and type(report.get("version")) is int and report["version"] == 1:
+        if report == {"version": 1, "outcome": "verified"} and result == 0:
+            return
+        if result > 0 and report == {"version": 1, "outcome": "blocked", "reason": "busy"}:
+            raise ExternalStopBlocked("external application owner reports active user windows or work; shutdown was not started")
+        if result > 0 and report == {"version": 1, "outcome": "blocked", "reason": "verification-failed"}:
+            raise ExternalStopBlocked("external application owner could not verify safe shutdown; shutdown was not started")
+        if result > 0 and report == {"version": 1, "outcome": "uncertain", "reason": "shutdown-unverified"}:
+            raise ExternalStopUncertain("external application owner could not verify resource release")
+    raise ExternalStopUncertain("external stop helper returned an invalid or inconsistent result; its resource state is unverified")
+
+
+def _viewer_exited(descriptor: int, timeout: int) -> bool:
+    try:
+        return bool(select.select([descriptor], [], [], timeout)[0])
+    except OSError as error:
+        raise ExternalStopUncertain("external viewer exit could not be verified") from error
+
+
 def invoke(target: Target, workspace: Workspace, boot: str, epoch: str) -> None:
     """Run a private configured helper synchronously with a bounded lifetime."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("WSCTL_EXTERNAL_")}
@@ -89,7 +166,8 @@ def invoke(target: Target, workspace: Workspace, boot: str, epoch: str) -> None:
                 "WSCTL_EXTERNAL_APP_ID": target.alias,
                 "WSCTL_EXTERNAL_WORKSPACE_ID": workspace.id, "WSCTL_EXTERNAL_WORKSPACE_NAME": workspace.name,
                 "WSCTL_EXTERNAL_EXECUTABLE_DEVICE": str(target.process.executable[0]),
-                "WSCTL_EXTERNAL_EXECUTABLE_INODE": str(target.process.executable[1])})
+                "WSCTL_EXTERNAL_EXECUTABLE_INODE": str(target.process.executable[1]),
+                "WSCTL_EXTERNAL_RESULT_VERSION": "1"})
     try:
         descriptor = os.pidfd_open(target.process.pid)
     except OSError as error:
@@ -98,21 +176,35 @@ def invoke(target: Target, workspace: Workspace, boot: str, epoch: str) -> None:
         if graphical_stop.process(target.process.pid) != target.process:
             raise StateError("external viewer identity changed before helper invocation")
         try:
-            process = subprocess.Popen(target.argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+            process = subprocess.Popen(target.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=env, start_new_session=True)
         except OSError as error:
             raise StateError("external stop helper could not be started") from error
         try:
-            result = process.wait(timeout=TIMEOUT)
+            result, stdout, truncated = _wait_result(process)
         except subprocess.TimeoutExpired as error:
             _stop_worker(process)
             raise ExternalStopUncertain("external stop helper timed out; its resource state is unverified") from error
+        except (OSError, ValueError, RuntimeError) as error:
+            _stop_worker(process)
+            raise ExternalStopUncertain("external stop helper result could not be read; its resource state is unverified") from error
         except BaseException:
             _stop_worker(process)
             raise
+        finally:
+            process.stdout.close()
+            process.stderr.close()
+        try:
+            _owner_result(result, stdout, truncated)
+        except ExternalStopBlocked as error:
+            if _viewer_exited(descriptor, 0):
+                raise ExternalStopUncertain("external viewer exited despite a blocked owner result; its resource state is unverified") from error
+            raise
         if result:
+            if result < 0 or _viewer_exited(descriptor, 0):
+                raise ExternalStopUncertain(f"external stop helper exited {result}; its resource state is unverified")
             raise StateError(f"external stop helper exited {result}; verify the external application before retrying")
-        if not select.select([descriptor], [], [], 2)[0]:
-            raise StateError("external viewer process is still present after helper completion")
+        if not _viewer_exited(descriptor, 2):
+            raise ExternalStopUncertain("external viewer process is still present after helper completion")
     finally:
         os.close(descriptor)

@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+import uuid
 
 from workspace_state import lifecycle, workspace_switch
 from workspace_state.lifecycle_store import Application, Configuration, StateError, Store, Workspace, initial_state
@@ -337,7 +338,7 @@ class CompactLifecycleTests(TestCase):
                     self.assertEqual(self.session.restore_workspace.call_count,
                                      int(source == "parked" and target != "parked"))
 
-    def test_all_directed_pairs_of_five_compact_profiles(self):
+    def test_all_directed_pairs_of_six_compact_profiles(self):
         # Fictional workspaces exercise a shared base, shared service slots,
         # one- and two-workspace activities, and a minimal gaming-style profile.
         for index, name in enumerate(("Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota"), 3):
@@ -352,6 +353,7 @@ class CompactLifecycleTests(TestCase):
         self.config.profiles.clear()
         members = (("alpha", "beta", "eta", "theta"),
                    ("alpha", "gamma", "delta", "eta", "theta"),
+                   ("alpha", "beta", "gamma", "delta", "eta", "theta"),
                    ("alpha", "epsilon", "eta", "theta"),
                    ("alpha", "zeta", "eta", "theta"),
                    ("alpha", "iota"))
@@ -379,9 +381,10 @@ class CompactLifecycleTests(TestCase):
                         common = [key for key in original if original[key] != "parked" and desired[key] != "parked"]
                         retained = identities(common)
                         self.session.reset_mock()
-                        results = self.controller.profile(target)
+                        results = self.controller.profile(target, request_id=uuid.uuid4().hex)
                         self.assertTrue(all(item["state"] == "verified" for item in results.values()), results)
                         self.assertEqual(self.controller.list()["current_profile"], target)
+                        self.assertNotIn("progress", self.store.read_profile())
                         self.assertEqual(self.names(), [w.name for w in self.workspaces.values()
                                                        if desired[w.id] != "parked"])
                         self.assertEqual(identities(common), retained)

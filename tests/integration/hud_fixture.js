@@ -42,6 +42,7 @@ function manageSnapshot(instance) {
         open: manage.open, mapped: Boolean(manage.dialog.mapped), mode: menu._mode,
         loading: Boolean(menu._listPending), job: Boolean(menu._job), message: manage.message.text,
         progress: manage.progressLabel.text, progressMapped: Boolean(manage.progressLabel.mapped),
+        progressTrackMapped: Boolean(manage.track.mapped), progressFillScale: manage.fill.scale_x,
         apply: actorState(manage.applyButton), profileControls: manage.profileControls?.map(({id, button, current}) =>
             ({id, ...actorState(button), current: Boolean(current?.mapped), accessibleName: button.accessible_name})) ?? [],
         profileMembers: manage.profileMembers ? labels(manage.profileMembers) : [],

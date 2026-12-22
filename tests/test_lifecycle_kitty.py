@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,6 +153,32 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, "another pane"):
             kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
 
+    def test_managed_no_confirmation_close_requires_dedicated_service_and_safe_tree(self):
+        first = window()
+        pid = first["pid"]
+        process = self.proc / str(pid)
+        process.mkdir()
+        (process / "cmdline").write_bytes(b"kitty\0-o\0confirm_os_window_close=0\0")
+        ordinary = kitty.graphical_stop.Process(pid, 1, 42, (1, 2), os.getuid(), "/user/app-ordinary.scope")
+        dedicated = kitty.graphical_stop.Process(pid, 1, 42, (1, 2), os.getuid(),
+                            f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/"
+                            "wsctl-app-kitty-dashboard-0123abcd.service")
+        token = b"3" * 32
+        with patch.object(kitty.graphical_stop, "process", return_value=ordinary) as identity, \
+                patch.object(kitty, "_launch_environment", return_value=None) as environment, \
+                patch.object(kitty, "workspace_launch_matches", return_value=True) as launch:
+            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
+            identity.return_value = dedicated
+            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
+            environment.return_value = [b"WSCTL_WORKSPACE_LAUNCH=" + token]
+            launch.return_value = False
+            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
+            launch.return_value = True
+            self.assertTrue(kitty.managed_close(desktop(first), first, proc_root=self.proc))
+            child = self.nested_window()
+            with self.assertRaisesRegex(CommandError, "independent native window"):
+                kitty.managed_close(desktop(first, child), first, proc_root=self.proc)
+
 class RecipeTests(unittest.TestCase):
     def test_scope_requires_exact_executable_and_open_profile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -218,6 +245,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(result.native_window_id, 10)
         args = self.launch.call_args.args[0]
         self.assertEqual(args[args.index(str(KITTY)):], [str(KITTY), "--session", "none", "-o", "restore_session_after_logout=no",
+                                                       "-o", "confirm_os_window_close=0",
                                                        "--", str(DECK), "-p", SCOPE["profile"], "-g", SCOPE["group"]])
         self.assertEqual(self.place.call_args.args[0], 10)
         self.assertEqual(self.token.call_args.args[1], self.launch.call_args.kwargs["workspace_launch"])
@@ -276,6 +304,18 @@ class LifecycleKittyTests(unittest.TestCase):
                 session.close_workspace(entry, before_effect=self.before, record=self.record)
         self.close.assert_not_called()
         capture.assert_not_called()
+
+    def test_managed_dashboard_closes_natively_after_rechecking_guard(self):
+        entry = session.prepare_park("Alpha", "token")
+        self.close.side_effect = lambda *args, **kwargs: self.state.update(windows=[])
+        with patch.object(kitty, "managed_close", return_value=True) as owned, \
+                patch.object(session.lifecycle_force, "prepare_scope", side_effect=CommandError("protected Kitty")), \
+                patch.object(session.lifecycle_force, "force_close") as force:
+            session.close_workspace(entry, before_effect=self.before, record=self.record)
+        self.assertGreaterEqual(owned.call_count, 3)
+        self.close.assert_called_once()
+        force.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
 
     def test_restore_routes_to_dashboard_provider_and_reuses_exact_live_occurrence(self):
         snapshot = session.capture_workspace("Alpha")

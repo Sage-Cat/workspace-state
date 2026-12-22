@@ -271,6 +271,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
     browser_windows = switch._browser_windows(cli, {**entry, "snapshot": snapshot})
     approved = set(close_safe_apps) & set(entry.get("close_safe_apps", ()))
     receipts = receipts or {}
+    scope_receipts = dict(receipts)
     pending_scopes = []
     # Manual-only dashboards block the entire close sequence until their
     # original windows are absent. Avoid closing other windows first.
@@ -280,6 +281,8 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         if wid in windows and "dashboard" in saved:
             if not lifecycle_kitty.matches(windows[wid]):
                 raise CommandError("The saved Kitty dashboard identity changed; all windows were left open")
+            if lifecycle_kitty.managed_close(shell, windows[wid]):
+                continue
             scope = saved["dashboard"]
             detail = (f"Close the archived Kitty dashboard ({switch._text(scope['profile'])}/"
                       f"{switch._text(scope['group'])}, window {wid}) manually after detaching any active work; retry parking")
@@ -294,16 +297,21 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         force_fields = ({"method": prior["method"],
                          "viber_scope" if prior["method"] == "viber-sigkill" else "force_scope": prior_scope}
                         if prior_scope is not None else {})
+        if prior.get("scope_outcome") == "shared-retained" and prior["method"] == "scope-close":
+            force_fields["scope_outcome"] = "shared-retained"
 
         def verified(epoch: str) -> None:
+            witness = {"id": wid, **entry["originals"][str(wid)]}
             if force_fields:
-                pending_scopes.append((key, epoch, force_fields.copy()))
+                pending_scopes.append((key, epoch, force_fields.copy(), witness))
             else:
-                record(key, _receipt("close", "verified", epoch))
+                record(key, _receipt("close", "verified", epoch, witness=witness))
 
         if wid not in windows:
             verified(shell["enable_epoch"])
             continue
+        if force_fields and force_fields["method"] != "scope-close":
+            raise CommandError("An earlier application escalation is unresolved; do not signal its scope again")
 
         _verify_safe_apps(snapshot, shell, slot, approved)
         # An interrupted close may have left this exact token in Chrome.
@@ -325,7 +333,7 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             verified(shell["enable_epoch"])
             continue
         witness = _window_witness(candidates[wid])
-        if saved_key[0] == "kitty-dashboard":
+        if saved_key[0] == "kitty-dashboard" and not lifecycle_kitty.managed_close(shell, candidates[wid]):
             # We know the exact dashboard recipe but cannot prove the lossless
             # close of every Kitty pane using the available native interface.
             # Keep the prepared archive; re-observation after manual closure
@@ -344,13 +352,16 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
         if not force_fields:
             try:
                 prepared = lifecycle_force.prepare_scope(witness, inventory=inventory)
+                lifecycle_force.check_scope_history(prepared, scope_receipts)
             except (CommandError, OSError, ValueError):
                 # A shared or otherwise unverified scope can still close a
                 # specific native window normally.
                 pass
             else:
                 force_fields.update(method="scope-close", force_scope=prepared)
-        record(key, _receipt("close", "requested", entry["epoch"], witness=witness, **force_fields))
+        requested = _receipt("close", "requested", entry["epoch"], witness=witness, **force_fields)
+        record(key, requested)
+        scope_receipts[key] = requested
         try:
             if wid in browser_windows:
                 # Chrome verifies content in its native API immediately before
@@ -370,6 +381,14 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             if wid in candidates:
                 _verify_safe_apps(snapshot, shell, slot, approved)
                 before_effect()
+                if saved_key[0] == "kitty-dashboard":
+                    shell, slot, candidates = _remaining(entry, slot_index=slot_index)
+                    if wid not in candidates:
+                        verified(shell["enable_epoch"])
+                        continue
+                    _verify_safe_apps(snapshot, shell, slot, approved)
+                    if not lifecycle_kitty.managed_close(shell, candidates[wid]):
+                        raise CommandError("Managed Kitty dashboard ownership changed before close")
                 desktop.close_window(wid, workspace=slot["index"], name=slot["name"],
                                      pid=candidates[wid]["pid"], epoch=entry["epoch"],
                                      **({"allow_x11": True} if switch._x11(candidates[wid]) else {}))
@@ -383,19 +402,25 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
                 if time.monotonic() >= deadline:
                     if escalated:
                         raise CommandError("An archived window is still open; resolve its save prompt")
+                    if not force_fields:
+                        raise CommandError("Native close did not finish; no exclusive pre-close scope to escalate")
+                    prepared_scope = lifecycle_force.receipt_scope({"action": "close", **force_fields})
+                    lifecycle_force.check_scope_history(prepared_scope, scope_receipts, members=False)
 
                     def record_scope(scope: dict) -> None:
+                        lifecycle_force.check_scope_history(scope, scope_receipts)
                         previous_scope = lifecycle_force.receipt_scope({"action": "close", **force_fields})
                         if previous_scope and any(previous_scope.get(field) != scope.get(field) for field in ("group", "boot_id")):
                             lifecycle_force.require_empty(previous_scope)
                         force_fields.clear()
                         force_fields.update(method="scope-sigkill", force_scope=scope)
-                        record(key, _receipt("close", "requested", entry["epoch"], witness=witness,
-                                             **force_fields))
+                        requested = _receipt("close", "requested", entry["epoch"], witness=witness, **force_fields)
+                        record(key, requested)
+                        scope_receipts[key] = requested
 
                     lifecycle_force.force_close(witness, inventory=inventory, before_effect=before_effect,
                                                 record_scope=record_scope,
-                                                prepared_scope=lifecycle_force.receipt_scope({"action": "close", **force_fields}))
+                                                prepared_scope=prepared_scope)
                     escalated = True
                     deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
                 time.sleep(.1)
@@ -413,14 +438,35 @@ def close_workspace(entry: dict, *, before_effect: Callable[[], None], record: R
             raise
     if _remaining(entry, slot_index=slot_index)[2]:
         raise CommandError("Workspace still contains windows")
-    for key, epoch, fields in pending_scopes:
-        lifecycle_force.require_empty(lifecycle_force.receipt_scope({"action": "close", **fields}))
-        record(key, _receipt("close", "verified", epoch, **fields))
+    for key, epoch, fields, witness in pending_scopes:
+        scope = lifecycle_force.receipt_scope({"action": "close", **fields})
+        try:
+            lifecycle_force.require_empty(scope)
+            fields.pop("scope_outcome", None)
+        except CommandError:
+            shell, _, _ = _remaining(entry, slot_index=slot_index)
+            earlier_escalation = any(
+                prior.get("method") in {"scope-sigkill", "viber-sigkill"}
+                and (previous := lifecycle_force.receipt_scope(prior)) is not None
+                and all(previous[field] == scope[field] for field in ("boot_id", "group"))
+                for prior in scope_receipts.values()
+            )
+            if (fields["method"] != "scope-close" or epoch != shell["enable_epoch"]
+                    or entry.get("boot_id") != operations.boot_id()
+                    or earlier_escalation
+                    or not lifecycle_force.shared_scope_retained(witness, scope, shell)):
+                raise
+            fields["scope_outcome"] = "shared-retained"
+        verified_scope = _receipt("close", "verified", epoch, witness=witness, **fields)
+        record(key, verified_scope)
+        scope_receipts[key] = verified_scope
 
 
 def _verify_force_replay(name: str, receipt: dict, shell: dict) -> None:
     scope = lifecycle_force.receipt_scope(receipt)
     if scope is None:
+        return
+    if lifecycle_force.verify_scope_retained(receipt, shell):
         return
     witness = receipt.get("witness")
     # A user explicitly returning to the still-live original can retain it.
@@ -673,7 +719,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                       epoch: str | None = None, original_boot_id: str | None = None,
                       receipts: dict | None = None, trusted_tmux: dict | None = None,
                       external_app_ids: tuple[str, ...] = (),
-                      before_effect: Callable[[], None], record: Record) -> None:
+                      before_effect: Callable[[], None], record: Record,
+                      progress: Callable[[str], None] | None = None) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
     Never launch again after an uncertain attempt in the same or an unknown
@@ -846,6 +893,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     record(item_id, _receipt("restore", "not_started", restored_epoch, detail=str(error), **close_proof))
                 raise
             try:
+                if progress is not None:
+                    progress("restoring-applications")
                 with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
                     if chrome_resume_id is not None:
                         evidence = _resume_chrome_item(snapshot, item, key, token, target,
@@ -856,6 +905,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                                                  resume_only=editor_resume, previous_handoff=previous_handoff)
                 if not _verified(evidence):
                     raise ProviderRestoreError("Provider did not verify identity, content and placement", evidence)
+                if progress is not None:
+                    progress("placing-windows")
                 shell, live, items = observe()
                 slot = switch._slot(shell, name)
                 if shell["enable_epoch"] != restored_epoch:
@@ -890,6 +941,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     failure["evidence"] = [result.to_dict() for result in error.results]
                 record(item_id, failure)
                 raise
+        if progress is not None and evidence is None:
+            progress("placing-windows")
         _verify_item(snapshot, live, shell, item, key, target, current)
         wid = current["_native_id"]
         claimed.add(wid)

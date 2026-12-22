@@ -106,6 +106,48 @@ class LifecycleSessionTests(unittest.TestCase):
             self.park()
         self.close.assert_not_called()
 
+    def test_live_scope_close_cannot_replay_group_with_prior_escalation(self):
+        self.window(11, pid=1200)
+        self.window(12, pid=1200)
+        entry = session.prepare_park("Alpha", "token")
+        self.close_live(12)
+        scope = force_scope(f"/user.slice/user@{os.getuid()}.service/app.slice/app-nemo-aaa.scope")
+        receipts = {}
+        for item, wid, method in (("window-1", 11, "scope-close"), ("window-2", 12, "scope-sigkill")):
+            receipts[item] = {"action": "close", "state": "requested",
+                              "epoch": entry["epoch"], "boot_id": entry["boot_id"],
+                              "method": method, "force_scope": scope,
+                              "witness": {"id": wid, "pid": 1200, "workspace": 0}}
+        self.close.side_effect = CommandError("GNOME refused")
+        with patch.object(session.time, "monotonic", side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]), \
+                patch.object(session.lifecycle_force, "force_close") as escalation:
+            # The regular provider reports the refusal; the forced recovery
+            # path must still see and preserve both group proofs.
+            with self.assertRaisesRegex(CommandError, "GNOME refused"):
+                session.close_workspace(entry, before_effect=self.before, record=self.record, receipts=receipts)
+            escalation.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["method"], "scope-close")
+        self.assertEqual(receipts["window-2"]["method"], "scope-sigkill")
+
+    def test_regular_close_timeout_checks_prior_group_escalation(self):
+        self.window(11, pid=1200)
+        self.window(12, pid=1200)
+        entry = session.prepare_park("Alpha", "token")
+        self.close_live(12)
+        scope = force_scope(f"/user.slice/user@{os.getuid()}.service/app.slice/app-nemo-aaa.scope")
+        receipts = {}
+        for item, wid, method in (("window-1", 11, "scope-close"), ("window-2", 12, "scope-sigkill")):
+            receipts[item] = {"action": "close", "state": "requested",
+                              "epoch": entry["epoch"], "boot_id": entry["boot_id"],
+                              "method": method, "force_scope": scope,
+                              "witness": {"id": wid, "pid": 1200, "workspace": 0}}
+        self.close.side_effect = lambda *args, **kwargs: None
+        with patch.object(session.time, "monotonic", side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]), \
+                patch.object(session.lifecycle_force, "force_close") as escalation:
+            with self.assertRaisesRegex(CommandError, "cannot be reauthorized"):
+                session.close_workspace(entry, before_effect=self.before, record=self.record, receipts=receipts)
+            escalation.assert_not_called()
+
     def test_known_window_without_recipe_is_refused(self):
         self.state["windows"].append(native(11))
         with self.assertRaisesRegex(CommandError, "archive it"):
@@ -724,7 +766,7 @@ class LifecycleSessionTests(unittest.TestCase):
         self.window(11)
         entry = self.park()
         self.state["enable_epoch"] = "new"
-        proof = copy.deepcopy(self.receipts["window-1"])
+        proof = {key: self.receipts["window-1"][key] for key in ("action", "state", "epoch", "boot_id")}
         kwargs = {"originals": entry["originals"], "epoch": entry["epoch"], "original_boot_id": entry["boot_id"]}
 
         def guard():
@@ -906,10 +948,11 @@ class LifecycleSessionTests(unittest.TestCase):
         entry = session.prepare_park("Alpha", "token", close_safe_apps=["viber"])
         self.close.side_effect = lambda *args, **kwargs: None
         with patch.object(session.time, "monotonic", side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]), \
-                patch.object(session.lifecycle_force, "force_close", side_effect=CommandError("unverified application scope")):
-            with self.assertRaisesRegex(CommandError, "unverified application scope"):
+                patch.object(session.lifecycle_force, "force_close") as escalation:
+            with self.assertRaisesRegex(CommandError, "no exclusive pre-close scope"):
                 session.close_workspace(entry, before_effect=self.before, record=self.record,
                                         close_safe_apps=["viber"])
+            escalation.assert_not_called()
         self.assertEqual(self.receipts["window-1"]["state"], "failed")
         self.assertEqual(switch._native_ids(entry["snapshot"]), [12])
         self.assertEqual([window["id"] for window in self.state["windows"]], [12])
@@ -991,6 +1034,7 @@ class LifecycleSessionTests(unittest.TestCase):
             self.close_live(witness["id"])
 
         with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1, 10]))), \
+                patch.object(session.lifecycle_force, "prepare_scope", return_value=scope), \
                 patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
                 patch.object(session.lifecycle_force, "require_empty"):
             state = controller.set("alpha", "parked")
@@ -1016,6 +1060,7 @@ class LifecycleSessionTests(unittest.TestCase):
             raise CommandError("Viber scope did not become empty after escalation")
 
         with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1]))), \
+                patch.object(session.lifecycle_force, "prepare_scope", return_value=scope), \
                 patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
                 patch.object(session.lifecycle_force, "_CGROUP_ROOT", root):
             with self.assertRaisesRegex(CommandError, "still populated"):
@@ -1050,6 +1095,7 @@ class LifecycleSessionTests(unittest.TestCase):
             self.close_live(witness["id"])
 
         with patch.object(session, "time", Mock(monotonic=Mock(side_effect=[0, switch.CLOSE_WAIT_SECONDS + 1, 10]))), \
+                patch.object(session.lifecycle_force, "prepare_scope", return_value=scope), \
                 patch.object(session.lifecycle_force, "force_close", side_effect=force) as escalation, \
                 patch.object(session.lifecycle_force, "require_empty"):
             parked = controller.set("alpha", "parked")

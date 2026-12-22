@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+import copy
 from collections.abc import Callable
 
 from . import desktop, lifecycle_force, lifecycle_kitty, operations, workspace_switch as switch
@@ -111,6 +112,79 @@ def _descends_from(native: dict[int, dict], wid: int, root: int) -> bool:
     return False
 
 
+def recovery_receipts(entry: dict, receipts: dict, snapshot: dict) -> tuple[dict, dict]:
+    """Reconcile an interrupted forced park without closing or launching anything.
+
+    Native absence and resource release are separate evidence. Only a complete
+    same-session recipe with exact original witnesses can authorize reopening.
+    """
+    from . import lifecycle_session, storage
+
+    if not entry.get("forced"):
+        raise CommandError("Recovery requires an interrupted forced parking journal")
+    saved = lifecycle_session._identify(copy.deepcopy(snapshot))
+    storage.validate(saved)
+    records = {item["_native_id"]: item["_lifecycle_id"] for item in switch._records(saved)}
+    if any(wid <= 0 for wid in records):
+        raise CommandError("Interrupted parking has no exact native recipe")
+    shell, _, windows = _remaining(entry, receipts)
+    if entry["boot_id"] != _boot() or entry["epoch"] != shell["enable_epoch"]:
+        raise CommandError("Interrupted parking recovery requires the original compositor session")
+    native = switch._everything(shell)
+    originals = copy.deepcopy(entry["originals"])
+    matching = {}
+    normalized = {}
+    for key, receipt in receipts.items():
+        if receipt.get("action") != "close":
+            normalized[key] = copy.deepcopy(receipt)
+            continue
+        if receipt.get("boot_id") != entry["boot_id"] or receipt.get("epoch") != entry["epoch"]:
+            raise CommandError("An interrupted close receipt belongs to another session")
+        witness = receipt.get("witness")
+        if witness is None:
+            wid = next((wid for wid, item_id in records.items() if item_id == key), None)
+            if wid is None or str(wid) not in originals:
+                raise CommandError("Interrupted close receipt has no exact native witness")
+            witness = {"id": wid, **originals[str(wid)]}
+        wid = witness.get("id")
+        if wid not in records or type(witness.get("pid")) is not int or witness["pid"] <= 0:
+            raise CommandError("Interrupted close receipt does not match an archived window")
+        if key not in {records[wid], f"forced-window-{wid}"} or wid in matching:
+            raise CommandError("Interrupted close receipts are ambiguous")
+        original = {field: witness[field] for field in ("pid", "workspace")}
+        if str(wid) in originals and originals[str(wid)]["pid"] != original["pid"]:
+            raise CommandError("Interrupted close witness identity changed")
+        originals.setdefault(str(wid), original)
+        matching[wid] = {**copy.deepcopy(receipt), "witness": witness}
+    if set(originals) != set(map(str, records)) or set(windows) - records.keys():
+        raise CommandError("Interrupted parking recipe does not cover the complete original workspace")
+    for wid, item_id in records.items():
+        original = originals[str(wid)]
+        if wid in native and (wid not in windows or native[wid]["pid"] != original["pid"]):
+            raise CommandError("An original window moved or changed identity")
+        receipt = matching.get(wid)
+        scope = lifecycle_force.receipt_scope(receipt) if receipt else None
+        if scope is not None and receipt["method"] != "scope-close":
+            lifecycle_force.require_empty(scope)
+            if wid in native:
+                raise CommandError("An earlier escalation cannot be verified against the live original")
+        if wid in native:
+            # An unchanged surviving window is adopted by the scoped provider.
+            continue
+        if not receipt:
+            raise CommandError("A missing original has no interrupted close receipt")
+        if scope is not None and receipt["method"] == "scope-close":
+            try:
+                lifecycle_force.require_empty(scope)
+                receipt.pop("scope_outcome", None)
+            except CommandError:
+                if not lifecycle_force.shared_scope_retained(receipt["witness"], scope, shell):
+                    raise
+                receipt["scope_outcome"] = "shared-retained"
+        normalized[item_id] = {**receipt, "state": "verified"}
+    return originals, normalized
+
+
 def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[str, dict], None],
           receipts: dict | None = None) -> None:
     """Request normal closes, then escalate only verified exclusive applications.
@@ -141,7 +215,10 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         if scope is None:
             return {}
         field = "viber_scope" if prior["method"] == "viber-sigkill" else "force_scope"
-        return {"method": prior["method"], field: scope}
+        fields = {"method": prior["method"], field: scope}
+        if prior.get("scope_outcome") == "shared-retained" and prior["method"] == "scope-close":
+            fields["scope_outcome"] = "shared-retained"
+        return fields
 
     def scope_for(fields: dict) -> dict | None:
         return fields.get("force_scope", fields.get("viber_scope"))
@@ -152,7 +229,15 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
                     f"forced-window-{wid}")
 
     def escalate(key: str, witness: dict, fields: dict) -> None:
+        prepared = scope_for(fields)
+        if prepared is None:
+            raise CommandError("No exclusive pre-close scope to escalate")
+        # Check every receipt in this group, including when this window
+        # already has a prepared scope from an interrupted operation.
+        lifecycle_force.check_scope_history(prepared, journal, members=False)
+
         def record_scope(scope: dict) -> None:
+            lifecycle_force.check_scope_history(scope, journal)
             prior_scope = scope_for(fields)
             if prior_scope and (prior_scope.get("group"), prior_scope.get("boot_id")) != (scope.get("group"), scope.get("boot_id")):
                 lifecycle_force.require_empty(prior_scope)
@@ -176,6 +261,10 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         key = key_for(wid)
         fields = fields_for(journal.get(key, {}))
         try:
+            if fields and fields["method"] != "scope-close":
+                raise CommandError("An earlier application escalation is unresolved; do not signal its scope again")
+            # Preserve an earlier shared-retained outcome during any retry.
+            # Only an observed empty scope can retire that fence.
             if lifecycle_kitty.matches(window):
                 live_shell, _, live_windows = current()
                 live = live_windows.get(wid)
@@ -184,6 +273,7 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             if not fields:
                 try:
                     scope = lifecycle_force.prepare_scope(witness, inventory=inventory)
+                    lifecycle_force.check_scope_history(scope, journal)
                 except (OSError, RuntimeError, ValueError):
                     scope = None  # A shared/unknown process can still close one native Wayland window.
                 if scope is not None:
@@ -204,19 +294,27 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             if x11 and any(other.get("pid") == live["pid"] and other["id"] not in windows
                            for other in all_windows.values()):
                 raise CommandError("An X11 window shares its client with another workspace")
+            refusal = None
             try:
                 desktop.close_window(wid, workspace=slot_index, name=entry["name"], pid=witness["pid"],
                                      epoch=entry["epoch"], allow_x11=x11, allow_transient=True)
-            except CommandError:
+            except CommandError as error:
                 # A save dialog or a non-closable window can make GNOME refuse
                 # the native request. Recheck the journal before escalation.
+                refusal = str(error)
                 current()
             else:
                 deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
                 while wid in current()[2] and time.monotonic() < deadline:
                     time.sleep(.1)
             if wid in current()[2]:
-                escalate(key, witness, fields)
+                if not fields:
+                    raise CommandError(
+                        f"{refusal or 'Native close did not finish'}; no exclusive pre-close scope to escalate")
+                try:
+                    escalate(key, witness, fields)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise CommandError(f"{refusal or 'Native close did not finish'}; {error}") from error
                 deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
                 while wid in current()[2] and time.monotonic() < deadline:
                     time.sleep(.1)
@@ -272,6 +370,17 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             if fields["method"] != "scope-close" or not isinstance(witness, dict):
                 raise
             try:
+                live_shell, _, _ = current()
+                if (live_shell["enable_epoch"] == entry["epoch"] and _boot() == entry["boot_id"]
+                        and lifecycle_force.shared_scope_retained(witness, scope_for(fields), live_shell)):
+                    for member_key, member_witness, member_fields in group:
+                        if isinstance(member_witness, dict):
+                            write(member_key, "verified", member_witness,
+                                  {**member_fields, "scope_outcome": "shared-retained"})
+                    continue
+                if any(member_fields.get("scope_outcome") == "shared-retained"
+                       for _, _, member_fields in group):
+                    raise CommandError("Earlier retained shared scope cannot be escalated automatically")
                 escalate(key, witness, fields)
                 lifecycle_force.require_empty(scope_for(fields))
             except (OSError, RuntimeError, ValueError) as error:
@@ -279,6 +388,7 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
                 raise
         for member_key, member_witness, member_fields in group:
             if isinstance(member_witness, dict):
+                member_fields.pop("scope_outcome", None)
                 write(member_key, "verified", member_witness, member_fields)
     shell, _, windows = current()
     if windows:

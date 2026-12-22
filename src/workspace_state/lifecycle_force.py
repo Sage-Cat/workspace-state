@@ -94,6 +94,50 @@ def require_empty(scope: dict) -> None:
         raise CommandError("Application scope is still populated or unverified; finish closing it before retrying")
 
 
+def shared_scope_retained(window: dict, scope: dict, shell: dict) -> bool:
+    """Prove that an absent original's scope still serves a live native window.
+
+    Retention is a resource outcome, not authority to signal any member. A
+    positively identified surviving process from the prepared scope must own
+    another window. Unknown or recycled identities cannot prove retention.
+    """
+    if scope.get("boot_id") != operations.boot_id() or not _valid_members(scope):
+        return False
+    all_windows = _all_windows(shell)
+    if _original_present(all_windows, window):
+        return False
+    known_pids = {str(other["pid"]) for other in all_windows}.intersection(scope["members"])
+    if not known_pids:
+        return False
+    directory = _scope_directory(scope["group"])
+    if not _CGROUP_ROOT.is_dir() or _empty(directory):
+        return False
+    members = _members(directory, scope["group"])
+    proof = _member_proof(members)
+    return any(pid in proof and scope["members"][pid] == proof[pid] for pid in known_pids)
+
+
+def verify_scope_retained(receipt: dict, shell: dict) -> bool:
+    if (receipt.get("method") != "scope-close" or receipt.get("state") != "verified"
+            or receipt.get("scope_outcome") != "shared-retained"
+            or receipt.get("epoch") != shell.get("enable_epoch")
+            or not isinstance(receipt.get("witness"), dict)):
+        return False
+    return shared_scope_retained(receipt["witness"], receipt_scope(receipt), shell)
+
+
+def check_scope_history(scope: dict, receipts: dict, *, members: bool = True) -> None:
+    """A later window in the same group cannot expand earlier signal authority."""
+    for receipt in receipts.values():
+        previous = receipt_scope(receipt)
+        if previous is None or any(previous[key] != scope[key] for key in ("group", "boot_id")):
+            continue
+        if (receipt["method"] != "scope-close" or receipt.get("scope_outcome") == "shared-retained"
+                or members and any(previous["members"].get(pid) != identity
+                                   for pid, identity in scope["members"].items())):
+            raise CommandError("Application scope cannot be reauthorized after an earlier close request")
+
+
 def _member(pid: int) -> tuple[graphical_stop.Process, str]:
     """Prove a same-user process has an exact executable and start identity."""
     identity = graphical_stop.process(pid)
@@ -215,12 +259,14 @@ def force_close(window: dict, *, inventory: Callable[[], dict], before_effect: C
         proof, members = _inspect_live(window, all_windows)
         if prepared_scope is not None:
             if any(prepared_scope.get(key) != proof[key] for key in ("group", "boot_id")):
-                require_empty(prepared_scope)
+                raise CommandError("Application scope changed after the native close request")
             elif "members" in prepared_scope:
                 owner_pid = str(window["pid"])
                 if (not _valid_members(prepared_scope)
                         or prepared_scope["members"].get(owner_pid) != proof["members"].get(owner_pid)):
                     raise CommandError("Application scope owner identity changed after the native close request")
+                if any(prepared_scope["members"].get(pid) != value for pid, value in proof["members"].items()):
+                    raise CommandError("Application scope contains an unverified process after its native close request")
     else:
         if not isinstance(prepared_scope, dict):
             raise CommandError("Absent application window has no previously verified scope")

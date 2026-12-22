@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 import time
+import uuid
 
 
 def wait_gate(runtime: Path, name: str) -> bool:
@@ -21,6 +24,14 @@ def wait_gate(runtime: Path, name: str) -> bool:
             return False
         time.sleep(0.05)
     return True
+
+
+def publish(path: Path, value: dict) -> None:
+    """A private atomic replacement models the backend's actual receipt."""
+    fd, filename = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream)
+    os.replace(filename, path)
 
 
 def main() -> int:
@@ -50,21 +61,40 @@ def main() -> int:
         # A lifecycle failure must not silently expose these legacy controls.
         print(json.dumps({"workspaces": [{"name": "Wrong fallback", "state": "on"}], "busy": False}))
         return 0
-    if argv == ["lifecycle", "profile", "gaming"]:
-        if not wait_gate(runtime, "profile-release"):
+    if argv[:3] == ["lifecycle", "profile", "gaming"] and len(argv) == 5:
+        if argv[3] != "--request-id" or not re.fullmatch(r"[a-f0-9]{32}", argv[4]):
+            print("Missing or invalid profile progress request ID", file=sys.stderr)
             return 2
         targets = {"alpha": "parked", "bravo": "background", "charlie": "active"}
+        plan = {"version": 1, "id": "gaming", "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
+        receipt = root / "data/workspace-state/lifecycle/profile.json"
+        began = time.monotonic()
+        plan["progress"] = {"version": 1, "request_id": argv[4], "workspace": "alpha", "phase": "checkpoint",
+                            "completed": 0, "total": len(targets), "current": None, "count": None,
+                            "elapsed_seconds": 0}
+        publish(receipt, plan)
+        if not wait_gate(runtime, "profile-next"):
+            return 2
+        plan["outcomes"]["alpha"] = {"state": "verified", "desired": "parked"}
+        plan["progress"].update(workspace="charlie", phase="restoring-applications", completed=1,
+                                current=1, count=3, elapsed_seconds=int(time.monotonic() - began))
+        publish(receipt, plan)
+        if not wait_gate(runtime, "profile-release"):
+            return 2
         for row in state["workspaces"]:
             target = targets[row["id"]]
             row.update(desired=target, observed=target, phase="idle", detail="", runtime=[], windows=0)
         state["current_profile"] = "gaming"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state))
-        os.replace(temporary, path)
+        publish(path, state)
+        plan.pop("progress")
+        plan["outcomes"] = {id_: {"state": "verified", "desired": target} for id_, target in targets.items()}
+        publish(receipt, plan)
         (runtime / "profile-completed").touch()
         print(json.dumps({id_: {"state": "verified", "desired": target} for id_, target in targets.items()}))
         return 0
     if argv == ["lifecycle", "profile", "professional"]:
+        if not wait_gate(runtime, "professional-release"):
+            return 2
         print(json.dumps({id_: {"state": "failed", "desired": target, "detail": "Synthetic profile failure"}
                           for id_, target in {"alpha": "active", "bravo": "parked", "charlie": "parked"}.items()}))
         return 3
@@ -74,6 +104,9 @@ def main() -> int:
         row = next(row for row in state["workspaces"] if row["id"] == "alpha")
         row.update(desired="active", observed="partial", phase="opening", detail="Synthetic partial restoration")
         state["current_profile"] = None
+        # Model a backend with no optional progress capability after the
+        # initial detailed-profile test, preserving the older CLI contract.
+        state.pop("profile_progress", None)
         path.write_text(json.dumps(state))
         print("Synthetic partial restoration", file=sys.stderr)
         return 3

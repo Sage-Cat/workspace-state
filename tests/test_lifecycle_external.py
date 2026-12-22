@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -182,9 +183,10 @@ class ExternalLifecycleTests(TestCase):
             self.external["workspace"] = 1
 
         with patch.object(lifecycle_external, "invoke", side_effect=move) as invoke:
-            with self.assertRaisesRegex(StateError, "did not remove the exact native window"):
+            with self.assertRaisesRegex(lifecycle_external.ExternalStopUncertain, "native result is unverified"):
                 self.controller.set("alpha", "parked")
-            with self.assertRaisesRegex(StateError, "underlying resource state is unverified"):
+            self.assertEqual(self.store.read(self.alpha)["external_stop_receipts"][EXTERNAL[0]]["state"], "requested")
+            with self.assertRaisesRegex(StateError, "unresolved in this boot"):
                 self.controller.set("alpha", "parked")
             invoke.assert_called_once()
             self.close.assert_not_called()
@@ -213,6 +215,24 @@ class ExternalLifecycleTests(TestCase):
             with self.assertRaisesRegex(StateError, "unresolved in this boot"):
                 self.controller.set("alpha", "parked")
             invoke.assert_called_once()
+
+    def test_blocked_owner_result_keeps_workspace_and_exact_retry_witness(self):
+        self.configure_helper()
+        before = self.initialize()
+        owner_error = lifecycle_external.ExternalStopBlocked("shutdown was not started")
+        with patch.object(lifecycle_external, "invoke", side_effect=owner_error) as invoke:
+            with self.assertRaises(lifecycle_external.ExternalStopBlocked):
+                self.controller.set("alpha", "parked")
+            after = self.store.read(self.alpha)
+            self.assertEqual((after["desired"], after["observed"], after["phase"]),
+                             (before["desired"], before["observed"], before["phase"]))
+            self.assertEqual(after["external_stop_receipts"][EXTERNAL[0]]["state"], "failed")
+            self.assertIn(self.managed, self.state["windows"])
+            self.assertIn(self.external, self.state["windows"])
+            with self.assertRaises(lifecycle_external.ExternalStopBlocked):
+                self.controller.set("alpha", "parked")
+            self.assertEqual(invoke.call_count, 2)
+            self.close.assert_not_called()
 
     def test_already_parked_unexpected_viewer_never_invokes_helper_on_login_or_explicit_retry(self):
         self.configure_helper()
@@ -343,6 +363,7 @@ class ExternalHelperTests(TestCase):
         self.close = self.enterContext(patch.object(lifecycle_external.os, "close"))
         self.identity_probe = self.enterContext(patch.object(graphical_stop, "process", return_value=self.identity))
         self.launch = self.enterContext(patch.object(lifecycle_external.subprocess, "Popen", return_value=self.worker))
+        self.wait_result = self.enterContext(patch.object(lifecycle_external, "_wait_result", return_value=(0, b"", False)))
         self.select = self.enterContext(patch.object(lifecycle_external.select, "select", return_value=([99], [], [])))
         self.kill = self.enterContext(patch.object(lifecycle_external.os, "killpg"))
 
@@ -355,19 +376,24 @@ class ExternalHelperTests(TestCase):
         kwargs = self.launch.call_args.kwargs
         self.assertTrue(kwargs["start_new_session"])
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+        self.assertEqual(kwargs["stderr"], subprocess.PIPE)
         self.assertEqual({key: value for key, value in kwargs["env"].items() if key.startswith("WSCTL_EXTERNAL_")}, {
             "WSCTL_EXTERNAL_WINDOW_ID": "21", "WSCTL_EXTERNAL_WINDOW_PID": "4321", "WSCTL_EXTERNAL_START_TICKS": "5678",
             "WSCTL_EXTERNAL_EXECUTABLE_DEVICE": "10", "WSCTL_EXTERNAL_EXECUTABLE_INODE": "42", "WSCTL_EXTERNAL_CGROUP": "/fixture/scope",
             "WSCTL_EXTERNAL_BOOT_ID": "fixture-boot", "WSCTL_EXTERNAL_EPOCH": "epoch", "WSCTL_EXTERNAL_APP_ID": "fixture.viewer",
             "WSCTL_EXTERNAL_WORKSPACE_ID": "research", "WSCTL_EXTERNAL_WORKSPACE_NAME": "Research",
+            "WSCTL_EXTERNAL_RESULT_VERSION": "1",
         })
-        self.worker.wait.assert_called_once_with(timeout=lifecycle_external.TIMEOUT)
+        self.wait_result.assert_called_once_with(self.worker)
+        self.worker.stdout.close.assert_called_once()
+        self.worker.stderr.close.assert_called_once()
         self.select.assert_called_once_with([99], [], [], 2)
         self.close.assert_called_once_with(99)
         self.kill.assert_not_called()
 
     def test_helper_timeout_terminates_only_its_worker_group_and_remains_uncertain(self):
-        self.worker.wait.side_effect = [subprocess.TimeoutExpired("fixture", lifecycle_external.TIMEOUT), 0]
+        self.wait_result.side_effect = subprocess.TimeoutExpired("fixture", lifecycle_external.TIMEOUT)
         with self.assertRaises(lifecycle_external.ExternalStopUncertain):
             lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
         self.kill.assert_called_once_with(9012, signal.SIGKILL)
@@ -383,3 +409,78 @@ class ExternalHelperTests(TestCase):
         self.select.return_value = ([], [], [])
         with self.assertRaisesRegex(StateError, "viewer process is still present"):
             lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+
+    def test_legacy_nonzero_allows_only_exact_live_viewer_to_be_retried(self):
+        self.wait_result.return_value = (1, b"private legacy output", False)
+        self.select.return_value = ([], [], [])
+        with self.assertRaisesRegex(StateError, "exited 1; verify") as caught:
+            lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+        self.assertNotIsInstance(caught.exception, lifecycle_external.ExternalStopUncertain)
+        self.assertNotIn("private", str(caught.exception))
+        self.select.return_value = ([99], [], [])
+        with self.assertRaises(lifecycle_external.ExternalStopUncertain):
+            lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+
+    def test_typed_blocked_reports_safe_reason_and_requires_live_viewer(self):
+        self.select.return_value = ([], [], [])
+        for reason in ("busy", "verification-failed"):
+            with self.subTest(reason=reason):
+                payload = ('{"version":1,"outcome":"blocked","reason":"' + reason + '"}').encode()
+                self.wait_result.return_value = (1, payload, False)
+                with self.assertRaisesRegex(lifecycle_external.ExternalStopBlocked, "shutdown was not started"):
+                    lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+        self.select.return_value = ([99], [], [])
+        with self.assertRaises(lifecycle_external.ExternalStopUncertain):
+            lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+
+    def test_invalid_inconsistent_or_uncertain_owner_result_is_never_verified(self):
+        for result, payload, truncated in (
+            (0, b'{"version":1,"outcome":"blocked","reason":"busy"}', False),
+            (1, b'{"version":1,"outcome":"verified"}', False),
+            (1, b'{"version":1,"outcome":"uncertain","reason":"shutdown-unverified"}', False),
+            (1, b'{"version":1,"outcome":"started"}\n', False),
+            (1, b'helper startup\n{"version":1,"outcome":"started"}\n', False),
+            (0, b'{"version":1,"outcome":"started"}\ninvalid', False),
+            (1, b'{"version":2,"outcome":"blocked","reason":"busy"}', False),
+            (1, b'{"version":1,"outcome":"uncertain","outcome":"blocked","reason":"busy"}', False),
+            (1, b'{"version":1,"outcome":"blocked","reason":"secret"}', False),
+            (1, b'{"private":"data"', False),
+            (0, b'{"version":1,"outcome":"verified"}', True),
+            (-9, b"", False),
+        ):
+            with self.subTest(result=result, payload=payload, truncated=truncated):
+                self.wait_result.return_value = (result, payload, truncated)
+                with self.assertRaises(lifecycle_external.ExternalStopUncertain) as caught:
+                    lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_typed_verified_still_requires_pinned_viewer_exit(self):
+        self.wait_result.return_value = (
+            0, b'{"version":1,"outcome":"started"}\n{"version":1,"outcome":"verified"}\n', False,
+        )
+        self.select.return_value = ([], [], [])
+        with self.assertRaises(lifecycle_external.ExternalStopUncertain):
+            lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+        self.select.return_value = ([99], [], [])
+        lifecycle_external.invoke(self.target, self.workspace, "fixture-boot", "epoch")
+
+
+class ExternalHelperOutputTests(TestCase):
+    def test_large_concurrent_streams_are_drained_with_fixed_memory(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os; os.write(2, b'x' * 1000000); os.write(1, b'y' * 1000000)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as worker:
+            code, result, truncated = lifecycle_external._wait_result(worker)
+        self.assertEqual(code, 0)
+        self.assertEqual(result, b"y" * lifecycle_external.RESULT_LIMIT)
+        self.assertTrue(truncated)
+
+    def test_stderr_is_discarded_without_hiding_a_valid_small_result(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os; os.write(2, b'x' * 1000000); os.write(1, b'{}')"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as worker:
+            code, result, truncated = lifecycle_external._wait_result(worker)
+        self.assertEqual((code, result, truncated), (0, b"{}", False))
