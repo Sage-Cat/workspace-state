@@ -724,6 +724,91 @@ class CompactLifecycleTests(TestCase):
             self.assertEqual([window["id"] for window in self.windows("Beta")], [20, 21, 22])
             self.assertEqual([window["id"] for window in self.windows("Alpha")], [40])
 
+    def _interrupt_parking_before_reboot(self):
+        beta = self.workspaces["beta"]
+        state = self.store.read(beta)
+        state.update(desired="parked", observed="partial", phase="parking",
+                     transition={"name": "Beta", "token": "original-park-token",
+                                 "boot_id": "fixture-boot", "epoch": "current", "forced": True,
+                                 "originals": state["checkpoint_windows"], "close_safe_apps": []},
+                     receipts={"window-20": {"action": "close", "state": "requested",
+                                             "boot_id": "fixture-boot", "epoch": "current",
+                                             "witness": {"id": 20, **state["checkpoint_windows"]["20"]}}},
+                     recovery_checkpoints=[state["checkpoint"]],
+                     recovery_attention=["Earlier incomplete capture"])
+        interrupted = self.store.write(beta, state)
+        self.topology["windows"].remove(self.windows("Beta")[0])
+        self.topology["enable_epoch"] = "new-epoch"
+        return interrupted
+
+    def test_login_settles_old_boot_parking_without_repeating_closes(self):
+        interrupted = self._interrupt_parking_before_reboot()
+        # Numeric window IDs can be reused in a later boot. Only the empty
+        # target workspace is settled, with no action toward this new window.
+        self.topology["windows"].append(native(20, 0))
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            outcomes = self.controller.login()
+        self.assertEqual(outcomes["beta"]["state"], "skipped")
+        parked = self.store.read(self.workspaces["beta"])
+        self.assertEqual((parked["observed"], parked["phase"]), ("parked", "idle"))
+        self.assertEqual(parked["checkpoint"], interrupted["checkpoint"])
+        self.assertEqual(parked["recovery_checkpoints"], interrupted["recovery_checkpoints"])
+        self.assertEqual(parked["recovery_attention"], interrupted["recovery_attention"])
+        self.assertEqual(parked["transition"]["token"], interrupted["transition"]["token"])
+        self.assertFalse(parked["receipts"])
+        self.assertNotIn("Beta", self.names())
+        self.assertIn(20, [window["id"] for window in self.windows("Alpha")])
+        self.session.close_workspace.assert_not_called()
+        self.assertNotIn("Beta", [call.args[0] for call in self.session.restore_workspace.call_args_list])
+
+    def test_direct_activation_settles_old_boot_parking_with_missing_compact_slot(self):
+        interrupted = self._interrupt_parking_before_reboot()
+        self.topology["workspaces"].pop(1)
+        self.topology["workspaces"][1]["index"] = 1
+        self.topology["windows"][0]["workspace"] = 1
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            active = self.controller.set("beta", "active")
+        self.assertEqual((active["observed"], active["phase"]), ("active", "idle"))
+        self.assertEqual(active["checkpoint"], interrupted["checkpoint"])
+        self.assertEqual(active["recovery_checkpoints"], interrupted["recovery_checkpoints"])
+        self.assertEqual(self.session.restore_workspace.call_args.args[2], interrupted["transition"]["token"])
+        self.assertEqual(self.names(), ["Alpha", "Beta", "Gamma"])
+        self.session.close_workspace.assert_not_called()
+
+    def test_old_boot_parking_refuses_unknown_inventory_or_live_target_window(self):
+        interrupted = self._interrupt_parking_before_reboot()
+        beta = self.workspaces["beta"]
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            self.topology["other_windows"] = [{}]
+            with self.assertRaisesRegex(StateError, "native inventory is invalid"):
+                self.controller.set("beta", "active")
+            invalid = native(90, 1)
+            invalid.pop("workspace")
+            self.topology["other_windows"] = [invalid]
+            with self.assertRaisesRegex(StateError, "every native window workspace"):
+                self.controller.set("beta", "active")
+            invalid["workspace"] = "1"
+            with self.assertRaisesRegex(StateError, "every native window workspace"):
+                self.controller.set("beta", "active")
+            self.topology["other_windows"] = [native(90, 1)]
+            with self.assertRaisesRegex(StateError, "still has native windows"):
+                self.controller.set("beta", "active")
+        self.assertEqual(self.store.read(beta), interrupted)
+        self.session.close_workspace.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
+    def test_old_boot_parking_refuses_current_boot_receipt(self):
+        interrupted = self._interrupt_parking_before_reboot()
+        beta = self.workspaces["beta"]
+        interrupted["receipts"]["window-20"]["boot_id"] = "later-boot"
+        interrupted = self.store.write(beta, interrupted)
+        with patch.object(lifecycle.operations, "boot_id", return_value="later-boot"):
+            with self.assertRaisesRegex(StateError, "without verified prior-session identity"):
+                self.controller.set("beta", "active")
+        self.assertEqual(self.store.read(beta), interrupted)
+        self.session.close_workspace.assert_not_called()
+        self.session.restore_workspace.assert_not_called()
+
     def test_empty_opening_cannot_roll_back_verified_window_moved_elsewhere(self):
         self.controller.set("beta", "parked")
 

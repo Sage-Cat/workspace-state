@@ -859,8 +859,14 @@ class Controller:
                         pass
         return results
 
-    def _rollback_opening(self, workspace: Workspace, state: dict) -> dict:
-        """Park an empty interrupted opening without repeating uncertain effects."""
+    def _parking_from_previous_boot(self, state: dict) -> bool:
+        if state["phase"] != "parking":
+            return False
+        saved_boot = state["transition"].get("boot_id")
+        return _known_boot_id(saved_boot) and saved_boot != _current_boot_id()
+
+    def _rollback_opening(self, workspace: Workspace, state: dict, *, prior_boot_parking: bool = False) -> dict:
+        """Settle an empty interrupted operation without repeating uncertain effects."""
         snapshot = self.store.recipe(workspace, state)
         for app, receipt in self._runtime_rows(workspace, state):
             if runtime.observe(workspace, app, receipt)["state"] != "stopped":
@@ -872,6 +878,33 @@ class Controller:
             raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
         receipts = state["receipts"]
         observation = _observed(shell)
+        if prior_boot_parking:
+            transition = state["transition"]
+            if (not self._parking_from_previous_boot(state) or state["desired"] != "parked"
+                    or state.get("migration_blocked")
+                    or not _known_boot_id(transition.get("epoch"))
+                    or not _known_boot_id(observation["epoch"])
+                    or transition["epoch"] == observation["epoch"]):
+                raise StateError("interrupted parking has no verified later desktop session")
+            # A reboot retires old native IDs and PIDs, never a live window in
+            # the new session. Verify the complete current inventory including
+            # secondary windows, even when compact topology omits this slot.
+            native = _complete_native_inventory(shell)
+            if any(type(window.get("workspace")) is not int for window in native.values()):
+                raise StateError("interrupted parking cannot verify every native window workspace")
+            if slot is not None and any(window.get("workspace") == slot["index"] for window in native.values()):
+                raise StateError("interrupted parking still has native windows in the new session")
+            self._check_external_stop_receipts(workspace, state, shell)
+            self._check_parking_opening(workspace, state, shell)
+            from . import lifecycle_force
+            for receipt in receipts.values():
+                if (receipt.get("action") not in {"close", "stop"}
+                        or receipt.get("boot_id") != transition["boot_id"]
+                        or receipt.get("epoch") != transition["epoch"]):
+                    raise StateError("interrupted parking has receipts without verified prior-session identity")
+                scope = lifecycle_force.receipt_scope(receipt)
+                if scope is not None and scope["boot_id"] != transition["boot_id"]:
+                    raise StateError("interrupted parking has a scope receipt from another boot")
         old_effects = {key for key, receipt in receipts.items()
                        if _known_boot_id(receipt.get("boot_id"))
                        and receipt["boot_id"] != observation["boot_id"]}
@@ -1244,6 +1277,10 @@ class Controller:
         _check_effects()
         shell = desktop.capture_shell()
         state = self.store.read(workspace)
+        if self._parking_from_previous_boot(state):
+            self._report_phase("recovering")
+            state = self._rollback_opening(workspace, state, prior_boot_parking=True)
+            shell = desktop.capture_shell()
         slot = self._slot(workspace, shell)
         if slot is not None and _legacy_checkpoint_drift(state, shell):
             self._verify_retained(workspace, state, shell, slot)
@@ -1290,7 +1327,7 @@ class Controller:
         return self._activate(workspace, state, desired)
 
     def login(self) -> dict:
-        """Reconcile the allowed workspaces. Never retry parking on login."""
+        """Reconcile allowed workspaces without repeating interrupted close effects."""
         outcomes = {}
         workspaces = list(self.config.workspaces.values())
         if self.config.compact_workspaces:
@@ -1305,6 +1342,8 @@ class Controller:
         for workspace in workspaces:
             try:
                 state = self.store.read(workspace)
+                if not state.get("migration_blocked") and self._parking_from_previous_boot(state):
+                    state = self._rollback_opening(workspace, state, prior_boot_parking=True)
                 if state.get("migration_blocked") or state["phase"] == "parking":
                     outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
                     continue

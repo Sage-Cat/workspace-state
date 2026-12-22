@@ -364,7 +364,7 @@ def _request_once(endpoint: Path, method: str, token: str | None = None, *, time
         return result
 
 
-def _states(deadline: float) -> list[dict]:
+def _states(deadline: float, *, busy: list[CompanionBusy] | None = None) -> list[dict]:
     root = runtime_root()
     if not root.exists():
         return []
@@ -378,6 +378,11 @@ def _states(deadline: float) -> list[dict]:
             raise CommandError("VS Code companion discovery timed out")
         try:
             state = _request(endpoint, "state", timeout=min(.5, deadline - time.monotonic()))
+        except CompanionBusy as error:
+            if busy is None:
+                raise
+            busy.append(error)
+            continue
         except OSError as error:
             if error.errno in {errno.ENOENT, errno.ECONNREFUSED}:
                 continue  # dead processes are never evidence of live windows
@@ -585,13 +590,20 @@ class _LiveWindows:
     def __init__(self):
         self.ids: dict[str, int] = {}
 
-    def get(self, deadline: float, *, strict: bool = True) -> list[dict]:
+    def get(self, deadline: float, *, strict: bool = True,
+            native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
         shell = capture_shell()
         if not shell.get("available"):
             raise CommandError("GNOME window state is unavailable for VS Code")
+        if expected_epoch is not None and shell.get("enable_epoch") != expected_epoch:
+            raise CommandError("VS Code native window identity changed while capturing; checkpoint not replaced")
         windows = matching_windows(shell)
-        states = _states(deadline)
+        # Only an explicit native-window capture can tolerate an unrelated
+        # busy companion. Global discovery and restoration still fail closed.
+        busy = [] if native_window_ids is not None else None
+        states = _states(deadline, busy=busy) if busy is not None else _states(deadline)
         result = []
+        identified_ids = set()
         for state in states:
             instance = state["instance"]
             wid = self.ids.get(instance)
@@ -601,15 +613,28 @@ class _LiveWindows:
                     native = self._identify(state, deadline)
                 except (FileNotFoundError, ConnectionRefusedError):
                     continue  # closed after it reported its state
-                except CommandError:
+                except CompanionBusy as error:
+                    if busy is not None:
+                        busy.append(error)
+                        continue
                     if strict:
                         raise
                     continue
+                except CommandError as error:
+                    if strict or (busy is not None and not isinstance(error, CompanionNotReady)):
+                        raise
+                    continue
                 self.ids[instance] = native["id"]
+            if native_window_ids is not None:
+                if native["id"] in identified_ids:
+                    raise CommandError("Several VS Code companions identified the same native window")
+                identified_ids.add(native["id"])
+                if native["id"] not in native_window_ids:
+                    continue
             try:
                 item = _project(_bound_project_state(state, native))
             except CommandError:
-                if strict:
+                if strict or native_window_ids is not None:
                     raise
                 continue
             result.append({**item, "instance": instance, "endpoint": state["endpoint"], "shell": native,
@@ -622,7 +647,19 @@ class _LiveWindows:
                            "workspace_launch_markers": state.get("workspace_launch_markers", [])})
         if len({item["shell"]["id"] for item in result}) != len(result):
             raise CommandError("Several VS Code companions identified the same native window")
-        if strict:
+        if native_window_ids is not None:
+            if {item["shell"]["id"] for item in result} != native_window_ids and busy:
+                raise busy[0]
+            latest = capture_shell()
+            before = {window["id"]: (window.get("pid"), window.get("workspace")) for window in windows
+                      if window["id"] in native_window_ids}
+            after = {window["id"]: (window.get("pid"), window.get("workspace")) for window in matching_windows(latest)
+                     if window["id"] in native_window_ids}
+            observed = {item["shell"]["id"]: (item["shell"].get("pid"), item["shell"].get("workspace")) for item in result}
+            if (not latest.get("available") or latest.get("enable_epoch") != shell.get("enable_epoch")
+                    or set(before) != native_window_ids or before != after or before != observed):
+                raise CommandError("VS Code native windows changed while capturing; checkpoint not replaced")
+        elif strict:
             # Identification yields to the compositor. Native recovery may
             # create another window meanwhile, before its extension activates.
             latest = capture_shell()
@@ -710,12 +747,15 @@ def _wait_for_live_windows(live: _LiveWindows, deadline: float, *,
     raise CommandError(f"VS Code startup readiness timed out: {reason}; no extra window was launched")
 
 
-def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True) -> list[dict]:
+def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True,
+                     native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
     """Read the live windows, waiting for one that is just closing to be gone."""
     until = min(deadline, time.monotonic() + CLOSING_SECONDS)
     while True:
         try:
-            return live.get(deadline, strict=strict)
+            return live.get(deadline, strict=strict, **({"native_window_ids": native_window_ids,
+                                                        "expected_epoch": expected_epoch}
+                                                       if native_window_ids is not None else {}))
         except CompanionBusy:
             if time.monotonic() >= until:
                 raise
@@ -739,7 +779,9 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
     if native_window_ids is None:
         captured = _settled_windows(live, deadline)
     else:
-        captured = [item for item in _settled_windows(live, deadline, strict=False) if item["shell"]["id"] in native_window_ids]
+        requested = frozenset(window["id"] for window in before)
+        captured = _settled_windows(live, deadline, strict=False, native_window_ids=requested,
+                                    expected_epoch=shell.get("enable_epoch"))
     if {item["shell"]["id"] for item in captured} != {window["id"] for window in before}:
         raise CommandError("VS Code windows changed while capturing; checkpoint not replaced")
     workspaces = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
@@ -747,6 +789,8 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
     originals = {window["id"]: window for window in before}
     for live in captured:
         window = originals[live["shell"]["id"]]
+        if native_window_ids is not None and any(live["shell"].get(key) != window.get(key) for key in ("pid", "workspace")):
+            raise CommandError("VS Code native window identity changed while capturing; checkpoint not replaced")
         if strict_close:
             problem = live.get("lifecycle_close_problem") or _strict_close_problem(live)
             if problem:

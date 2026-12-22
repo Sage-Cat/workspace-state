@@ -102,7 +102,7 @@ class VscodeClosingWindowTests(unittest.TestCase):
         with patch.object(vscode._LiveWindows, "_identify", identify):
             return vscode.capture_vscode(self.shell, include_native_ids=True, **kwargs)["windows"]
 
-    def test_capture_waits_until_the_closing_window_is_gone(self):
+    def test_scoped_capture_does_not_wait_for_an_unrelated_closing_window(self):
         for behavior in ("drops", "unread", "silent"):
             with self.subTest(behavior=behavior):
                 stays = self.companion(STAYS, "answers")
@@ -110,7 +110,7 @@ class VscodeClosingWindowTests(unittest.TestCase):
                 try:
                     windows = self.capture(native_window_ids=frozenset({1}))
                     self.assertEqual([window["_native_id"] for window in windows], [1])
-                    self.assertEqual(closes.requests, 2)
+                    self.assertEqual(closes.requests, 1)
                 finally:
                     for companion in (stays, closes):
                         companion.stop()
@@ -134,6 +134,52 @@ class VscodeClosingWindowTests(unittest.TestCase):
         self.companion(STAYS, "answers")
         self.companion(CLOSES, "drops", gone_after=2)
         self.assertEqual([window["_native_id"] for window in self.capture()], [1])
+
+    def test_scoped_capture_isolates_an_unrelated_live_busy_companion(self):
+        self.shell["windows"].append({"id": 2, "app_id": "code", "workspace": 1})
+        self.companion(STAYS, "answers")
+        busy = self.companion(CLOSES, "silent")
+        windows = self.capture(native_window_ids=frozenset({1}))
+        self.assertEqual([window["_native_id"] for window in windows], [1])
+        self.assertEqual(busy.requests, 1)
+
+    def test_scoped_capture_with_a_live_busy_target_refuses_incomplete_recipe(self):
+        self.shell["windows"].append({"id": 2, "app_id": "code", "workspace": 1})
+        self.companion(STAYS, "answers")
+        busy = self.companion(CLOSES, "silent")
+        with self.assertRaises(vscode.CompanionBusy):
+            self.capture(native_window_ids=frozenset({2}))
+        self.assertGreater(busy.requests, 1)
+
+    def test_nonstrict_global_discovery_still_refuses_busy_companion(self):
+        self.companion(STAYS, "answers")
+        self.companion(CLOSES, "silent")
+        with self.assertRaises(vscode.CompanionBusy):
+            vscode._LiveWindows().get(time.monotonic() + 2, strict=False)
+
+    def test_scoped_capture_does_not_ignore_unsafe_endpoint(self):
+        self.companion(STAYS, "answers")
+        unsafe = self.companion(CLOSES, "answers")
+        unsafe.path.chmod(0o644)
+        with self.assertRaisesRegex(CommandError, "Unsafe VS Code companion endpoint permissions"):
+            self.capture(native_window_ids=frozenset({1}))
+
+    def test_scoped_capture_rejects_reused_native_id(self):
+        self.shell["windows"][0]["pid"] = 100
+        self.companion(STAYS, "answers")
+
+        def identify(live, state, deadline):
+            return {**self.shell["windows"][0], "pid": 200}
+
+        with patch.object(vscode._LiveWindows, "_identify", identify):
+            with self.assertRaisesRegex(CommandError, "native windows changed"):
+                vscode.capture_vscode(self.shell, native_window_ids=frozenset({1}))
+
+    def test_scoped_capture_rejects_changed_epoch(self):
+        self.shell["enable_epoch"] = "new"
+        self.companion(STAYS, "answers")
+        with self.assertRaisesRegex(CommandError, "native window identity changed"):
+            vscode.capture_vscode({**self.shell, "enable_epoch": "prior"}, native_window_ids=frozenset({1}))
 
     def test_window_that_never_answers_still_fails_the_capture(self):
         self.companion(CLOSES, "answers")
