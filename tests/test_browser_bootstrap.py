@@ -52,7 +52,7 @@ class BrowserBootstrapTests(TestCase):
         guard.assert_called_once_with()
         self.launch.assert_called_once_with(
             ["/usr/bin/google-chrome", "--profile-directory=Default", "--new-window",
-             "--hide-crash-restore-bubble", URL], "chrome-bootstrap", workspace_launch=TOKEN)
+             "--hide-crash-restore-bubble", URL], "chrome-Default", workspace_launch=TOKEN)
 
     def test_late_connection_needs_no_visible_window(self):
         self.connected.return_value = ["Default"]
@@ -125,6 +125,25 @@ class BrowserBootstrapTests(TestCase):
                 calls = [call.args[0] for call in self.request.call_args_list]
                 self.assertEqual(calls, ["capture"] if check == 1 else ["capture", "dispose_bootstrap_window"])
 
+    def test_stale_bootstraps_close_only_beside_other_windows(self):
+        saved = {**WINDOW, "runtime_window_id": 32, "tabs": [{**WINDOW["tabs"][0], "url": "https://example.test"}]}
+        two_tabs = {**WINDOW, "runtime_window_id": 33, "tabs": WINDOW["tabs"] * 2}
+        guard = Mock()
+        for windows in ([WINDOW], [WINDOW, {**WINDOW, "runtime_window_id": 32}], [two_tabs, saved], [saved]):
+            with self.subTest(windows=[window["runtime_window_id"] for window in windows]):
+                self.request.return_value = capture(*windows)
+                self.assertEqual(browser.dispose_stale_bootstraps("Default", guard), 0)
+        guard.assert_not_called()
+        self.request.side_effect = [capture(WINDOW, saved), {"disposed": True}]
+        self.assertEqual(browser.dispose_stale_bootstraps("Default", guard), 1)
+        guard.assert_called_once_with()
+        self.request.assert_called_with("dispose_bootstrap_window", {"window_id": 31, "tab_id": 51, "url": URL},
+                                        profile="Default", timeout=2)
+        self.request.side_effect = [capture(WINDOW, saved), browser.BrowserUnavailable("changed; preserved")]
+        self.assertEqual(browser.dispose_stale_bootstraps("Default", guard), 0)
+        self.assertTrue(browser.is_bootstrap_url(URL))
+        self.assertFalse(browser.is_bootstrap_url("about:blank"))
+
     def test_disposal_refuses_replacement_not_verified(self):
         for status in ({"window_id": 31, "workspace_placed": True}, {"window_id": 32, "workspace_placed": False}):
             with patch.object(browser, "workspace_resume_status", return_value=status):
@@ -168,8 +187,14 @@ class BrowserBootstrapLifecycleTests(TestCase):
             self.run_restore()
         self.restore.assert_not_called()
 
-    def test_failure_after_visible_launch_is_not_not_started(self):
-        for failure in ("bootstrap", "connection", "capability", "restore", "dispose"):
+    def test_failed_visible_bootstrap_requested_no_saved_window(self):
+        self.bootstrap.side_effect = ProviderRestoreError("Visible Chrome bootstrap has an unresolved effect")
+        with self.assertRaisesRegex(ProviderEffectNotStarted, "empty bootstrap window may remain open"):
+            self.run_restore()
+        self.restore.assert_not_called()
+
+    def test_failure_after_saved_window_request_is_not_not_started(self):
+        for failure in ("connection", "capability", "restore", "dispose"):
             with self.subTest(failure=failure):
                 original_bootstrap, original_info = self.bootstrap.side_effect, self.info.return_value
                 self.bootstrap.side_effect = None
@@ -177,9 +202,7 @@ class BrowserBootstrapLifecycleTests(TestCase):
                 self.info.return_value = original_info
                 self.dispose.side_effect = None
                 self.restore.side_effect = None
-                if failure == "bootstrap":
-                    self.bootstrap.side_effect = ProviderRestoreError("unresolved visible launch")
-                elif failure == "connection":
+                if failure == "connection":
                     self.connected.return_value = []
                 elif failure == "capability":
                     self.info.return_value = {**original_info, "capabilities": list(browser.BROWSER_REQUIRED_CAPABILITIES)}
