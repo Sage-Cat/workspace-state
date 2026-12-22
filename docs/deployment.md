@@ -121,7 +121,9 @@ stamps do not move and no extension reload is needed. Doctor compares the runnin
 companion and Chrome's registered version with the pinned revision, not with the
 release revision. The pin's `sha256` covers only the `chrome-extension/` sources,
 so a change to companion packaging code (the worker header, the build stamps or
-the version calculation) also needs a new pin.
+the version calculation) also needs a new pin. A private host manifest that defines its own
+`chrome_worker` must carry the same `revision` and `sha256`; without them each
+release renames the worker again.
 
 A changed extension without a new pin fails `stage`. A new pin changes the worker
 URL, and Chrome can keep its previous registration across a browser restart.
