@@ -21,11 +21,13 @@ from pathlib import Path
 from . import agent_deck, desktop, graphical_stop
 from .capture import _children_map, _pane_process_chain, _process_identity, _same_foreground_terminal
 from .file_manager import PLACEMENT_KEYS
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, native_handoff_token,
-                               placement_accepted, placement_frame_matches)
+from .provider_results import (EvidenceState, PhaseEvidence, ProviderEffectNotStarted, ProviderItemResult,
+                               native_handoff_token, placement_accepted, placement_frame_matches)
 from .util import (CommandError, WORKSPACE_LAUNCH_ENV, _launch_environment, environment_path,
                    launch_graphical_service, workspace_launch_matches)
 
+# Dashboards start short-lived helper processes; a refusal must outlast them.
+ATTEMPTS, RETRY_SECONDS = 3, .3
 ALIASES = {"kitty", "kitty.desktop", "net.kovidgoyal.kitty", "net.kovidgoyal.kitty.desktop", "terminal-stack-kitty"}
 
 
@@ -213,6 +215,16 @@ def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], chil
 
 def require_safe_close(shell: dict, window: dict, *, proc_root: Path = Path("/proc")) -> None:
     """An independent native child or an unverified pane prevents automatic closure."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return _require_safe_close(shell, window, proc_root)
+        except (OSError, RuntimeError, ValueError):
+            if attempt == ATTEMPTS - 1:
+                raise
+            time.sleep(RETRY_SECONDS)
+
+
+def _require_safe_close(shell: dict, window: dict, proc_root: Path) -> None:
     binaries = _binaries(_configuration())
     children = _children_map(proc_root)
     _, identities, boundaries = _observe_window(shell, window, binaries, children, proc_root)
@@ -259,6 +271,14 @@ def managed_close(shell: dict, window: dict, *, proc_root: Path = Path("/proc"))
 
 def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
     """Capture only dashboard recipes; isolate ambiguity from another workspace."""
+    for attempt in range(ATTEMPTS):
+        record, errors = _capture_once(shell, windows, proc_root)
+        if not errors or attempt == ATTEMPTS - 1:
+            return record, errors
+        time.sleep(RETRY_SECONDS)
+
+
+def _capture_once(shell: dict, windows: dict[int, dict], proc_root: Path) -> tuple[dict, dict[int, str]]:
     targets = [window for window in windows.values() if matches(window)]
     record = {"provider": "kitty-dashboard", "version": 1, "windows": []}
     errors = {}
@@ -369,31 +389,40 @@ def _launch_command(config: dict, binaries: tuple[Path, Path], recipe: dict) -> 
     return command
 
 
+def _problem_text(errors: dict[int, str]) -> str:
+    return "; ".join(f"window {wid}: {detail}" for wid, detail in errors.items())
+
+
 def _ensure_absent(shell: dict, recipe: dict) -> None:
     if not shell.get("available"):
         raise CommandError("Cannot verify whether the saved Kitty dashboard is already open")
     existing, errors = capture(shell, {window["id"]: window for window in shell["windows"]})
     if errors:
-        raise CommandError("Cannot rule out an existing Kitty dashboard; no duplicate was launched")
+        raise CommandError("Cannot rule out an existing Kitty dashboard; no duplicate was launched "
+                           f"({_problem_text(errors)})")
     if any(window["dashboard"] == recipe for window in existing["windows"]):
         raise CommandError("The saved Kitty dashboard is already open; no duplicate was launched")
 
 
 def restore(item: dict, shell: dict, *, before_effect, timeout: float = 30) -> ProviderItemResult:
-    validate({"provider": "kitty-dashboard", "version": 1, "windows": [item]})
-    config = _configuration()
-    binaries = _binaries(config)
-    recipe = item["dashboard"]
-    _ensure_absent(shell, recipe)
-    _verify_scope(binaries[1], recipe)
-    current = desktop.capture_shell(timeout=3)
-    if current.get("enable_epoch") != shell.get("enable_epoch"):
-        raise CommandError("GNOME changed before launching the Kitty dashboard")
-    _ensure_absent(current, recipe)
-    target = desktop.resolve_placement_target(item["placement"], provider="Kitty dashboard", shell=current)
+    try:
+        validate({"provider": "kitty-dashboard", "version": 1, "windows": [item]})
+        config = _configuration()
+        binaries = _binaries(config)
+        recipe = item["dashboard"]
+        _ensure_absent(shell, recipe)
+        _verify_scope(binaries[1], recipe)
+        current = desktop.capture_shell(timeout=3)
+        if current.get("enable_epoch") != shell.get("enable_epoch"):
+            raise CommandError("GNOME changed before launching the Kitty dashboard")
+        _ensure_absent(current, recipe)
+        target = desktop.resolve_placement_target(item["placement"], provider="Kitty dashboard", shell=current)
+        command = _launch_command(config, binaries, recipe)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ProviderEffectNotStarted(str(error)) from error
     token = uuid.uuid4().hex
     before_effect()
-    launch_graphical_service(_launch_command(config, binaries, recipe), "kitty-dashboard", workspace_launch=token)
+    launch_graphical_service(command, "kitty-dashboard", workspace_launch=token)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         current = desktop.capture_shell(timeout=min(3, max(.1, deadline - time.monotonic())))
@@ -427,7 +456,8 @@ def restore(item: dict, shell: dict, *, before_effect, timeout: float = 30) -> P
                 verified, problems = capture(final, {row["id"]: row for row in final["windows"]})
                 matches_recipe = [row for row in verified["windows"] if row["dashboard"] == recipe]
                 if problems or len(matches_recipe) != 1 or matches_recipe[0]["_native_id"] != window["id"]:
-                    raise CommandError("The Kitty dashboard content changed during placement")
+                    raise CommandError("The Kitty dashboard content changed during placement"
+                                       + (f" ({_problem_text(problems)})" if problems else ""))
                 phase = PhaseEvidence(EvidenceState.VERIFIED)
                 return ProviderItemResult("kitty-dashboard", item.get("_lifecycle_id", "dashboard"), phase, phase, phase,
                                           created=True, native_window_id=window["id"])
