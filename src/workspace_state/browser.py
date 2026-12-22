@@ -1009,6 +1009,14 @@ def _place_browser_window(
                 pass
 
 
+def workspace_redirect_evidence(window: dict, status: dict) -> tuple:
+    from .browser_reconciliation import claimed_redirects
+    try:
+        return claimed_redirects(window, status.get("url_redirects", []))
+    except (ValueError, KeyError, TypeError) as error:
+        raise BrowserUnavailable(str(error)) from error
+
+
 def workspace_resume_status(profile: str, window: dict, restore_token: str, *,
                             expected_window_id: int | None = None) -> dict:
     """Observe a live marker-bound claim without a creation-capable request."""
@@ -1024,6 +1032,7 @@ def workspace_resume_status(profile: str, window: dict, restore_token: str, *,
             or status.get("urls_restored") is not True or status.get("group_warnings") != []
             or type(status.get("workspace_placed")) is not bool):
         raise BrowserUnavailable("Previous Chrome restore has no verified exact live claim; no window was opened")
+    workspace_redirect_evidence(window, status)
     return status
 
 
@@ -1037,11 +1046,13 @@ def resume_workspace_placement(*, profile: str, window: dict, restore_token: str
     authority_guard()
     status = workspace_resume_status(profile, window, restore_token, expected_window_id=expected_window_id)
     window_id = status["window_id"]
+    redirects = workspace_redirect_evidence(window, status)
 
     def content_guard():
         authority_guard()
         current = workspace_resume_status(profile, window, restore_token, expected_window_id=window_id)
-        if current["workspace_placed"] != status["workspace_placed"]:
+        if (current["workspace_placed"] != status["workspace_placed"]
+                or workspace_redirect_evidence(window, current) != redirects):
             raise BrowserUnavailable("Chrome workspace placement claim changed; retry its exact observation")
         authority_guard()
 
@@ -1055,8 +1066,10 @@ def resume_workspace_placement(*, profile: str, window: dict, restore_token: str
     content_guard()
     verified = PhaseEvidence(EvidenceState.VERIFIED)
     return ProviderItemResult("chrome", f"{profile}/{window['id']}", verified, verified, verified,
-                              created=False, reused=True)
-
+                              created=False, reused=True,
+                              attention=((ADVISORY_PREFIX + "Site redirected a saved tab; original checkpoint retained",)
+                                         if redirects else ()),
+                              chrome_redirects=redirects, chrome_window_id=window_id)
 
 
 @_serialized_identification
@@ -1508,6 +1521,7 @@ def restore_browser(
     observe_current_placement: bool = False,
     authority_guard: Callable[[], None] | None = None,
     workspace_switch: bool = False,
+    allow_root_redirects: bool = False,
 ) -> list[BrowserRestoreResult]:
     selected = [
         (profile, window)
@@ -1603,6 +1617,7 @@ def restore_browser(
                     "restore_catalog": catalog,
                     "creation_token": creation_token,
                     **({"workspace_switch": True, "marker": _workspace_marker(restore_token)} if workspace_switch else {}),
+                    **({"allow_root_redirects": True} if workspace_switch and allow_root_redirects else {}),
                     **({"reuse_only": True, "expected_window_id": window["_reconcile_window_id"]} if paired else {}),
                     **({"preserve_current_content": True} if window.get("_preserve_current_content") else {}),
                 },
@@ -1620,6 +1635,9 @@ def restore_browser(
                 cancel_expected_window(expectation)
             raise BrowserUnavailable("Chrome did not identify the restored browser window")
         urls_verified = result.get("urls_restored") is True
+        redirects = workspace_redirect_evidence(window, result) if result.get("url_redirects") else ()
+        if redirects and (not workspace_switch or not allow_root_redirects or not urls_verified or result.get("created") is not True):
+            raise BrowserUnavailable("Chrome redirects were not tied to a created workspace window")
         content_preserved = (result.get("content_preserved") is True
                              and result.get("content_basis") == "current-native-session"
                              and result.get("created") is False and result.get("reused") is True)
@@ -1644,6 +1662,13 @@ def restore_browser(
         placement_waiting = False
         pending_request = None
         placement_error = None
+        def redirect_guard():
+            if authority_guard:
+                authority_guard()
+            status = workspace_resume_status(profile_name, window, restore_token,
+                                             expected_window_id=result["window_id"])
+            if workspace_redirect_evidence(window, status) != redirects:
+                raise BrowserUnavailable("Chrome redirected tab evidence changed before placement")
         def preservation_guard():
             from .browser_reconciliation import verify_navigation_reconciliation, ReconciliationRequired
             if authority_guard:
@@ -1678,7 +1703,8 @@ def restore_browser(
                     window_type=str(window.get("type") or "normal"),
                     **({"authority_guard": authority_guard} if authority_guard else {}),
                     **({"observe_current_placement": True} if observe_current_placement else {}),
-                    **({"content_guard": preservation_guard} if content_preserved else {}),
+                    **({"content_guard": preservation_guard} if content_preserved else
+                       {"content_guard": redirect_guard} if redirects else {}),
                     **({"workspace_switch": True, "require_current_workspace": bool(result.get("workspace_placed"))}
                        if workspace_switch else {}),
                 )
@@ -1700,6 +1726,8 @@ def restore_browser(
         if authority_guard:
             authority_guard()
         if workspace_switch and placed and content_verified and not result.get("group_warnings"):
+            if redirects:
+                redirect_guard()
             response = request_browser("confirm_workspace_placement", {
                 "restore_token": restore_token, "marker": _workspace_marker(restore_token),
                 "window_id": result["window_id"],
@@ -1719,6 +1747,8 @@ def restore_browser(
             suffix += "; placement unknown"
         if warning_count:
             suffix += f"; {warning_count} tab warning(s)"
+        if redirects:
+            suffix += f"; {len(redirects)} saved tab(s) redirected to their site root; original checkpoint retained"
         if group_warnings:
             suffix += "; " + "; ".join(group_warnings)
         evidence = ProviderItemResult(
@@ -1727,6 +1757,7 @@ def restore_browser(
             PhaseEvidence(EvidenceState.VERIFIED if content_verified else
                           EvidenceState.WAITING if urls_waiting else EvidenceState.FAILED,
                           "Current native tabs and groups preserved; saved tab URLs were not restored" if content_preserved else
+                          "Saved tabs verified, including identity-bound site-root redirects" if redirects else
                           "Exact saved tab URLs" if urls_verified else "; ".join(result.get("url_errors") or ["Exact tab URLs are unverified"]),
                           urls_waiting,
                           json.dumps([profile_name, restore_token, result["window_id"]], separators=(",", ":"))
@@ -1737,8 +1768,10 @@ def restore_browser(
                           pending_request),
             attention=group_warnings + (() if content_verified or urls_waiting else ("Inspect redirected or unavailable tabs",))
             + ((ADVISORY_PREFIX + "saved placement is unknown; the window could not be told apart from another when saved",)
-               if unplaced else ()),
+               if unplaced else ())
+            + ((ADVISORY_PREFIX + "Site redirected a saved tab; original checkpoint retained",) if redirects else ()),
             created=bool(result.get("created")), reused=reused,
+            chrome_redirects=redirects, chrome_window_id=result["window_id"] if redirects else None,
         )
         if not content_verified:
             errors = result.get("url_errors") or []

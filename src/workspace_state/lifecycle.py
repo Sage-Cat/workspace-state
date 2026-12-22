@@ -1297,6 +1297,13 @@ class Controller:
             tmux = {receipt["tmux_session"]: receipt["tmux_identity"] for receipt in state["receipts"].values()
                     if receipt.get("action") == "restore" and receipt.get("state") == "verified"
                     and isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict)}
+            if any(isinstance(receipt.get("evidence"), dict) and receipt["evidence"].get("chrome_redirects")
+                   for receipt in state["receipts"].values()):
+                pins = state.setdefault("recovery_checkpoints", [])
+                if state["checkpoint"] not in pins:
+                    pins.append(state["checkpoint"])
+                recovery_attention = list(dict.fromkeys([*recovery_attention,
+                    "Chrome redirected a saved tab to its site root; original checkpoint retained"]))
             state.update(priority=priority, observed=desired, phase="idle", transition=None, receipts={}, trusted_tmux=tmux,
                          observation=_observed(shell), attention=[], checkpoint_attention=recovery_attention,
                          recovery_attention=recovery_attention, checkpoint_observation=_observed(shell),

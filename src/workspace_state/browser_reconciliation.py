@@ -143,6 +143,52 @@ def same_restored_window(saved, found):
     return window_signature(value) == window_signature(saved)
 
 
+def _same_origin_root_redirect(saved: str, found: str) -> bool:
+    try:
+        before, after = urlsplit(saved), urlsplit(found)
+        def origin(url):
+            return url.scheme, url.hostname, url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+        return (before.scheme in {"http", "https"} and before.hostname is not None
+                and origin(before) == origin(after) and before.path not in {"", "/"}
+                and after.path == "/" and not after.query and not after.fragment
+                and all(url.username is None and url.password is None for url in (before, after)))
+    except ValueError:
+        return False
+
+
+def claimed_redirects(window: dict, values: list) -> tuple:
+    """Validate a companion's exact scoped navigation evidence, never a pairing rule."""
+    if not isinstance(values, list):
+        raise ValueError("Invalid Chrome redirect evidence")
+    if not values:
+        return ()
+    tabs = window["tabs"]
+    result = []
+    for row in values:
+        if (not isinstance(row, dict) or set(row) != {"index", "saved", "found"}
+                or type(row["index"]) is not int or not 0 <= row["index"] < len(tabs)
+                or row["saved"] != tabs[row["index"]]["url"] or not isinstance(row["found"], str)
+                or not _same_origin_root_redirect(row["saved"], row["found"])
+                or any(row["index"] == item[0] for item in result)):
+            raise ValueError("Invalid Chrome redirect evidence")
+        result.append((row["index"], row["saved"], row["found"]))
+    return tuple(result)
+
+
+def same_claimed_redirected_window(saved: dict, found: dict, redirects: tuple) -> bool:
+    """Compare an already identity-bound window using only its proven redirects."""
+    value = deepcopy(found)
+    if len(value["tabs"]) != len(saved["tabs"]):
+        return False
+    for index, expected, actual in redirects:
+        if saved["tabs"][index]["url"] != expected or value["tabs"][index]["url"] != actual:
+            return False
+        value["tabs"][index]["url"] = expected
+    return (same_restored_window(saved, value)
+            and [i for i, tab in enumerate(saved["tabs"]) if tab.get("active")]
+            == [i for i, tab in enumerate(value["tabs"]) if tab.get("active")])
+
+
 # Pages Chrome does not reopen on its own; pairing ignores them when ungrouped and unpinned.
 _UNRESTORED_PAGES = frozenset({"chrome://newtab", "chrome://new-tab-page", "chrome://whats-new"})
 

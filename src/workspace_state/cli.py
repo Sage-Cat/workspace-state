@@ -1881,6 +1881,7 @@ def _restore_browsers(
                 **({"observe_current_placement": True} if manual_navigation else {}),
                 **({"authority_guard": authority_guard} if authority_guard else {}),
                 **({"workspace_switch": True, "workspace": args.workspace} if workspace_switch else {}),
+                **({"allow_root_redirects": True} if lifecycle_scope and workspace_switch else {}),
             )
             if authority_guard:
                 authority_guard()

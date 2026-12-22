@@ -77,6 +77,8 @@ class ProviderItemResult:
     created: bool = False
     reused: bool = False
     native_window_id: int | None = None  # Ephemeral, never written to startup receipts.
+    chrome_redirects: tuple = ()
+    chrome_window_id: int | None = None
 
     @property
     def success(self) -> bool:
@@ -92,7 +94,9 @@ class ProviderItemResult:
                 'identity': self.identity.to_dict(), 'content': self.content.to_dict(),
                 'placement': self.placement.to_dict(), 'attention': list(self.attention),
                 'created': self.created, 'reused': self.reused,
-                'success': self.success, 'retryable': self.retryable}
+                'success': self.success, 'retryable': self.retryable,
+                **({'chrome_redirects': [list(row) for row in self.chrome_redirects],
+                    'chrome_window_id': self.chrome_window_id} if self.chrome_redirects else {})}
 
 
 class ProviderCount(int):

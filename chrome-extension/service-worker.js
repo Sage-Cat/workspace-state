@@ -152,6 +152,7 @@ function restoreRecord(value) {
             created: Boolean(value.created),
             workspacePlaced: value.workspacePlaced === true,
             ...(value.workspaceMarker ? {workspaceMarker: value.workspaceMarker} : {}),
+            ...(Array.isArray(value.navigationTabs) ? {navigationTabs: value.navigationTabs} : {}),
             ...(value.windowState ? {windowState: value.windowState} : {}),
             ...(value.operation_context ? {operation_context: value.operation_context} : {}),
             ...(Array.isArray(value.preservedCatalog) ? {preservedCatalog: value.preservedCatalog} : {}),
@@ -354,7 +355,34 @@ async function requireAbsentOriginal(windowState, restoreToken, catalog, recreat
     await unchanged();
 }
 
-function restoredUrlErrors(window, windowState) {
+// A scoped restore may reach a site's root after the archived address was
+// requested (e.g. an expired session). Only exact assembled tab identities
+// can authorize this narrow fallback, never ordinary window matching.
+function sameOriginRootRedirect(saved, found) {
+    try {
+        const before = new URL(saved), after = new URL(found);
+        return ['http:', 'https:'].includes(before.protocol) &&
+            before.origin === after.origin && before.pathname !== '/' &&
+            after.pathname === '/' && !after.search && !after.hash &&
+            !before.username && !before.password && !after.username && !after.password;
+    } catch (_error) {
+        return false;
+    }
+}
+
+function workspaceRedirects(window, windowState, navigationTabs) {
+    const tabs = [...(window.tabs ?? [])].sort((a, b) => a.index - b.index);
+    const saved = windowState?.tabs ?? [];
+    if (!Array.isArray(navigationTabs) || tabs.length !== saved.length ||
+        navigationTabs.length !== tabs.length ||
+        tabs.some((tab, index) => tab.id !== navigationTabs[index]))
+        return [];
+    return tabs.flatMap((tab, index) =>
+        !tab.pendingUrl && tab.status === 'complete' && sameOriginRootRedirect(saved[index].url, tab.url) ?
+            [{index, saved: saved[index].url, found: tab.url}] : []);
+}
+
+function restoredUrlErrors(window, windowState, redirects = []) {
     if (!windowState)
         return ['Cannot verify restored URLs without the saved window state'];
     const tabs = [...(window.tabs ?? [])].sort((left, right) => left.index - right.index);
@@ -378,7 +406,7 @@ function restoredUrlErrors(window, windowState) {
             errors.push(`Tab ${index + 1} has not finished loading ${saved.url}`);
         }
         // pendingUrl is an intention, not evidence that navigation succeeded.
-        if (!sameRestoredUrl(saved.url, tab.url))
+        if (!sameRestoredUrl(saved.url, tab.url) && !redirects.some(row => row.index === index && row.saved === saved.url && row.found === tab.url))
             errors.push(`Tab ${index + 1} URL mismatch: expected ${saved.url}; found ${tab.url ?? '(missing URL)'}`);
         if (Boolean(tab.pinned) !== Boolean(saved.pinned))
             errors.push(`Tab ${index + 1} pinned state differs from the saved tab`);
@@ -435,10 +463,12 @@ function sameRestoredUrl(saved, found) {
 }
 
 // The captured window with the saved address in each tab whose page rewrote it.
-function withSavedUrls(window, windowState) {
+function withSavedUrls(window, windowState, redirects = []) {
     const saved = windowState.tabs ?? [];
     return {...window, tabs: window.tabs.map((tab, index) =>
-        sameRestoredUrl(saved[index]?.url, tab.url) ? {...tab, url: saved[index].url} : tab)};
+        (sameRestoredUrl(saved[index]?.url, tab.url) || redirects.some(row =>
+            row.index === index && row.saved === saved[index]?.url && row.found === tab.url)) ?
+            {...tab, url: saved[index].url} : tab)};
 }
 
 function sameRestoredContent(window, windowState) {
@@ -490,7 +520,7 @@ function identificationDeferredVerification() {
         url_errors: ['Chrome native identification is active; exact verification deferred']};
 }
 
-async function verifyRestoredUrls(windowId, windowState, wait = true, operationContext, workspaceMarker) {
+async function verifyRestoredUrls(windowId, windowState, wait = true, operationContext, workspaceMarker, navigationTabs) {
     let errors = [];
     let window;
     let completeChecks = 0;
@@ -523,12 +553,14 @@ async function verifyRestoredUrls(windowId, windowState, wait = true, operationC
         }
         if (workspaceMarker)
             window = workspaceContent(window, workspaceMarker);
-        errors = restoredUrlErrors(window, windowState);
+        const redirects = workspaceMarker ? workspaceRedirects(window, windowState, navigationTabs) : [];
+        errors = restoredUrlErrors(window, windowState, redirects);
         completeChecks = errors.length ? 0 : completeChecks + 1;
         // Observe twice so a page still loading cannot count as stable. Parked
         // tabs remain parked; their exact committed URLs are checked in place.
         if (!errors.length && (!wait || completeChecks >= 2))
-            return {urls_restored: true, url_errors: [], native_window: window};
+            return {urls_restored: true, url_errors: [], native_window: window,
+                ...(redirects.length ? {url_redirects: redirects} : {})};
         const loading = (window.tabs ?? []).some(tab => tab.pendingUrl || tab.status === 'loading');
         if (errors.length && !loading)
             break;
@@ -546,11 +578,11 @@ async function verifyRestoredUrls(windowId, windowState, wait = true, operationC
 }
 
 async function restoredWindowResult(windowId, windowState,
-    {created, reused = false, warnings = [], operationContext, workspaceMarker}) {
+    {created, reused = false, warnings = [], operationContext, workspaceMarker, navigationTabs}) {
     const {native_window: sample, ...verification} = await verifyRestoredUrls(
-        windowId, windowState, true, operationContext, workspaceMarker);
+        windowId, windowState, true, operationContext, workspaceMarker, navigationTabs);
     requireRestoreActive(operationContext);
-    let groups = sample ? await verifyRestoredGroups(windowId, windowState, sample, Boolean(workspaceMarker)) :
+    let groups = sample ? await verifyRestoredGroups(windowId, windowState, sample, Boolean(workspaceMarker), verification.url_redirects) :
         {groups_reused: 0, group_warnings: verification.verification_deferred ? [] :
             ['Restored window sample unavailable for group verification']};
     // A reopened window can report its groups a moment after its tabs.
@@ -558,8 +590,11 @@ async function restoredWindowResult(windowId, windowState,
         attempt < GROUP_CHECK_ATTEMPTS; attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, URL_CHECK_INTERVAL_MS));
         requireRestoreActive(operationContext);
-        groups = await verifyRestoredGroups(windowId, windowState,
-            workspaceContent(await chrome.windows.get(windowId, {populate: true}), workspaceMarker), true);
+        const current = workspaceContent(await chrome.windows.get(windowId, {populate: true}), workspaceMarker);
+        const redirects = workspaceRedirects(current, windowState, navigationTabs);
+        if (JSON.stringify(redirects) !== JSON.stringify(verification.url_redirects ?? []))
+            break;
+        groups = await verifyRestoredGroups(windowId, windowState, current, true, redirects);
     }
     return {
         window_id: windowId,
@@ -726,14 +761,14 @@ async function createTab(windowId, tabState, warnings, operationContext) {
     return tabState.pinned ? pinTab(tab, warnings) : tab;
 }
 
-async function verifyRestoredGroups(windowId, windowState, sample, strict = false) {
+async function verifyRestoredGroups(windowId, windowState, sample, strict = false, redirects = []) {
     const savedGroups = windowState?.groups ?? [];
     const result = {groups_reused: 0, group_warnings: []};
     if (!strict && !savedGroups.length)
         return result;
     const window = sample ?? await chrome.windows.get(windowId, {populate: true});
     if (strict) {
-        const captured = withSavedUrls(await captureWindow(window, 0), windowState);
+        const captured = withSavedUrls(await captureWindow(window, 0), windowState, redirects);
         if (reconciliationSignature(captured) !== reconciliationSignature(windowState))
             result.group_warnings.push('Restored Chrome groups or their member tabs differ from the archived window');
         else
@@ -1118,16 +1153,25 @@ async function reopenParkedWindow(payload, url) {
 
 async function completeWorkspaceRestore(payload, windowId, url, reused) {
     await resetReopenedWorkspacePlacement(windowId, url);
-    const phase = await finishNativeWorkspaceRestore(windowId, payload.window, url);
+    const key = payload.restore_token;
+    const phase = await finishNativeWorkspaceRestore(windowId, payload.window, url, async ids => {
+        if (payload.allow_root_redirects !== true)
+            return;
+        const stored = (await chrome.storage.session.get(key))[key];
+        if (!stored?.created || stored.windowId !== windowId || stored.workspaceMarker !== url)
+            throw new Error('Workspace claim changed during tab assembly');
+        await chrome.storage.session.set({[key]: {...stored, navigationTabs: ids}});
+    });
+    const record = (await chrome.storage.session.get(key))[key];
     const result = await ownedStartupWindowResult(payload, windowId, payload.window, {
-        created: true, reused, workspaceMarker: url,
+        created: true, reused, workspaceMarker: url, navigationTabs: payload.allow_root_redirects === true ? record?.navigationTabs : undefined,
     });
     return {...result, workspace_placed: phase === 'placed'};
 }
 
 // The marker survives an extension reload. Once it records assembled content,
 // retries observe the same window without changing any of its original tabs.
-async function finishNativeWorkspaceRestore(windowId, saved, url) {
+async function finishNativeWorkspaceRestore(windowId, saved, url, assembled) {
     const native = await chrome.windows.get(windowId, {populate: true});
     const marker = requireWorkspaceMarker(native, url, true);
     if (marker.phase === 'ready' || marker.phase === 'placed')
@@ -1164,6 +1208,7 @@ async function finishNativeWorkspaceRestore(windowId, saved, url) {
     const selected = restored[saved.tabs.findIndex(tab => tab.active)] ?? restored[0];
     if (!selected?.active)
         await chrome.tabs.update(selected.id, {active: true});
+    await assembled(restored.map(tab => tab.id));
     await updateWorkspaceMarker(windowId, url, phase, 'ready');
     return 'ready';
 }
@@ -1752,11 +1797,12 @@ async function workspaceResumeRecord(payload, url, stored) {
     const tabs = [...content.tabs].sort((left, right) => left.index - right.index);
     if (activeIndices(tabs) !== savedActive)
         throw new Error('Workspace resume active tab differs from the archived window');
-    if (restoredUrlErrors(content, payload.window).length ||
-        (await verifyRestoredGroups(window.id, payload.window, content, true)).group_warnings.length)
+    const redirects = workspaceRedirects(content, payload.window, stored?.navigationTabs);
+    if (restoredUrlErrors(content, payload.window, redirects).length ||
+        (await verifyRestoredGroups(window.id, payload.window, content, true, redirects)).group_warnings.length)
         throw new Error('Workspace resume content differs from the archived window');
     return {...stored, windowId: window.id, created: true, windowState: payload.window,
-        workspaceMarker: url, workspacePlaced: marker.phase === 'placed'};
+        workspaceMarker: url, workspacePlaced: marker.phase === 'placed', redirects};
 }
 
 async function restoredWindowStatus(payload) {
@@ -1803,6 +1849,11 @@ async function restoredWindowStatus(payload) {
     }
     const {native_window: sample, ...verification} = await verifyRestoredUrls(
         record.windowId, payload.window ?? record.windowState, false, record.operation_context, record.workspaceMarker,
+        record.windowState && (!payload.window ||
+            (reconciliationSignature(payload.window) === reconciliationSignature(record.windowState) &&
+             JSON.stringify(payload.window.tabs.map(tab => Boolean(tab.active))) ===
+             JSON.stringify(record.windowState.tabs.map(tab => Boolean(tab.active))))) ?
+            record.navigationTabs : undefined,
     );
     if ((await claimedWindowIds(restoreToken)).has(record.windowId)) {
         verification.urls_restored = false;
@@ -1810,7 +1861,7 @@ async function restoredWindowStatus(payload) {
         verification.url_errors.push('Restored window is also claimed by another saved window');
     }
     const groups = sample ? await verifyRestoredGroups(
-        record.windowId, payload.window ?? record.windowState, sample, Boolean(record.workspaceMarker)) :
+        record.windowId, payload.window ?? record.windowState, sample, Boolean(record.workspaceMarker), verification.url_redirects) :
         {groups_reused: 0, group_warnings: verification.verification_deferred ? [] :
             ['Restored window sample unavailable for group verification']};
     const key = `${restoreToken}:${operationKey(record.operation_context)}`;
@@ -1832,6 +1883,8 @@ async function restoredWindowStatus(payload) {
         const refreshed = (await chrome.storage.session.get(restoreToken))[restoreToken];
         record = await workspaceResumeRecord({...payload, expected_window_id: record.windowId},
             resumeUrl, restoreRecord(refreshed));
+        if (JSON.stringify(record.redirects) !== JSON.stringify(verification.url_redirects ?? []))
+            throw new Error('Workspace redirect evidence changed during resume verification');
     }
     return {
         exists: true,

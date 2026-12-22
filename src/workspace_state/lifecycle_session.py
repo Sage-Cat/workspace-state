@@ -618,10 +618,36 @@ def _verified(evidence: list) -> bool:
         and evidence[0].placement.state is EvidenceState.VERIFIED)
 
 
-def _candidate(saved: dict, key: tuple, items: list, claimed: set[int], preferred: int | None) -> list:
+def _redirect_match(saved: dict, key: tuple, live: dict, observed_key: tuple, proof: tuple) -> bool:
+    from .browser_reconciliation import same_claimed_redirected_window
+    browser_id, redirects = proof
+    return (key[0] == "chrome" and observed_key[:2] == key[:2]
+            and live.get("_browser_window_id") == browser_id
+            and same_claimed_redirected_window(saved, live, redirects))
+
+
+def _candidate(saved: dict, key: tuple, items: list, claimed: set[int], preferred: int | None,
+               redirect_proof: tuple | None = None) -> list:
     return [item for item, observed_key, _ in items
             if item["_native_id"] not in claimed and (preferred is None or item["_native_id"] == preferred)
-            and _matches(saved, key, item, observed_key)]
+            and (_matches(saved, key, item, observed_key)
+                 or (preferred is not None and redirect_proof is not None
+                     and _redirect_match(saved, key, item, observed_key, redirect_proof)))]
+
+
+def _redirect_receipt(item: dict, receipt: dict) -> tuple | None:
+    evidence = receipt.get("evidence", {})
+    if not isinstance(evidence, dict) or not evidence.get("chrome_redirects"):
+        return None
+    if type(evidence.get("chrome_window_id")) is not int:
+        raise CommandError("Invalid Chrome redirect receipt")
+    from .browser_reconciliation import claimed_redirects
+    try:
+        redirects = claimed_redirects(item, [dict(zip(("index", "saved", "found"), row, strict=True))
+                                             for row in evidence["chrome_redirects"]])
+    except (ValueError, TypeError, KeyError) as error:
+        raise CommandError("Invalid Chrome redirect receipt") from error
+    return evidence["chrome_window_id"], redirects
 
 
 def _by_id(shell: dict, wid: int) -> dict:
@@ -684,7 +710,7 @@ def _verify_item(snapshot: dict, live: dict, shell: dict, item: dict, key: tuple
 
 
 def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict, *,
-                  resume_window_id: int | None = None) -> int | None:
+                  resume_window_id: int | None = None, redirect_proof: tuple | None = None) -> int | None:
     for profile, saved in browser.browser_windows(switch.snapshot_view._browser_state(snapshot)):
         if saved["_native_id"] != item["_native_id"]:
             continue
@@ -697,6 +723,10 @@ def _chrome_claim(snapshot: dict, item: dict, token: str, live: dict, *,
                 "marker": browser._workspace_marker(claim), "window": saved}, profile=profile["profile"], timeout=2)
         if not isinstance(status, dict) or status.get("exists") is not True or type(status.get("window_id")) is not int:
             raise CommandError("Chrome restore claim could not be verified")
+        if redirect_proof is not None and (status.get("created") is not True or status.get("urls_restored") is not True
+                or status.get("group_warnings") != []
+                or (status["window_id"], browser.workspace_redirect_evidence(saved, status)) != redirect_proof):
+            raise CommandError("Chrome redirect evidence changed before native verification")
         matches = [window["_native_id"] for found, window in browser.browser_windows(switch.snapshot_view._browser_state(live))
                    if found["profile"] == profile["profile"] and window.get("_browser_window_id") == status["window_id"]]
         if len(matches) != 1:
@@ -748,6 +778,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     targets = _targets(snapshot, name, shell)
     claimed: set[int] = set()
     assignments = {}
+    redirect_proofs = {}
     trusted_sessions = {name: [identity] for name, identity in (trusted_tmux or {}).items()
                         if identity.get("boot_id") == operations.boot_id()}
     for receipt in receipts.values():
@@ -774,6 +805,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         original = originals.get(str(item["_native_id"]))
         close_proof = _original_close(receipt, epoch, original_boot_id) if original is not None else {}
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
+        redirect_proof = (_redirect_receipt(item, receipt)
+                          if key[0] == "chrome" and preferred is not None and receipt.get("state") == "verified" else None)
         if preferred is None and epoch == shell["enable_epoch"] and original is not None:
             window = switch._everything(shell).get(item["_native_id"])
             if window is not None:
@@ -793,7 +826,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 and not _other_boot(receipt.get("boot_id"))):
             provider = "VS Code" if key[0] == "vscode" else "Chrome"
             raise CommandError(f"Previous {provider} restore attempt is unresolved in an unverified compositor session")
-        matches = [] if editor_resume else _candidate(item, key, items, claimed, preferred)
+        matches = [] if editor_resume else _candidate(item, key, items, claimed, preferred, redirect_proof)
         chrome_resume_id = None
         claim = f"{token}:{key[1]}:{item.get('id')}" if chrome_resume else None
         if chrome_resume and len(matches) == 1:
@@ -816,6 +849,9 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             before_effect()
             status = browser.workspace_resume_status(key[1], item, claim)
             chrome_resume_id = status["window_id"]
+            redirects = browser.workspace_redirect_evidence(item, status)
+            if redirects:
+                redirect_proof = chrome_resume_id, redirects
             local_claims = [row for row, observed_key, _ in items
                             if observed_key[:2] == key[:2] and row.get("_browser_window_id") == chrome_resume_id]
             if len(local_claims) > 1 or any(row["_native_id"] in claimed for row in local_claims):
@@ -831,6 +867,10 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         evidence = None
         if matches:
             current = matches[0]
+            if redirect_proof is not None:
+                before_effect()
+                if _chrome_claim(snapshot, item, token, live, redirect_proof=redirect_proof) != current["_native_id"]:
+                    raise CommandError("Chrome redirect proof no longer identifies the verified window")
             if preferred is None and any(
                 saved["_lifecycle_id"] != item_id and saved["_lifecycle_id"] not in assignments
                 and _matches(saved, saved_key, current, key)
@@ -849,6 +889,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                                     or _editor_handoff(receipt.get("evidence", [])))
             if any(not any(_matches(saved, saved_key, row, observed_key)
                            for saved, saved_key, _ in targets)
+                   and not (chrome_resume and redirect_proof is not None
+                            and _redirect_match(item, key, row, observed_key, redirect_proof))
                    and not (editor_resume and observed_key[:2] == key[:2]
                             and (owned_editor == (row["_native_id"], row.get("_vscode_instance"))
                                  or row.get("_vscode_resume_marker") == marker))
@@ -916,10 +958,16 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 target = next(value for row, _, value in targets_now if row["_lifecycle_id"] == item_id)
                 preferred = evidence[0].native_window_id
                 if key[0] == "chrome":
-                    preferred = _chrome_claim(snapshot, item, token, live, resume_window_id=chrome_resume_id)
+                    if evidence[0].chrome_redirects:
+                        result_proof = evidence[0].chrome_window_id, evidence[0].chrome_redirects
+                        if redirect_proof is not None and result_proof != redirect_proof:
+                            raise CommandError("Chrome redirect proof changed at placement")
+                        redirect_proof = result_proof
+                    preferred = _chrome_claim(snapshot, item, token, live, resume_window_id=chrome_resume_id,
+                                              redirect_proof=redirect_proof)
                 if preferred is None:
                     raise CommandError("Restore did not identify the exact new native window")
-                matches = _candidate(item, key, items, claimed, preferred)
+                matches = _candidate(item, key, items, claimed, preferred, redirect_proof)
                 if len(matches) != 1:
                     raise CommandError("Provider receipt does not identify a matching local window")
                 current = matches[0]
@@ -949,9 +997,13 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         claimed.add(wid)
         witness = _window_witness(_by_id(shell, wid))
         assignments[item_id] = witness
+        if redirect_proof is not None:
+            redirect_proofs[item_id] = redirect_proof
         verified = _receipt("restore", "verified", shell["enable_epoch"], witness=witness, **close_proof)
         if evidence is not None:
             verified["evidence"] = evidence[0].to_dict()
+        elif redirect_proof is not None:
+            verified["evidence"] = receipt["evidence"]
         if key[0] == "terminal":
             if not isinstance(trusted_identity, dict) or _session_record(live, current).get("tmux_identity") != trusted_identity:
                 raise CommandError("The observed terminal has no verified tmux session")
@@ -974,10 +1026,14 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         raise CommandError("Workspace contains unmatched or missing windows")
     for item, key, target in _targets(snapshot, name, shell):
         witness = assignments[item["_lifecycle_id"]]
-        matches = _candidate(item, key, items, set(), witness["id"])
+        matches = _candidate(item, key, items, set(), witness["id"], redirect_proofs.get(item["_lifecycle_id"]))
         if len(matches) != 1:
             raise CommandError("A previously verified window no longer matches its recipe")
         current = matches[0]
+        if (proof := redirect_proofs.get(item["_lifecycle_id"])) is not None:
+            before_effect()
+            if _chrome_claim(snapshot, item, token, live, redirect_proof=proof) != current["_native_id"]:
+                raise CommandError("Chrome redirect proof changed before final workspace verification")
         if _window_witness(_by_id(shell, current["_native_id"])) != witness:
             raise CommandError("A verified restored window changed identity")
         _verify_item(snapshot, live, shell, item, key, target, current)
