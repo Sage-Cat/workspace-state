@@ -12,7 +12,7 @@ from workspace_state import cli, lifecycle, lifecycle_session, lifecycle_store, 
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
 from workspace_state.provider_results import (ProviderCount, ProviderEffectNotStarted, ProviderItemResult,
                                              ProviderRestoreError)
-from workspace_state.util import atomic_json
+from workspace_state.util import CommandError, atomic_json
 from test_lifecycle_session import FRAME, MONITOR, good_evidence, shell, recipe, native
 from test_social_apps import records, placement
 
@@ -330,6 +330,13 @@ class LifecycleControllerTests(TestCase):
         with self.assertRaisesRegex(StateError, "bootstrap"):
             self.controller.set("alpha", "parked")
         self.session.capture_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+        self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+        # A safe-close refusal must not turn the same window into forced parking.
+        self.session.prepare_park.side_effect = CommandError("unsaved editor")
+        self.session.capture_workspace.side_effect = StateError("Close the empty Chrome bootstrap window")
+        with self.assertRaisesRegex(StateError, "bootstrap"):
+            self.controller.set("alpha", "parked")
         self.session.close_workspace.assert_not_called()
         self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
 

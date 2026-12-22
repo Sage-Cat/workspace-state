@@ -97,9 +97,10 @@ class LoginReportTests(unittest.TestCase):
 
     def test_success_is_not_shown_before_finish(self):
         self.report.workspace("main", "ready", "Restored")
-        self.report.workspace("lab", "ready", "Restored")
+        self.report.workspace("lab", "degraded", "Not restored")
         value = self.document()
         self.assertEqual((value["operation_state"], value["overall_state"]), ("running", "running"))
+        self.report.workspace("lab", "ready", "Restored")
         self.report.finish({"main": {"state": "verified"}, "lab": {"state": "verified"}})
         self.assertEqual(self.document()["overall_state"], "ready")
 
