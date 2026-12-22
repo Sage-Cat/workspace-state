@@ -161,6 +161,7 @@ function snapshot(instance, fixture) {
         currentEpochOwnsOld: fixture.oldEpoch ? instance._ownsEpoch(fixture.oldEpoch) : null,
         actorPresent: Boolean(instance._hud),
         workspaceManage: manageSnapshot(instance),
+        workspacePanelLabel: instance._workspaceSwitches?._label?.text ?? null,
         workspaceSlots: global.workspace_manager.get_n_workspaces(),
         workspaceNames: Array.from({length: global.workspace_manager.get_n_workspaces()},
             (_unused, index) => Meta.prefs_get_workspace_name(index)),
