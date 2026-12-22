@@ -1737,11 +1737,15 @@ def _restore_browsers(
                     if not lifecycle_scope or len(selected) != 1 or args.no_place:
                         raise
                     bootstrap = bootstrap_browser_profile(chrome, authority_guard=authority_guard)
-            except BrowserUnavailable as error:
+            except (BrowserUnavailable, ProviderRestoreError) as error:
                 if lifecycle_scope:
                     # Profile startup suppresses native session replay. No
                     # restore request for this saved window has been sent.
-                    raise ProviderEffectNotStarted(str(error)) from error
+                    message = str(error)
+                    if isinstance(error, ProviderRestoreError):
+                        message = ("No saved Chrome window was requested; an empty bootstrap window may remain open: "
+                                   f"{error.__cause__ or error}")
+                    raise ProviderEffectNotStarted(message) from error
                 raise
         connected = set(connected_profiles())
         if not start_browser and not workspace_switch:
