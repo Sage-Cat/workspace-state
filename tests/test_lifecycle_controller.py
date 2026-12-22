@@ -6,10 +6,13 @@ import copy
 import contextlib
 import io
 import json
+import os
 
-from workspace_state import cli, lifecycle, lifecycle_store, storage, workspace_switch
+from workspace_state import cli, lifecycle, lifecycle_session, lifecycle_store, login_status, storage, workspace_switch
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
-from test_lifecycle_session import shell, recipe, native
+from workspace_state.provider_results import ProviderCount, ProviderEffectNotStarted, ProviderItemResult
+from workspace_state.util import atomic_json
+from test_lifecycle_session import FRAME, MONITOR, good_evidence, shell, recipe, native
 from test_social_apps import records, placement
 
 
@@ -279,6 +282,8 @@ class LifecycleControllerTests(TestCase):
 
     def test_activation_pins_recipe_with_scoped_redirect_advisory(self):
         parked = self.controller.set("alpha", "parked")
+        stale = "Recovery may be incomplete after forced parking: Close the archived Kitty dashboard (a/b)"
+        self.store.write(self.alpha, {**parked, "recovery_attention": [stale, "kept"]})
         def restore(name, snapshot, actual, *, before_effect, record, **kwargs):
             before_effect()
             record("one", {"action": "restore", "state": "verified",
@@ -289,8 +294,10 @@ class LifecycleControllerTests(TestCase):
         self.assertIn(parked["checkpoint"], activated["recovery_checkpoints"])
         self.assertEqual(activated["checkpoint"], parked["checkpoint"])
         self.assertEqual(activated["observed"], "active")
+        self.assertNotIn(stale, activated["recovery_attention"])
+        self.assertIn("kept", activated["recovery_attention"])
         updated = recipe()
-        updated["created_at"] = "2026-01-01T00:00:00+00:00"
+        updated["desktop"]["monitors"] = [MONITOR]
         self.session.capture_workspaces.return_value = ({"Alpha": updated}, {})
         self.session.capture_workspaces.side_effect = None
         self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], "verified")
@@ -534,6 +541,8 @@ class LifecycleControllerTests(TestCase):
         state = self.store.read(self.alpha)
         self.assertEqual(state["checkpoint"], before["checkpoint"])
         self.assertEqual(state["observed"], "active")
+        self.assertIn("1 saved window(s) are missing", result["detail"])
+        self.assertIn("checkpoint --accept-closed --workspace alpha", result["detail"])
         self.assertTrue(state["checkpoint_attention"])
         self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.alpha, state)), [11])
         self.session.capture_workspaces.reset_mock()
@@ -812,6 +821,22 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(self.controller.checkpoint(workspace_id="beta")["beta"]["state"], "verified")
         self.assertEqual(self.store.read(self.beta)["checkpoint_attention"], [])
 
+    def test_unmanaged_window_is_named_but_neither_blocks_nor_counts(self):
+        self.desktop.return_value = shell(native(11, app="fixture-office"))
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], "verified")
+        row = self.controller.list()["workspaces"][0]
+        self.assertEqual((row["windows"], row["observed"]), (0, "active"))
+        self.assertIn('Not saved (no recovery provider): window "fixture-office"', row["detail"])
+        self.assertNotIn("differ", row["detail"])
+        self.session.capture_workspace.return_value = recipe()
+        with self.assertRaisesRegex(StateError, "changed after capture"):
+            self.controller.adopt("alpha")  # Only checkpoints tolerate it.
+
+    def test_ending_session_refuses_effects_as_an_abort(self):
+        with patch.object(lifecycle, "_ending", return_value="logging out"), \
+                self.assertRaisesRegex(lifecycle_session.RestoreAbort, "logging out"):
+            self.controller._before_effect(self.alpha, self.store.read(self.alpha))
+
     def test_missing_unrelated_slot_does_not_block_target_checkpoint(self):
         state = shell()
         state["workspaces"] = [item for item in state["workspaces"] if item["name"] != "Beta"]
@@ -877,7 +902,148 @@ class LifecycleControllerTests(TestCase):
                     self.fail("second operation acquired the lock")
 
 
+class LoginBootTests(TestCase):
+    """The first login of a boot on fakes: real controller and session, Chrome not running."""
+
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}))
+        self.workspaces = {key: Workspace(key, key.title()) for key in ("alpha", "beta")}
+        config = Configuration(self.workspaces, {}, {}, True)
+        self.store = Store(root / "lifecycle")
+        self.controller = lifecycle.Controller(config, self.store)
+        self.state, self.files, self.tabs, self.calls, self.connected = shell(), {}, {}, [], []
+        self.on_restore = lambda: None
+        for index, (key, workspace) in enumerate(self.workspaces.items()):
+            snapshot = recipe((11 + index, index, f"file:///example/{key}"))
+            snapshot["browsers"] = {"google_chrome": {"available": True, "errors": [], "profiles": [
+                {"profile": "Default", "app_id": "google-chrome", "windows": [
+                    self.chrome_row(31 + index, index, f"https://example.test/{key}")]}]}}
+            state = initial_state(workspace)
+            state.update(observed="active", observation={"boot_id": "old-boot", "epoch": "old"})
+            self.store.publish(workspace, state, snapshot)
+
+        def sleep(_seconds):
+            self.connected.append("Default")
+
+        for target, name, options in (
+                (lifecycle.desktop, "capture_shell", {"side_effect": lambda: copy.deepcopy(self.state)}),
+                (cli, "_capture_all", {"side_effect": self.capture}),
+                (cli, "_restore", {"side_effect": self.restore}),
+                (cli, "configured_apps", {"return_value": []}),
+                (cli, "request_browser", {"side_effect": self.companion}),
+                (lifecycle.browser, "connected_profiles", {"side_effect": lambda: list(self.connected)}),
+                (lifecycle.browser, "dispose_stale_bootstraps", {"side_effect": self.dispose}),
+                (lifecycle, "time", {"new": Mock(monotonic=lambda: 0., sleep=Mock(side_effect=sleep))}),
+                (lifecycle, "_ending", {"return_value": None}),
+                (lifecycle.state_store, "load_config", {"return_value": config}),
+                (lifecycle.operations, "boot_id", {"return_value": "fixture-boot"}),
+                (lifecycle.lifecycle_hud, "_session_id", {"return_value": "a" * 16})):
+            self.enterContext(patch.object(target, name, **options))
+
+    def chrome_row(self, wid, index, url):
+        return {"id": f"window-{wid}", "_native_id": wid, "_browser_window_id": wid + 50,
+                "workspace": ["Alpha", "Beta"][index], "workspace_index": index,
+                "monitor": {"index": 0, "connector": "HDMI-1"}, "geometry": FRAME, "state": "normal",
+                "type": "normal", "incognito": False, "groups": [],
+                "tabs": [{"url": url, "active": True, "pinned": False, "group": None}]}
+
+    def window(self, wid, index, content, app="nemo"):
+        self.state["windows"].append(native(wid, index, app=app))
+        (self.files if app == "nemo" else self.tabs)[wid] = content
+
+    def capture(self, **kwargs):
+        wanted = [w for w in self.state["windows"] if w["id"] in kwargs["native_window_ids"]]
+        result = recipe(*[(w["id"], w["workspace"], self.files[w["id"]]) for w in wanted if w["id"] in self.files])
+        rows = [self.chrome_row(w["id"], w["workspace"], self.tabs[w["id"]]) for w in wanted if w["id"] in self.tabs]
+        if rows:
+            result["browsers"] = {"google_chrome": {"available": True, "errors": [], "profiles": [
+                {"profile": "Default", "app_id": "google-chrome", "windows": rows}]}}
+        return result
+
+    def restore(self, scoped, args):
+        self.calls.append((args.category, args.workspace))
+        self.on_restore()
+        index = ["Alpha", "Beta"].index(args.workspace)
+        wid = workspace_switch._native_ids(scoped)[0] + 10
+        if args.category == "file-manager":
+            self.window(wid, index, f"file:///example/{args.workspace.lower()}")
+            return {"file-manager": good_evidence(wid)}
+        if not self.connected:  # The visible bootstrap leaves its blank window behind.
+            self.window(40, index, "about:blank#wsctl-bootstrap-" + "a" * 32, app="google-chrome")
+            raise ProviderEffectNotStarted("companion did not connect")
+        self.window(wid, index, f"https://example.test/{args.workspace.lower()}", app="google-chrome")
+        verified = good_evidence(wid).results[0]
+        return {"browsers": ProviderCount(1, [ProviderItemResult(
+            "chrome", "Default", verified.identity, verified.content, verified.placement,
+            native_window_id=wid)])}
+
+    def companion(self, action, payload, **kwargs):
+        if action == "restore_status":
+            return {"exists": True, "window_id": payload["window"]["_native_id"] + 60}
+        return {"cancelled": True}
+
+    def dispose(self, _profile, _guard):
+        self.state["windows"] = [w for w in self.state["windows"] if w["id"] != 40]
+        return 1
+
+    def document(self):
+        return json.loads(login_status.status_path().read_text())
+
+    def receipt_states(self, key):
+        return sorted(row["state"] for row in self.store.read(self.workspaces[key])["receipts"].values())
+
+    def test_second_pass_restores_only_missing_chrome_windows(self):
+        # Chrome's own session replay: a native window that no companion reports yet.
+        self.window(52, 1, "https://example.test/beta", app="google-chrome")
+        outcomes = self.controller.login()
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(self.calls, [("file-manager", "Alpha"), ("browsers", "Alpha"),
+                                      ("file-manager", "Beta"), ("browsers", "Alpha")])
+        self.assertEqual(sorted(w["id"] for w in self.state["windows"]), [21, 22, 41, 52])
+        document = self.document()
+        self.assertEqual((document["operation_state"], document["overall_state"]), ("completed", "ready"))
+        self.assertEqual([(row["state"], row["current"]) for row in document["stages"]], [("ready", 2)] * 2)
+
+    def test_absent_companion_keeps_other_windows_and_names_the_manual_step(self):
+        lifecycle.time.sleep.side_effect = None
+        lifecycle.time.monotonic = Mock(side_effect=[0., 1., lifecycle.COMPANION_WAIT_SECONDS])
+        outcomes = self.controller.login()
+        self.assertEqual([row["state"] for row in outcomes.values()], ["failed", "failed"])
+        self.assertEqual(len(self.calls), 3)  # One Chrome call, no second pass.
+        self.assertEqual(self.receipt_states("alpha"), ["not_started", "verified"])
+        self.assertEqual(self.receipt_states("beta"), ["verified"])
+        self.assertIn(lifecycle.COMPANION_HINT, self.document()["overall_message"])
+
+    def test_abort_stops_before_the_next_request_without_failing_workspaces(self):
+        def abort():
+            context = self.document()["operation_context"]
+            atomic_json(login_status.runtime_root() / "startup-abort.json", {
+                "schema_version": 1, "mode": "startup", "session_id": context["login_generation"],
+                "operation_id": context["operation_id"], "operation_context": context})
+
+        self.on_restore = abort
+        self.assertEqual(self.controller.login(), {})
+        self.assertEqual(self.calls, [("file-manager", "Alpha")])
+        self.assertEqual(self.receipt_states("alpha"), ["verified"])
+        self.assertEqual(self.receipt_states("beta"), [])
+        document = self.document()
+        self.assertEqual((document["operation_state"], [row["state"] for row in document["stages"]]),
+                         ("cancelled", ["degraded"] * 2))
+
+
 class LegacyFenceTests(TestCase):
+    def test_login_refused_before_the_lock_is_reported(self):
+        config = Configuration({"alpha": Workspace("alpha", "Alpha")}, {}, {}, True)
+        with patch.object(lifecycle_store, "load_config", return_value=config), \
+                patch.object(cli, "_wait_for_shell"), \
+                patch.object(lifecycle, "_require_owner", side_effect=StateError("owner unresolved")), \
+                patch.object(lifecycle.lifecycle_hud, "LoginReport") as report, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["lifecycle", "login"]), 2)
+        report.return_value.fail.assert_called_once_with("owner unresolved")
+
     def test_automatic_checkpoint_cli_requests_passive_browser_capture(self):
         workspace = Workspace("alpha", "Alpha")
         config = Configuration({"alpha": workspace}, {}, {}, True)
