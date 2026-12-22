@@ -20,6 +20,7 @@ from .desktop import (
     serialized_identification,
     cancel_expected_window,
     capture_shell,
+    close_window,
     desktop_topology_signature,
     expect_window,
     expected_window_status,
@@ -429,11 +430,24 @@ def ensure_browser_profiles(chrome: dict[str, Any], *, timeout: float = 15,
         launched.append(f"{command_name} ({profile_directory})")
 
     deadline = time.monotonic() + timeout
+    exited = False
+    next_check = time.monotonic() + .5
     while missing and time.monotonic() < deadline:
         time.sleep(0.1)
         missing -= set(connected_profiles())
+        if workspace_switch and launched and missing and time.monotonic() >= next_check:
+            # Linux Chrome without a background app quits after --no-startup-window.
+            # The launcher returns after exec, so no Chrome process means it has exited.
+            next_check = time.monotonic() + .5
+            try:
+                exited = not _chrome_process_present()
+            except BrowserUnavailable:
+                pass
+            if exited:
+                break
     if missing:
-        message = "Chrome companion did not connect for profile(s): " + ", ".join(sorted(missing))
+        message = ("Chrome companion did not connect for profile(s): " + ", ".join(sorted(missing))
+                   + ("; Chrome exited without a window" if exited else ""))
         if unavailable is None:
             raise BrowserProfileConnectionTimeout(message)
         for name in missing:
@@ -524,8 +538,55 @@ def _bootstrap_tab_id(window: dict, url: str) -> int | None:
     return native_tabs[0][0]
 
 
+# Chrome opens a command-line about:blank#fragment as chrome://newtab/, so the
+# bootstrap is a data page whose title carries its launch token into the native
+# window title. The about:blank form remains recognized for older windows.
+BOOTSTRAP_URL = re.compile(r"about:blank#wsctl-bootstrap-([0-9a-f]{32})"
+                           r"|data:text/html,<title>wsctl-bootstrap-([0-9a-f]{32})</title>")
+
+
+def bootstrap_url(token: str) -> str:
+    return f"data:text/html,<title>wsctl-bootstrap-{token}</title>"
+
+
+def _bootstrap_token(url: object) -> str | None:
+    match = BOOTSTRAP_URL.fullmatch(url) if isinstance(url, str) else None
+    return match and (match.group(1) or match.group(2))
+
+
 def is_bootstrap_url(url: object) -> bool:
-    return isinstance(url, str) and re.fullmatch(r"about:blank#wsctl-bootstrap-[0-9a-f]{32}", url) is not None
+    return _bootstrap_token(url) is not None
+
+
+def _close_bootstrap(profile: str, blank: dict, authority_guard: Callable[[], None] | None,
+                     *, epoch: str | None = None) -> None:
+    """Close one unchanged bootstrap window.
+
+    The companion removes the legacy about:blank tab. It accepts no data page,
+    so GNOME closes that window. The caller has seen it as one unchanged tab,
+    and only that tab's random token can title exactly one native window.
+    """
+    native, shell = None, None
+    if not blank["url"].startswith("about:"):
+        shell = capture_shell(timeout=2)
+        if epoch is not None and shell.get("enable_epoch") != epoch:
+            raise BrowserUnavailable("GNOME window epoch changed")
+        token = _bootstrap_token(blank["url"])
+        titled = [window for window in _chrome_shell_windows([], shell)
+                  if f"wsctl-bootstrap-{token}" in str(window.get("title") or "")]
+        if len(titled) != 1 or type(titled[0].get("workspace")) is not int:
+            raise BrowserUnavailable("its native window is missing or ambiguous")
+        native = titled[0]
+    if authority_guard:
+        authority_guard()
+    if native is not None:
+        close_window(native["id"], workspace=native["workspace"],
+                     name=workspace_names(shell=shell)[native["workspace"]],
+                     pid=native["pid"], epoch=shell["enable_epoch"])
+        return
+    response = request_browser("dispose_bootstrap_window", blank, profile=profile, timeout=2)
+    if not isinstance(response, dict) or response.get("disposed") is not True:
+        raise BrowserUnavailable("the companion did not confirm disposal")
 
 
 def dispose_stale_bootstraps(profile: str, authority_guard: Callable[[], None]) -> int:
@@ -550,11 +611,9 @@ def dispose_stale_bootstraps(profile: str, authority_guard: Callable[[], None]) 
     for blank in blanks:
         authority_guard()
         try:
-            response = request_browser("dispose_bootstrap_window", blank, profile=profile, timeout=2)
-            if not isinstance(response, dict) or response.get("disposed") is not True:
-                raise BrowserUnavailable("disposal was not confirmed")
+            _close_bootstrap(profile, blank, None)
             disposed += 1
-        except BrowserUnavailable as error:
+        except (BrowserUnavailable, CommandError) as error:
             print(f"wsctl: Chrome bootstrap window was kept: {error}", file=sys.stderr, flush=True)
     return disposed
 
@@ -582,7 +641,7 @@ def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
     if connected or any(_looks_like_chrome(window) for window in inventory.values()) or _chrome_process_present():
         raise BrowserUnavailable("Chrome is already running; open or reload the companion in the existing profile")
     token = uuid.uuid4().hex
-    url = f"about:blank#wsctl-bootstrap-{token}"
+    url = bootstrap_url(token)
     if authority_guard:
         authority_guard()
     try:
@@ -642,12 +701,11 @@ def dispose_browser_bootstrap(bootstrap: BrowserBootstrap, window: dict, restore
     replacement = workspace_resume_status(bootstrap.profile, window, restore_token, expected_window_id=status["window_id"])
     if replacement.get("workspace_placed") is not True:
         raise BrowserUnavailable("Chrome bootstrap replacement is no longer verified")
-    if authority_guard:
-        authority_guard()
-    response = request_browser("dispose_bootstrap_window", {"window_id": bootstrap.window_id,
-                               "tab_id": bootstrap.tab_id, "url": bootstrap.url}, profile=bootstrap.profile, timeout=2)
-    if not isinstance(response, dict) or response.get("disposed") is not True:
-        raise BrowserUnavailable("Chrome bootstrap disposal was not confirmed")
+    try:
+        _close_bootstrap(bootstrap.profile, {"window_id": bootstrap.window_id, "tab_id": bootstrap.tab_id,
+                                             "url": bootstrap.url}, authority_guard, epoch=bootstrap.epoch)
+    except (BrowserUnavailable, CommandError) as error:
+        raise BrowserUnavailable(f"Chrome bootstrap disposal was not confirmed: {error}") from error
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         current, observed = _bootstrap_inventory()
