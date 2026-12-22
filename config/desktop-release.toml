@@ -5,7 +5,9 @@ name = "workspace-state"
 source = "workspace-state"
 files = ["src/**/*.py", "bin/*", "completions/_wsctl", "applications/*.desktop.in", "chrome-extension/*", "vscode-extension/*.js", "vscode-extension/*.json", "vscode-extension/README.md", "nemo-extension/*.py", "native-messaging/*.in", "systemd/*", "system-integration/wsctl-*", "system-integration/system/**/*.conf", "system-integration/user/**/*.conf", "system-integration/user/*.service", "config/*.toml", "scripts/*.py", "scripts/desktop-release", "pyproject.toml"]
 containers = ["{data}/workspace-state/chrome-extension"]
-chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js"}
+# The companion keeps one worker URL and version while its sources are unchanged: Chrome
+# can retain a registration across releases. sha256 covers chrome-extension/; see docs/deployment.md.
+chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-bb061fc4c3fe92c661010641", sha256="55afcb07fa4ee24c4138c6d3395a40c9308160b0a3e7c87e3a3a628a605fc911"}
 runtime = {kind="coordinator"}
 probes = [
  {name="native-host", runtime={kind="native-host"}},
