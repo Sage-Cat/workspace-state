@@ -18,6 +18,7 @@ from .desktop import (
     serialized_identification,
     cancel_expected_window,
     capture_shell,
+    desktop_topology_signature,
     expect_window,
     expected_window_status,
     move_window_result,
@@ -1259,7 +1260,8 @@ class _Unresolved(set):
 
 
 def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, Any]],
-                   remembered: dict[int, Any] | None = None) -> tuple[dict[int, dict[str, Any]], set[int]]:
+                   remembered: dict[int, Any] | None = None, *,
+                   exact_identity: bool = False) -> tuple[dict[int, dict[str, Any]], set[int]]:
     """Map Chrome windows to native windows; windows that stay ambiguous are set aside.
 
     Chrome titles a window "<active tab title> - Google Chrome", possibly with
@@ -1277,7 +1279,9 @@ def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, An
     open, and only to a native window the title allows and while a complete
     pairing remains. `unresolved.proven` lists the windows the title alone pinned
     to one native window, whose identity is therefore worth remembering. A title that matches no window, or windows that cannot be
-    paired one to one, fail the capture.
+    paired one to one, fail the capture. For `exact_identity`, only a uniquely
+    determined native window is accepted; placement equivalence and other
+    signals cannot establish a native identity.
     """
     candidates = []
     for view in views:
@@ -1286,7 +1290,7 @@ def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, An
         exact = [native for native, title in titles if active and title == active + CHROME_TITLE_SUFFIX]
         noted = [native for native, title in titles if active and title.startswith(active + " - ")
                  and title.endswith(CHROME_TITLE_SUFFIX)]
-        candidates.append(exact or noted)
+        candidates.append(noted if exact_identity else exact or noted)
     if not all(candidates):
         raise BrowserUnavailable("Chrome window titles do not identify each window once; checkpoint preserved")
     if len(views) != len(shell_windows):
@@ -1297,7 +1301,7 @@ def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, An
         raise BrowserUnavailable("Not every native Chrome window matched a companion window by title; checkpoint preserved")
 
     def decided(options: set[Any]) -> bool:
-        return len(options) == 1 or len({_placement_key(by_id[key]) for key in options}) == 1
+        return len(options) == 1 or (not exact_identity and len({_placement_key(by_id[key]) for key in options}) == 1)
 
     proven = {index: next(iter(options)) for index, options in enumerate(possible) if len(options) == 1}
     pinned = {index: key for index, key in (remembered or {}).items()
@@ -1309,7 +1313,7 @@ def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, An
         exact = _possible_natives(narrowed)
         if exact is not None:
             candidates, possible = narrowed, exact
-    if not all(decided(options) for options in possible):
+    if not exact_identity and not all(decided(options) for options in possible):
         open_windows = [index for index, options in enumerate(possible) if not decided(options)]
         for signals in SIGNAL_SETS:
             narrowed = [[native for native in natives if all(agrees(views[index], native) for agrees in signals)]
@@ -1331,7 +1335,24 @@ def _title_matches(views: list[dict[str, Any]], shell_windows: list[dict[str, An
     return matches, unresolved
 
 
-def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str]) -> None:
+def _passive_inventory(profiles: list[dict[str, Any]], shell: dict[str, Any]) -> tuple:
+    """Record the complete Chrome inventory without depending on focus."""
+    if (not shell.get("available") or not shell.get("enable_epoch")
+            or not isinstance(shell.get("windows"), list)):
+        raise BrowserUnavailable("GNOME window inventory unavailable; checkpoint preserved")
+    windows = _chrome_shell_windows(profiles, shell)
+    identities = {window.get("id"): window for window in windows}
+    if len(identities) != len(windows) or any(
+            type(wid) is not int or wid <= 0 or type(window.get("pid")) is not int or window["pid"] <= 0
+            for wid, window in identities.items()):
+        raise BrowserUnavailable("GNOME Chrome window identities are incomplete; checkpoint preserved")
+    return (shell["enable_epoch"], desktop_topology_signature(shell),
+            {wid: (window["pid"], window.get("title"), _placement_fields(window, []))
+             for wid, window in identities.items()})
+
+
+def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str], *,
+                             include_native_ids: bool = False, shell: dict[str, Any] | None = None) -> None:
     """Read placement without markers, focus or tab changes.
 
     Two compositor samples around a fresh companion window list must give the
@@ -1347,16 +1368,32 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str]) -
     # Both samples share one memory, so their consistency check still holds.
     names_by_index = [(str(profile.get("profile") or "Default"), window.get("runtime_window_id"))
                       for profile, window in browser_windows]
-    memory = _remembered_native_pairs()
+    if include_native_ids:
+        profile_names = {str(profile.get("profile") or "Default") for profile in profiles}
+        if (len(profile_names) != len(profiles) or len(set(names_by_index)) != len(names_by_index)
+                or any(type(wid) is not int or wid <= 0 for _, wid in names_by_index)):
+            raise BrowserUnavailable("Chrome companion identities are incomplete; checkpoint preserved")
+    # A lifecycle checkpoint needs native identity proven in the current
+    # compositor epoch. Placement signals and the legacy login cache cannot
+    # establish that identity reliably across a compositor restart.
+    memory = {} if include_native_ids else _remembered_native_pairs()
     remembered = {index: memory[key] for index, key in enumerate(names_by_index) if key in memory}
+    first_shell = capture_shell()
+    if include_native_ids:
+        inventory = _passive_inventory(profiles, first_shell)
+        if shell is not None and inventory != _passive_inventory(profiles, shell):
+            raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
     first = _title_matches([_window_view(window) for window in chrome_windows],
-                           _chrome_shell_windows(profiles, capture_shell()), remembered)
+                           _chrome_shell_windows(profiles, first_shell), remembered, exact_identity=include_native_ids)
     summaries_by_id: dict[tuple[str, Any], dict[str, Any]] = {}
     for profile in profiles:
         name = str(profile.get("profile") or "Default")
         summaries = request_browser("list_windows", {}, profile=name, timeout=2)
         current = {item.get("id"): item for item in summaries if isinstance(item, dict)} \
             if isinstance(summaries, list) else {}
+        if include_native_ids and (not isinstance(summaries, list) or len(current) != len(summaries)
+                or set(current) != {window["runtime_window_id"] for window in profile.get("windows", [])}):
+            raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
         if any(str((current.get(window.get("runtime_window_id")) or {}).get("active_title") or "")
                != _active_title(window) for window in profile.get("windows", [])):
             raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
@@ -1364,15 +1401,23 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str]) -
     views = [_window_view(window, summaries_by_id.get(
                 (str(profile.get("profile") or "Default"), window.get("runtime_window_id"))))
              for profile, window in browser_windows]
-    second = _title_matches(views, _chrome_shell_windows(profiles, capture_shell()), remembered)
+    second_shell = capture_shell()
+    if include_native_ids and inventory != _passive_inventory(profiles, second_shell):
+        raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
+    second = _title_matches(views, _chrome_shell_windows(profiles, second_shell), remembered,
+                            exact_identity=include_native_ids)
     if ({index: native.get("id") for index, native in first[0].items()} !=
             {index: native.get("id") for index, native in second[0].items()}
             or first[1] != second[1]):
         raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
-    _remember_native_pairs([(*names_by_index[index], native) for index, native in second[1].proven.items()
-                            if type(names_by_index[index][1]) is int and type(native) is int])
-    for window in chrome_windows:
-        window.pop("runtime_window_id", None)
+    if not include_native_ids:
+        _remember_native_pairs([(*names_by_index[index], native) for index, native in second[1].proven.items()
+                                if type(names_by_index[index][1]) is int and type(native) is int])
+    for index, window in enumerate(chrome_windows):
+        runtime_id = window.pop("runtime_window_id", None)
+        if include_native_ids and index in second[0]:
+            window["_native_id"] = second[0][index]["id"]
+            window["_browser_window_id"] = runtime_id
     _apply_browser_placements(browser_windows, second[0], names, second[1].options)
 
 
@@ -1428,7 +1473,8 @@ def capture_browser(
     """Capture Chrome windows with their desktop placement.
 
     `by_title` identifies windows by title only, for periodic checkpoints that
-    must not touch the user's windows; an ambiguous title fails the capture.
+    must not touch the user's windows. With `include_native_ids`, only unique
+    title pairings from an unchanged native inventory receive exact identities.
     """
     profiles: list[dict[str, Any]] = []
     errors = []
@@ -1441,10 +1487,9 @@ def capture_browser(
             errors.append(str(error))
     if names is None:
         names = workspace_names()
-    if by_title and include_native_ids:
-        raise ValueError("Native close identity requires an exact browser capture")
     if by_title:
-        _attach_title_placements(profiles, names)
+        _attach_title_placements(profiles, names,
+                                 **({"include_native_ids": True, "shell": shell} if include_native_ids else {}))
     else:
         _attach_desktop_placements(profiles, shell if shell is not None else capture_shell(), names,
                                    **({"include_native_ids": True} if include_native_ids else {}))

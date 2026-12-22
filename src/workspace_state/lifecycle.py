@@ -781,7 +781,7 @@ class Controller:
         return entry
 
     def checkpoint(self, *, initialize: bool = False, prepare: bool = False, final: bool = False, accept_closed: bool = False,
-                   workspace_id: str | None = None) -> dict:
+                   workspace_id: str | None = None, passive_browser: bool = False) -> dict:
         if accept_closed and final:
             raise StateError("a final checkpoint cannot accept closed windows")
         if initialize and (final or accept_closed):
@@ -830,7 +830,8 @@ class Controller:
         external_apps = {workspace.name: workspace.external_app_ids for workspace in selected_workspaces
                          if workspace.external_app_ids}
         recipes, errors = self._session().capture_workspaces([workspace.name for workspace in selected_workspaces],
-                            **({"external_apps": external_apps} if external_apps else {}))
+                            **({"external_apps": external_apps} if external_apps else {}),
+                            **({"passive_browser": True} if passive_browser or final else {}))
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during checkpoint; no recipes were published")
@@ -1746,7 +1747,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
                 return 0
             if command == "checkpoint":
                 return _outcomes(_operation(controller.checkpoint, initialize=args.initialize, prepare=args.prepare, final=args.final,
-                                            accept_closed=args.accept_closed, workspace_id=args.workspace))
+                                            accept_closed=args.accept_closed, workspace_id=args.workspace,
+                                            **({"passive_browser": True} if args.auto else {})))
             if command == "login":
                 return _outcomes(_operation(controller.login))
             if command == "profile":

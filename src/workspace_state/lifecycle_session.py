@@ -92,12 +92,13 @@ def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, fo
     return _identify(recipe)
 
 
-def _capture(shell: dict, windows: dict[int, dict], *, for_close: bool = False) -> dict:
+def _capture(shell: dict, windows: dict[int, dict], *, for_close: bool = False, passive_browser: bool = False) -> dict:
     others = {wid: window for wid, window in windows.items() if not lifecycle_kitty.matches(window)}
     categories = switch._capture_categories(cli, others)
     captured = (cli._capture_all(only=categories, browsers="browsers" in categories,
                                  context=CaptureContext.begin(shell=shell), include_native_ids=True,
                                  native_window_ids=frozenset(others),
+                                 **({"browsers_by_title": True} if passive_browser and "browsers" in categories else {}),
                                  **({"strict_close": True} if for_close and "vscode" in categories else {}))
                 if others else _empty_recipe(shell))
     if len(others) != len(windows):
@@ -108,10 +109,12 @@ def _capture(shell: dict, windows: dict[int, dict], *, for_close: bool = False) 
     return captured
 
 
-def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
+def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_close: bool,
+                    passive_browser: bool = False) -> dict:
     if not windows:
         return _empty_recipe(shell)
-    recipe = _project_capture(_capture(shell, windows, for_close=for_close), slot, windows, for_close=for_close)
+    recipe = _project_capture(_capture(shell, windows, for_close=for_close, passive_browser=passive_browser),
+                              slot, windows, for_close=for_close)
     _targets(recipe, slot["name"], shell)
     return recipe
 
@@ -137,7 +140,8 @@ def capture_workspace(name: str, *, shell=None, for_close: bool = False,
     return snapshot
 
 
-def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[str, ...]] | None = None) -> tuple[dict[str, dict], dict[str, str]]:
+def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[str, ...]] | None = None,
+                       passive_browser: bool = False) -> tuple[dict[str, dict], dict[str, str]]:
     """Share an inventory and provider capture; keep per-workspace failures."""
     shell = desktop.capture_shell()
     external_apps = external_apps or {}
@@ -153,7 +157,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
     capture_error = None
     if windows:
         try:
-            captured = _capture(shell, windows)
+            captured = _capture(shell, windows, passive_browser=passive_browser)
         except (OSError, RuntimeError, ValueError) as error:
             capture_error = str(error)
     current = desktop.capture_shell()
@@ -174,7 +178,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
                     if len(targets) < 2 or (captured is not None and not captured.get("capture_errors")):
                         raise
                     retried = True
-                    recipe = _capture_scoped(shell, slot, group, for_close=False)
+                    recipe = _capture_scoped(shell, slot, group, for_close=False, passive_browser=passive_browser)
                     _check_capture(shell, slot, group, desktop.capture_shell(), external_app_ids=external_apps.get(name, ()))
                 recipes[name] = recipe
             else:
