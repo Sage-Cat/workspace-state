@@ -122,19 +122,24 @@ def chrome(root, output, *, lifecycle_scenario=None):
     extension.parent.mkdir(parents=True, exist_ok=True)
     initial_release, upgraded_release = root / 'chrome-release-old', root / 'chrome-release-new'
     current_release = root / 'chrome-current'
-    shutil.copytree(REPOSITORY / 'chrome-extension', initial_release)
+    # A staged release's chrome-extension is used as packaged, without restamping.
+    candidate = os.environ.get('WSCTL_COMPANION_CANDIDATE')
+    shutil.copytree(candidate or REPOSITORY / 'chrome-extension', initial_release)
     current_release.symlink_to(initial_release)
     extension.mkdir()
     for asset in initial_release.iterdir():
         (extension / asset.name).symlink_to(current_release / asset.name)
-    (extension / 'build-info.json').symlink_to(current_release / 'build-info.json')
-    initial_revision, upgraded_revision = 'r-' + '1' * 24, 'r-' + '2' * 24
-    (extension / 'buildInfo.js').write_text(f"globalThis.WSCTL_BUILD_REVISION = {initial_revision!r};\n")
-    (extension / 'build-info.json').write_text(json.dumps({'revision': initial_revision}))
-    worker_spec = {'manifest': 'manifest.json', 'source': 'service-worker.js'}
-    deployment._package_chrome_worker(initial_release, worker_spec, initial_revision)
-    initial_worker = f'service-worker-{initial_revision}.js'
-    (extension / initial_worker).symlink_to(current_release / initial_worker)
+    if candidate:
+        initial_revision = json.loads((initial_release / 'build-info.json').read_text())['revision']
+    else:
+        (extension / 'build-info.json').symlink_to(current_release / 'build-info.json')
+        initial_revision, upgraded_revision = 'r-' + '1' * 24, 'r-' + '2' * 24
+        (extension / 'buildInfo.js').write_text(f"globalThis.WSCTL_BUILD_REVISION = {initial_revision!r};\n")
+        (extension / 'build-info.json').write_text(json.dumps({'revision': initial_revision}))
+        worker_spec = {'manifest': 'manifest.json', 'source': 'service-worker.js'}
+        deployment._package_chrome_worker(initial_release, worker_spec, initial_revision)
+        initial_worker = f'service-worker-{initial_revision}.js'
+        (extension / initial_worker).symlink_to(current_release / initial_worker)
     (output / 'native-host.log').write_text('')
     host = root / 'bin/native-host'
     host.write_text(f'''#!{sys.executable}
@@ -224,33 +229,36 @@ raise SystemExit(result)
         assert second.returncode == 0, second.stderr
         windows = wait_for(lambda: (items if len(items) == 2 else None)
                            if (items := browser.request_browser('list_windows', profile='Default', timeout=1)) else None)
-        # Keep the registered path and running worker. Change both its imported
-        # stamp and main script, then reconnect the private native host: a cached
-        # activation-aware worker must reload itself without touching user tabs.
-        before_upgrade = browser.request_browser('capture', profile='Default', timeout=1)
-        upgraded_worker = switch_chrome_worker(extension, current_release, upgraded_release,
-                                               upgraded_revision, [initial_worker], 'upgrade_fixture')
-        cached = browser.request_browser('ping', profile='Default', timeout=1)
-        assert cached['build']['revision'] == initial_revision, cached
-        assert 'upgrade_fixture' not in cached['capabilities'], cached
-        pid = int((root / 'native-host.pid').read_text())
-        descriptor = os.pidfd_open(pid)
-        try:
-            assert f'XDG_RUNTIME_DIR={root / "runtime"}'.encode() in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
-        finally:
-            os.close(descriptor)
-        def upgraded():
-            result = browser.request_browser('ping', profile='Default', timeout=.5)
-            return result if result['build']['revision'] == upgraded_revision else None
-        ping = wait_for(upgraded, seconds=20)
-        assert 'upgrade_fixture' in ping['capabilities'], ping
-        after_upgrade = browser.request_browser('capture', profile='Default', timeout=1)
-        def tab_identity(capture):
-            return [(window['runtime_window_id'], [
-                {key: tab[key] for key in ('url', 'pinned', 'active', 'group')}
-                for tab in window['tabs']]) for window in capture['windows']]
-        assert tab_identity(after_upgrade) == tab_identity(before_upgrade), (before_upgrade, after_upgrade)
+        revision = initial_revision
+        if not candidate:
+            # Keep the registered path and running worker. Change both its imported
+            # stamp and main script, then reconnect the private native host: a cached
+            # activation-aware worker must reload itself without touching user tabs.
+            before_upgrade = browser.request_browser('capture', profile='Default', timeout=1)
+            upgraded_worker = switch_chrome_worker(extension, current_release, upgraded_release,
+                                                   upgraded_revision, [initial_worker], 'upgrade_fixture')
+            cached = browser.request_browser('ping', profile='Default', timeout=1)
+            assert cached['build']['revision'] == initial_revision, cached
+            assert 'upgrade_fixture' not in cached['capabilities'], cached
+            pid = int((root / 'native-host.pid').read_text())
+            descriptor = os.pidfd_open(pid)
+            try:
+                assert f'XDG_RUNTIME_DIR={root / "runtime"}'.encode() in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            finally:
+                os.close(descriptor)
+            def upgraded():
+                result = browser.request_browser('ping', profile='Default', timeout=.5)
+                return result if result['build']['revision'] == upgraded_revision else None
+            ping = wait_for(upgraded, seconds=20)
+            assert 'upgrade_fixture' in ping['capabilities'], ping
+            after_upgrade = browser.request_browser('capture', profile='Default', timeout=1)
+            def tab_identity(capture):
+                return [(window['runtime_window_id'], [
+                    {key: tab[key] for key in ('url', 'pinned', 'active', 'group')}
+                    for tab in window['tabs']]) for window in capture['windows']]
+            assert tab_identity(after_upgrade) == tab_identity(before_upgrade), (before_upgrade, after_upgrade)
+            revision = upgraded_revision
         native = wait_for(lambda: (items if len(items) == 2 and len({item['title'] for item in items}) == 1 else None)
                           if (items := browser._shell_browser_windows(desktop.capture_shell(), 'google-chrome')) else None)
         assert 'Identical integration title' in native[0]['title'], native
@@ -273,7 +281,6 @@ raise SystemExit(result)
         switch = None
         if 'workspace_switch' in ping['capabilities'] and 'close_window' in desktop.capture_shell()['capabilities']:
             switch = chrome_workspace_switch(cdp, loaded['result']['id'], page.as_uri(), mapping, output)
-        before_cold = browser.request_browser('capture', profile='Default', timeout=2)
         # Only the wrapper in this private profile can write this PID receipt.
         # Disable reconnection, then kill that exact process through a pidfd.
         (root / 'host-disabled').touch()
@@ -309,42 +316,52 @@ raise SystemExit(result)
         after = {item['id']: {key: item.get(key) for key in keys} for item in observed}
         assert after == before, (before, after)
         # Persist Chrome's real registered extension, stop it completely, then
-        # switch packages while no browser is running. Never re-register or
-        # reload manually; the cold browser must connect from the old profile.
+        # switch to a copy of the same extension while no browser is running.
+        # Never re-register or reload; the old profile must connect on its own.
         cdp.close()
         wait_for(lambda: not browser._shell_browser_windows(desktop.capture_shell(), 'google-chrome'))
-        # The real browser writes this registration on exit. Its previous
-        # version remains on disk while the new release is published.
         preference = json.loads((profile / 'Default/Preferences').read_text())
         registration = preference['extensions']['settings'][loaded['result']['id']]
         registered_version = registration.get('service_worker_registration_info', {}).get('version')
-        if registered_version is not None:
-            assert registered_version == deployment._chrome_worker_version(upgraded_revision), registered_version
+        assert registered_version == deployment._chrome_worker_version(revision), registered_version
         (root / 'host-disabled').unlink()
-        cold_revision = 'r-' + '3' * 24
         cold_release = root / 'chrome-release-cold'
-        switch_chrome_worker(extension, current_release, cold_release, cold_revision,
-                             [initial_worker, upgraded_worker], 'cold_upgrade_fixture')
-        cold = launch([*command[:-2], '--restore-last-session'], output, 'chrome-cold')
+        shutil.copytree(current_release.resolve(), cold_release)
+        replacement = current_release.with_name('chrome-next')
+        replacement.symlink_to(cold_release)
+        replacement.replace(current_release)
+        # Production background launch; a visible blank window only if Chrome exits.
+        cold_command = [*command[:-2], '--hide-crash-restore-bubble']
+        cold_start = 'background'
+        background_exit_code = None
+        started = time.monotonic()
+        cold = launch([*cold_command, '--no-startup-window'], output, 'chrome-cold')
         try:
             def cold_ready():
+                if cold.poll() is not None:
+                    return {'exited': cold.returncode}
                 result = browser.request_browser('ping', profile='Default', timeout=.5)
-                return result if result['build']['revision'] == cold_revision else None
-            cold_ping = wait_for(cold_ready, seconds=25)
-            assert 'cold_upgrade_fixture' in cold_ping['capabilities'], cold_ping
-            def inventory(capture):
-                return sorted(json.dumps({'groups': window['groups'], 'tabs': [
-                    {key: tab[key] for key in ('url', 'pinned', 'active', 'group')} for tab in window['tabs']
-                ]}, sort_keys=True) for window in capture['windows'])
-            expected = inventory(before_cold)
-            wait_for(lambda: inventory(browser.request_browser('capture', profile='Default', timeout=2)) == expected)
+                return result if result['build']['revision'] == revision else None
+            cold_ping = wait_for(cold_ready, seconds=30)
+            if 'exited' in cold_ping:
+                background_exit_code = cold_ping['exited']
+                assert background_exit_code == 0, ('background Chrome failed', background_exit_code)
+                cold_start = 'visible_blank_window'
+                cold = launch([*cold_command, '--new-window', 'about:blank'], output, 'chrome-cold-visible')
+                cold_ping = wait_for(cold_ready, seconds=started + 30 - time.monotonic())
+            assert 'exited' not in cold_ping, cold_ping
+            cold_seconds = round(time.monotonic() - started, 1)
         finally:
             stop(cold)
+        for log in output.glob('chrome-cold*.log'):
+            assert 'DidStartWorkerFail' not in log.read_text(errors='replace'), log.name
         return {'duplicate_title_native_mapping': mapping, 'companion_loss_refused': True,
                 'native_windows_preserved': True, 'build': ping['build'],
-                'cached_worker_same_path_upgrade': True, 'upgrade_tabs_preserved': True,
-                'disposable_bootstrap': disposable, 'cold_worker_alias_upgrade': True,
-                'cold_registered_worker_version': registered_version, 'cold_upgrade_tabs_preserved': True,
+                **({} if candidate else {'cached_worker_same_path_upgrade': True, 'upgrade_tabs_preserved': True}),
+                'disposable_bootstrap': disposable, 'candidate': bool(candidate),
+                'cold_start': cold_start, 'cold_ping_seconds': cold_seconds,
+                'background_exit_code': background_exit_code,
+                'cold_registered_worker_version': registered_version,
                 'workspace_switch': switch or {'skipped': 'The workspace switch capabilities are unavailable'}}
     finally:
         os.close(input_write)

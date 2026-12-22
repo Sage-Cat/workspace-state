@@ -36,6 +36,23 @@ The output directory must be outside `/tmp` so the synthetic editor project
 exercises the ordinary nonvolatile-project capture policy. No reboot or live
 application profile is involved.
 
+The Chrome case of `--companions` ends with a cold start: it stops the
+disposable Chrome, replaces the release directory with a copy of the same
+extension and launches Chrome with the production background arguments, or with
+a visible blank window if it exits with code 0 (recorded as
+`background_exit_code`; any other code fails the case). The companion must
+connect within 30 seconds from its registered worker version. To check a staged
+release, set `WSCTL_COMPANION_CANDIDATE` to its
+`components/workspace-state/chrome-extension` directory; its bytes are used
+without restamping and the in-place upgrade step is skipped. A skipped Chrome
+case is not a pass.
+
+Limits: Google Chrome allows automated loading of an unpacked extension only
+through CDP `Extensions.loadUnpacked`, so registration differs from a host
+install. A release that changes the worker URL is not tested, and a pass is not
+evidence about a real host. A pass with `cold_start` set to
+`visible_blank_window` does not prove the background path.
+
 See [Testing](../../docs/testing.md) for prerequisites, isolation, exact checks,
 evidence requirements, and the recorded validation results.
 
