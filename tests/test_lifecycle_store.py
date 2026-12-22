@@ -27,7 +27,10 @@ class LifecycleStoreTests(TestCase):
     def test_independent_generations_and_integrity(self):
         a = self.store.publish(self.one, initial_state(self.one), snapshot())
         b = self.store.publish(self.two, initial_state(self.two), snapshot("Research"))
-        next_a = self.store.publish(self.one, a, snapshot(created_at="new"))
+        same = self.store.publish(self.one, a, snapshot(created_at="later"))
+        self.assertEqual((same["checkpoint"], same["last_good"]), (a["checkpoint"], None))
+        changed = {"workspace_names": ["Writing"], "shell_companion": True}
+        next_a = self.store.publish(self.one, same, snapshot(created_at="new", desktop=changed))
         self.assertEqual(next_a["last_good"], a["checkpoint"])
         self.assertEqual(self.store.recipe(self.one, next_a)["created_at"], "new")
         self.assertNotIn("created_at", self.store.recipe(self.one, next_a, last_good=True))

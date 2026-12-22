@@ -24,6 +24,7 @@ class LoginReportTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory.name}))
         self.session = self.enterContext(patch.object(lifecycle_hud, "_session_id", return_value=SESSION))
+        self.enterContext(patch.dict(os.environ, {"INVOCATION_ID": "service-run"}))
         self.report = lifecycle_hud.LoginReport([("main", "Main", 2), ("lab", "Lab", 1)])
 
     def document(self):
@@ -59,6 +60,9 @@ class LoginReportTests(unittest.TestCase):
         self.assertEqual((value["operation_state"], value["overall_state"]), ("failed", "failed"))
         self.assertEqual((value["stages"][0]["current"], value["stages"][1]["message"]), (2, "no window"))
         self.assertIn("Retry later", value["overall_message"])
+        skipped = lifecycle_hud.LoginReport([("lab", "Lab", 1)])
+        skipped.finish({"lab": {"state": "skipped"}})
+        self.assertEqual((self.states(), self.document()["overall_state"]), (["degraded"], "degraded"))
 
     def test_abort_of_this_operation_only_ends_as_cancelled(self):
         self.abort(operations.OperationContext.create(SESSION, "startup"))
@@ -77,6 +81,10 @@ class LoginReportTests(unittest.TestCase):
         self.assertEqual(login_status.status_path().read_bytes(), before)
 
     def test_finalize_fails_only_an_unfinished_lifecycle_status(self):
+        live = login_status.status_path().read_bytes()
+        with patch.dict(os.environ, {"INVOCATION_ID": "refused-service-run"}):
+            lifecycle_hud.finalize()  # Its own start was refused while another run holds the lock.
+        self.assertEqual(login_status.status_path().read_bytes(), live)
         with patch.dict(os.environ, {"SERVICE_RESULT": "timeout"}):
             lifecycle_hud.main(["--finalize"])
         value = self.document()

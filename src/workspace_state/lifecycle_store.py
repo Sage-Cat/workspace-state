@@ -529,7 +529,9 @@ class Store:
                             key = found[0] + ":" + found[1]
                             retained[key] = {"conversation": record(pane), "session": session["name"],
                                              "window": window["index"], "pane": pane["index"], "cwd": pane["cwd"]}
-        if old == digest:
+        # A new capture time alone must not rotate distinct generations out of history.
+        if old == digest or (previous is not None
+                             and {**previous, "created_at": None} == {**snapshot, "created_at": None}):
             return self.write(workspace, state)
         directory = self._checkpoint_path(workspace, digest).parent
         _private_directory(self.root)

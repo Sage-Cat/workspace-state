@@ -16,7 +16,7 @@ from .util import atomic_json
 BUDGET = 26 * 60  # TimeoutStartSec of wsctl-lifecycle-restore.service
 PRODUCER = "lifecycle"  # --finalize never closes another producer's document
 STOPPED = "Stopped by user; partial restored state preserved"
-OUTCOME_STATES = {"verified": "ready", "failed": "failed", "skipped": "skipped"}
+OUTCOME_STATES = {"verified": "ready", "failed": "failed"}  # A skipped stage was not restored.
 
 
 def _session_id() -> str:
@@ -34,6 +34,11 @@ def _session_id() -> str:
 def _set_stage(stage: dict, state: str, message: str) -> None:
     stage.update(state=state, message=message)
     login_status._record_stage_event(stage, state, message)
+
+
+def _stage(identifier: str, name: str, total: int) -> dict:
+    return {"id": identifier, "label": name, "state": "pending", "message": "Pending",
+            "current": 0, "total": total, "events": []}
 
 
 def _publish(document: dict, event: str | None = None) -> None:
@@ -68,14 +73,13 @@ class LoginReport:
         now = login_status._now()
         self._document = {
             "schema_version": login_status.SCHEMA_VERSION, "mode": "startup", "producer": PRODUCER,
+            "invocation_id": os.environ.get("INVOCATION_ID"),
             "session_id": self.context.login_generation, "operation_id": self.context.operation_id,
             "operation_context": self.context.to_dict(), "operation_state": "running",
             "show_startup_hud": True, "cancelled": False, "started_at": now,
             "overall_state": "running", "overall_message": "Restoring workspaces",
             "error_log_path": str(login_status.log_path()),
-            "stages": [{"id": identifier, "label": name, "state": "pending", "message": "Pending",
-                        "current": 0, "total": total, "events": []}
-                       for identifier, name, total in workspaces],
+            "stages": [_stage(*workspace) for workspace in workspaces],
         }
         _publish(self._document, "Restoring workspaces")
 
@@ -105,6 +109,10 @@ class LoginReport:
         if not self._running():
             return
         stopped = self.aborted()
+        # A parked workspace gets a stage only when its verification failed.
+        staged = {stage["id"] for stage in self._document["stages"]}
+        self._document["stages"] += [_stage(identifier, identifier, 0) for identifier, outcome in outcomes.items()
+                                     if outcome.get("state") == "failed" and identifier not in staged]
         for stage in self._document["stages"]:
             outcome = outcomes.get(stage["id"], {})
             state = OUTCOME_STATES.get(outcome.get("state"), "degraded")
@@ -141,7 +149,9 @@ def finalize() -> None:
     """Close a status that its ended (killed or timed out) service left running."""
     try:
         document = json.loads(login_status.status_path().read_text())
-        if document.get("producer") != PRODUCER or document.get("operation_state") != "running":
+        # ExecStopPost shares ExecStart's INVOCATION_ID; a manual run's live document does not.
+        if (document.get("producer") != PRODUCER or document.get("operation_state") != "running"
+                or document.get("invocation_id") != os.environ.get("INVOCATION_ID")):
             return
         result = os.environ.get("SERVICE_RESULT", "unknown")
         _fail(document, f"Workspace restoration ended without completion: {result}")
