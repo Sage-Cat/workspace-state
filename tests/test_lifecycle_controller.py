@@ -324,6 +324,15 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(restored["observed"], "parked")
         self.session.prepare_park.assert_called_once()
 
+    def test_parking_with_a_leftover_bootstrap_window_closes_nothing(self):
+        self.session.prepare_park.side_effect = StateError("Close the empty Chrome bootstrap window")
+        before = self.store.read(self.alpha)
+        with self.assertRaisesRegex(StateError, "bootstrap"):
+            self.controller.set("alpha", "parked")
+        self.session.capture_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+        self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+
     def test_login_skips_parked_and_interrupted_and_keeps_other(self):
         self.controller.set("alpha", "parked")
         beta = self.store.read(self.beta)
@@ -1052,6 +1061,19 @@ class LoginBootTests(TestCase):
         self.assertEqual(document["overall_state"], "failed")
         self.assertEqual([(row["id"], row["state"], row["message"]) for row in document["stages"]][-1],
                          ("beta", "failed", "unexpected windows"))
+
+    def test_abort_during_the_second_pass_keeps_the_first_pass_failures(self):
+        apply = self.controller.set
+
+        def set_until_connected(identifier, desired):
+            if self.connected:
+                raise lifecycle_session.RestoreAbort("stopped")
+            return apply(identifier, desired)
+
+        with patch.object(self.controller, "set", side_effect=set_until_connected):
+            outcomes = self.controller.login()
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "failed", "beta": "failed"})
 
     def test_abort_stops_before_the_next_request_without_failing_workspaces(self):
         def abort():

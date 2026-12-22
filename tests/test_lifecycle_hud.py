@@ -95,6 +95,14 @@ class LoginReportTests(unittest.TestCase):
         lifecycle_hud.finalize()
         self.assertEqual(json.loads(login_status.status_path().read_text()), foreign)
 
+    def test_success_is_not_shown_before_finish(self):
+        self.report.workspace("main", "ready", "Restored")
+        self.report.workspace("lab", "ready", "Restored")
+        value = self.document()
+        self.assertEqual((value["operation_state"], value["overall_state"]), ("running", "running"))
+        self.report.finish({"main": {"state": "verified"}, "lab": {"state": "verified"}})
+        self.assertEqual(self.document()["overall_state"], "ready")
+
     def test_status_failures_never_reach_restoration(self):
         with patch.object(lifecycle_hud, "atomic_json", side_effect=OSError("full")):
             self.report.workspace("main", "ready", "Done")

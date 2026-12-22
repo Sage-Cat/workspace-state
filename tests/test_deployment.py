@@ -738,6 +738,13 @@ uuid = "input-source-popup-guard@sagecat.local"
         self.assertEqual(components['lg-edge-warp']['profile'], 'host')
         self.assertNotIn('50-nvidia-kms-compat.conf', str(components['host-integration']['install']))
 
+    def test_real_manifest_chrome_pin_matches_the_extension_sources(self):
+        repository = Path(__file__).resolve().parents[1]
+        manifest = release.load_manifest(repository / 'config/desktop-release.toml')
+        component = next(item for item in manifest['components'] if item['name'] == 'workspace-state')
+        records, _ = release._inventory({'components': [{**component, 'source': str(repository)}]}, repository)
+        release._check_chrome_pin(component, records['workspace-state']['files'])
+
     def test_runtime_query_is_only_scoped_get_state(self):
         response = type('Response', (), {'returncode': 0, 'stdout': '(\'{"build":{"revision":"x"}}\',)', 'stderr': ''})()
         with patch.object(release.subprocess, 'run', return_value=response) as run:

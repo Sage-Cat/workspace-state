@@ -11,6 +11,7 @@ from workspace_state import cli, desktop, lifecycle_session as session, social_a
 from workspace_state.provider_results import (
     EvidenceState, PhaseEvidence, ProviderCount, ProviderEffectNotStarted, ProviderItemResult, ProviderRestoreError,
 )
+from workspace_state.lifecycle_store import StateError
 from workspace_state.util import CommandError
 
 NAMES = ["Alpha", "Beta"]
@@ -1513,7 +1514,7 @@ class LifecycleSessionTests(unittest.TestCase):
                 patch.object(cli, "_restore", side_effect=effect) as restore:
             self.restore(recipe((11, 0, "file:///example/11")))
             restore.assert_called_once()
-        with self.assertRaisesRegex(CommandError, "bootstrap"):
+        with self.assertRaisesRegex(StateError, "bootstrap"):
             session.prepare_park("Alpha", "token")
         with self.assertRaisesRegex(CommandError, "bootstrap"):
             session.capture_workspace("Alpha")
