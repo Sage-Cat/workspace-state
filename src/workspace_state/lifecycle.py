@@ -1553,7 +1553,6 @@ class Controller:
             report.note("Restoring workspaces")
             for workspace in failed:
                 abort_check()
-                del outcomes[workspace.id]
                 self._login_workspace(workspace, outcomes)
         return COMPANION_HINT if connected != waiting else None
 

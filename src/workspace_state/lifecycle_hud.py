@@ -95,6 +95,8 @@ class LoginReport:
                     stage["current"] = stage["total"] if current is None else current
                 _set_stage(stage, state, message)
                 login_status._recompute(self._document)
+                if self._document["overall_state"] == "ready":  # parked checks may remain; finish() decides
+                    self._document["overall_state"] = "running"
                 _publish(self._document, f"{stage['label']}: {state}: {message}")
 
     def note(self, message: str) -> None:

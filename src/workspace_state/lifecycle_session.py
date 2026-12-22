@@ -70,7 +70,7 @@ def _has_bootstrap_tab(window: dict) -> bool:
 
 def _refuse_bootstrap(recipe: dict) -> None:
     if any(_has_bootstrap_tab(row) for _, row in browser.browser_windows(switch.snapshot_view._browser_state(recipe))):
-        raise CommandError("Close the empty Chrome bootstrap window; the previous checkpoint is retained")
+        raise StateError("Close the empty Chrome bootstrap window; the previous checkpoint is retained")
 
 
 def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = (), unmanaged_ok: bool = False,
