@@ -119,7 +119,9 @@ the `chrome-extension/` sources. While they are unchanged, every release package
 byte-identical extension files, so the registered worker URL, version and build
 stamps do not move and no extension reload is needed. Doctor compares the running
 companion and Chrome's registered version with the pinned revision, not with the
-release revision.
+release revision. The pin's `sha256` covers only the `chrome-extension/` sources,
+so a change to companion packaging code (the worker header, the build stamps or
+the version calculation) also needs a new pin.
 
 A changed extension without a new pin fails `stage`. A new pin changes the worker
 URL, and Chrome can keep its previous registration across a browser restart.
