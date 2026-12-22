@@ -101,6 +101,57 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(record["windows"], [])
         self.assertIn("foreground", errors[1])
 
+    def nested_window(self):
+        self.children[100].append(200)
+        self.children[200] = [201]
+        self.children[201] = [202]
+        self.identities.update({
+            200: _ProcessIdentity(100, 200, 200, 200, 0, -1, "/dev/null"),
+            201: _ProcessIdentity(200, 201, 201, 201, 2, 202, "/dev/pts/2"),
+            202: _ProcessIdentity(201, 202, 202, 201, 2, 202, "/dev/pts/2"),
+        })
+        self.images.update({200: KITTY, 201: Path("/usr/bin/zsh"), 202: DECK})
+        self.scope.side_effect = lambda pid, *_: SCOPE if pid == 102 else {**SCOPE, "group": "other"}
+        return {**window(2, pid=200, space=1), "geometry_relative": FRAME}
+
+    def test_native_nested_kitty_windows_capture_their_independent_dashboards(self):
+        child = self.nested_window()
+        record, errors = self.capture({**window(), "geometry_relative": FRAME}, child)
+        self.assertEqual(errors, {})
+        self.assertEqual({row["_native_id"]: row["dashboard"] for row in record["windows"]},
+                         {1: SCOPE, 2: {**SCOPE, "group": "other"}})
+
+    def test_unproven_or_shared_nested_kitty_cannot_be_excluded(self):
+        child = self.nested_window()
+        first = {**window(), "geometry_relative": FRAME}
+        for native_windows in ([first], [first, child, window(3, pid=200, space=1)]):
+            with self.subTest(count=len(native_windows)):
+                record, errors = kitty.capture(desktop(*native_windows), {1: first}, proc_root=self.proc)
+                self.assertEqual(record["windows"], [])
+                self.assertIn("exactly one", errors[1])
+
+    def test_nested_dashboard_activity_does_not_change_parent_capture(self):
+        child = self.nested_window()
+        first = {**window(), "geometry_relative": FRAME}
+        self.tree.side_effect = [self.children, {**self.children, 202: [203]}]
+        record, errors = kitty.capture(desktop(first, child), {1: first}, proc_root=self.proc)
+        self.assertEqual(errors, {})
+        self.assertEqual(record["windows"], [item()])
+
+    def test_parent_with_independent_kitty_window_cannot_close(self):
+        child = self.nested_window()
+        first = window()
+        with self.assertRaisesRegex(CommandError, "independent native window"):
+            kitty.require_safe_close(desktop(first, child), first, proc_root=self.proc)
+
+    def test_unverified_terminal_pane_cannot_close(self):
+        first = window()
+        self.children[100].append(105)
+        self.identities[105] = _ProcessIdentity(100, 105, 105, 105, 5, 105, "/dev/pts/5")
+        self.images[105] = Path("/usr/bin/zsh")
+        with self.assertRaisesRegex(CommandError, "another pane"):
+            kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
+
 class RecipeTests(unittest.TestCase):
     def test_scope_requires_exact_executable_and_open_profile(self):
         with tempfile.TemporaryDirectory() as directory:

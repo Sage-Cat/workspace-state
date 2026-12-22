@@ -71,6 +71,22 @@ class ForcedParkingTests(unittest.TestCase):
         self.force.assert_not_called()
         self.assertEqual(self.receipts["forced-window-1"]["state"], "verified")
 
+    def test_kitty_guard_protects_parent_before_forced_park_and_retry(self):
+        parent = window(1, app_id="kitty")
+        child = window(2, workspace=1, app_id="kitty")
+        self.shell["windows"] = [parent, child]
+        with patch.object(park.lifecycle_kitty, "require_safe_close") as safe:
+            entry = park.prepare("Alpha", "fixture-token")
+            safe.side_effect = CommandError("Kitty owns another independent native window")
+            with self.assertRaisesRegex(CommandError, "another independent native window"):
+                park.prepare("Alpha", "fixture-token")
+            with self.assertRaisesRegex(CommandError, "another independent native window"):
+                self.park(entry)
+        self.close_native.assert_not_called()
+        self.force.assert_not_called()
+        self.prepare_scope.assert_not_called()
+        self.assertEqual(self.shell["windows"], [parent, child])
+
     def test_absent_same_epoch_native_close_receipt_is_verified_without_replay(self):
         self.shell["windows"] = [window(1), window(2, workspace=1)]
         entry = park.prepare("Alpha", "fixture-token")

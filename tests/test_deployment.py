@@ -3,10 +3,12 @@ import errno
 import json
 import tomllib
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -728,6 +730,70 @@ uuid = "input-source-popup-guard@sagecat.local"
         self.assertLessEqual(now[0], 2)
         self.assertLess(probe.call_count, 20)
         self.assertIn('deadline', result['unavailable'])
+        self.assertNotIn('build', result)
+
+    def test_vscode_runtime_ignores_refused_socket_beside_real_live_peer(self):
+        from workspace_state import vscode
+        root = self.locations.runtime / 'workspace-state/vscode'
+        root.parent.mkdir(parents=True, mode=0o700)
+        root.mkdir(mode=0o700)
+        stale = root / ('a' * 32 + '.sock')
+        live = root / ('b' * 32 + '.sock')
+        with socket.socket(socket.AF_UNIX) as closed:
+            closed.bind(str(stale))
+            stale.chmod(0o600)
+        spec = {'kind': 'vscode', 'runtime_directory': str(root.parent)}
+        with patch.object(vscode, 'runtime_root', return_value=root):
+            self.assertIn('unavailable', release._runtime_state(spec))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(live))
+                live.chmod(0o600)
+                server.listen()
+                server.settimeout(2)
+                requests = []
+
+                def serve_state():
+                    with server.accept()[0] as connection:
+                        with connection.makefile('rb') as stream:
+                            requests.append(json.loads(stream.readline()))
+                        reply = {'ok': True, 'result': {'instance': live.stem, 'pid': os.getpid(),
+                            'version': 1, 'build': {'revision': 'loaded-editor'},
+                            'capabilities': ['runtime_build']}}
+                        connection.sendall((json.dumps(reply) + '\n').encode())
+
+                worker = threading.Thread(target=serve_state)
+                worker.start()
+                try:
+                    result = release._runtime_state(spec)
+                finally:
+                    worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(requests, [{'version': 1, 'method': 'state'}])
+                self.assertEqual(result['build']['revision'], 'loaded-editor')
+                self.assertEqual(result['instances'], 1)
+                self.assertNotIn('unavailable', result)
+        self.assertTrue(stale.is_socket())  # diagnostics must not remove endpoints
+
+    def test_vscode_runtime_skips_vanished_endpoints_but_keeps_real_errors_and_mixed_builds(self):
+        from workspace_state import vscode
+        root = self.locations.runtime / 'workspace-state/vscode'
+        root.mkdir(parents=True)
+        for name in ('a', 'b', 'c'):
+            (root / (name * 32 + '.sock')).touch()
+        spec = {'kind': 'vscode', 'runtime_directory': str(root.parent)}
+        one = {'build': {'revision': 'one'}, 'version': 1}
+        two = {'build': {'revision': 'two'}, 'version': 1}
+        vanished = FileNotFoundError(errno.ENOENT, 'vanished endpoint')
+        with patch.object(vscode, '_request', side_effect=[vanished, one, two]):
+            result = release._runtime_state(spec)
+        self.assertTrue(result['mixed_builds'])
+        self.assertEqual(result['instances'], 2)
+        self.assertIsNone(result['build']['revision'])
+        denied = PermissionError(errno.EACCES, 'unsafe endpoint')
+        with patch.object(vscode, '_request', side_effect=[vanished, one, denied]):
+            result = release._runtime_state(spec)
+        self.assertIn('unsafe endpoint', result['unavailable'])
+        self.assertEqual(result['instances'], 1)
         self.assertNotIn('build', result)
 
     def test_doctor_flags_checkout_registered_chrome_for_reregistration(self):

@@ -235,7 +235,8 @@ class ApplicationProcessIdentityTests(unittest.TestCase):
             metadata.return_value = Mock(**info)
             executable.return_value = "/usr/local/bin/Viber"
             self.assertEqual(force._member(10), (identity, executable.return_value))
-            for target in ("/usr/bin/tmux (deleted)", "/usr/bin/gnome-shell", "/usr/lib/systemd/systemd"):
+            for target in ("/usr/bin/tmux (deleted)", "/usr/bin/gnome-shell", "/usr/lib/systemd/systemd",
+                           "/opt/kitty/bin/kitty", "/opt/agent-deck/agent-deck"):
                 executable.return_value = target
                 with self.assertRaisesRegex(CommandError, "protected"):
                     force._member(10)
