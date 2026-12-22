@@ -441,6 +441,43 @@ class LifecycleSessionTests(unittest.TestCase):
         self.enterContext(patch.object(session, "_observe", side_effect=observe))
         return snapshot, inherited
 
+    def test_chrome_companion_timeout_before_restore_is_retryable(self):
+        snapshot, _ = self.chrome_resume_fixture()
+        self.receipts.clear()
+        message = "Chrome companion did not connect for profile(s): Default"
+        with (patch.object(cli, "ensure_browser_profiles",
+                           side_effect=session.browser.BrowserUnavailable(message)) as ensure,
+              patch.object(cli, "restore_browser") as restore,
+              patch.object(cli, "stale_recipe_message", return_value="advisory")):
+            for _ in range(2):
+                with self.assertRaises(ProviderEffectNotStarted) as failure:
+                    self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+                self.assertEqual(str(failure.exception), message)
+                self.assertEqual(self.receipts["window-1"]["state"], "not_started")
+            self.assertEqual(ensure.call_count, 2)
+            restore.assert_not_called()
+
+    def test_chrome_failure_after_window_request_remains_unresolved(self):
+        snapshot, _ = self.chrome_resume_fixture()
+        self.receipts.clear()
+        message = "Chrome companion did not connect for profile(s): Default"
+        with (patch.object(cli, "ensure_browser_profiles"),
+              patch.object(cli, "connected_profiles", return_value=["Default"]),
+              patch.object(cli, "browser_companion_info", return_value={
+                  "protocol_version": cli.BROWSER_PROTOCOL_VERSION,
+                  "capabilities": list(cli.BROWSER_REQUIRED_CAPABILITIES)}),
+              patch.object(cli, "restore_browser",
+                           side_effect=session.browser.BrowserUnavailable(message)) as restore,
+              patch.object(session.browser, "workspace_resume_status",
+                           side_effect=session.browser.BrowserUnavailable("missing claim"))):
+            with self.assertRaises(ProviderRestoreError) as failure:
+                self.restore(snapshot)
+            self.assertNotIsInstance(failure.exception, ProviderEffectNotStarted)
+            self.assertEqual(self.receipts["window-1"]["state"], "failed")
+            with self.assertRaisesRegex(session.browser.BrowserUnavailable, "missing claim"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            restore.assert_called_once()
+
     def test_failed_chrome_placement_resumes_only_the_verified_claim_without_launching(self):
         snapshot, inherited = self.chrome_resume_fixture()
         neighbor = copy.deepcopy(self.state["windows"][1])

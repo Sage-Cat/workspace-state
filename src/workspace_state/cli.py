@@ -56,7 +56,8 @@ from .vscode import UnsafeEditorState
 from .login_status import fail_active, set_overall, status_path, update_stage
 from .login_status import TERMINAL_STATES, publish_provider_results, record_restored_snapshot
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderCount, RECIPE_AGE_ITEM, ADVISORY_PREFIX,
-                               ProviderItemResult, ProviderRestoreError, blocking_attention, has_advisory,
+                               ProviderEffectNotStarted, ProviderItemResult, ProviderRestoreError,
+                               blocking_attention, has_advisory,
                                waiting_only)
 from .stage_state import deferred as stage_deferred, not_failed, placement_pending, stage_state
 from .browser_reconciliation import carry_ambiguous_placements, stale_recipe_message
@@ -1630,6 +1631,7 @@ def _restore_browsers(
 ) -> int:
     chrome = _browser_state(snapshot)
     workspace_switch = getattr(args, "workspace_switch", False)
+    lifecycle_scope = workspace_switch and getattr(args, "lifecycle", False) and not start_browser
     manual_navigation = (not start_browser and not workspace_switch
                          and not getattr(args, "_restore_all_categories", False)
                          and getattr(args, "category", None) == "browsers")
@@ -1722,14 +1724,24 @@ def _restore_browsers(
             for browser in launched_browsers:
                 print(f"started {browser} companion")
         if workspace_switch:
-            ensure_browser_profiles(chrome, workspace_switch=True)
+            try:
+                ensure_browser_profiles(chrome, workspace_switch=True)
+            except BrowserUnavailable as error:
+                if lifecycle_scope:
+                    # Profile startup suppresses native session replay. No
+                    # restore request for this saved window has been sent.
+                    raise ProviderEffectNotStarted(str(error)) from error
+                raise
         connected = set(connected_profiles())
         if not start_browser and not workspace_switch:
             for name in required.intersection(blocked_profiles):
                 blocked_errors[name] = "Finish the interrupted workspace switch before restoring this profile"
         missing = sorted(required - connected - blocked_errors.keys())
         if missing and not start_browser:
-            raise RuntimeError("Chrome companion is not connected for profile(s): " + ", ".join(missing))
+            message = "Chrome companion is not connected for profile(s): " + ", ".join(missing)
+            if lifecycle_scope:
+                raise ProviderEffectNotStarted(message)
+            raise RuntimeError(message)
         for profile_name in missing:  # At startup only this profile's windows fail.
             blocked_errors[profile_name] = f"Chrome companion is not connected for profile {profile_name!r}"
         for profile_name in sorted(required - blocked_errors.keys()):
@@ -1746,6 +1758,8 @@ def _restore_browsers(
                     )
             except BrowserUnavailable as error:
                 if not start_browser:
+                    if lifecycle_scope:
+                        raise ProviderEffectNotStarted(str(error)) from error
                     raise
                 blocked_errors[profile_name] = str(error)
         if start_browser:
@@ -2067,7 +2081,9 @@ def _restore(snapshot: dict[str, Any], args: argparse.Namespace, *, startup: boo
             if age_item is None:
                 raise
             # A failed window must not hide that the recipe itself is old.
-            raise ProviderRestoreError(str(error), (*error.results, age_item)) from error
+            error_type = (ProviderEffectNotStarted if isinstance(error, ProviderEffectNotStarted)
+                          else ProviderRestoreError)
+            raise error_type(str(error), (*error.results, age_item)) from error
         results = tuple(getattr(counts["browsers"], "results", ()))
         if age_item is not None and (int(counts["browsers"]) or results):
             # An old retained recipe restores faithfully but is not the desktop
