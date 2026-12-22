@@ -559,9 +559,12 @@ class LifecycleSessionTests(unittest.TestCase):
               patch.object(cli, "dispose_browser_bootstrap", side_effect=dispose),
               patch.object(cli, "stale_recipe_message", return_value=None),
               patch.object(cli, "request_browser", return_value={"exists": True, "window_id": 71}),
+              patch.object(session.browser, "dispose_stale_bootstraps", return_value=0) as stale,
               patch.object(session, "_clear_browser_marker")):
             self.restore(snapshot)
-        self.assertEqual(phases, [[], [], [21], [21]])
+        stale.assert_called_once_with("Default", self.before)
+        # The unchanged desktop before the first item reuses the initial capture.
+        self.assertEqual(phases, [[], [21], [21]])
         self.assertEqual(self.receipts["window-1"]["state"], "verified")
         self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
 
@@ -1387,6 +1390,176 @@ class LifecycleSessionTests(unittest.TestCase):
                 restored = controller.set("alpha", "active")
                 restore.assert_called_once()
         self.assertEqual(restored["observed"], "active")
+
+    def browser_rows(self, url):
+        """Companion rows for every native Chrome window in the capture."""
+        def capture(**kwargs):
+            result = self.capture_live(**kwargs)
+            rows = [{"id": f"window-{wid}", "_native_id": wid, "_browser_window_id": wid + 50,
+                     "workspace": "Alpha", "workspace_index": 0, "monitor": {"index": 0, "connector": "HDMI-1"},
+                     "geometry": FRAME, "state": "normal", "type": "normal", "incognito": False, "groups": [],
+                     "tabs": [{"url": url, "active": True, "pinned": False, "group": None}]}
+                    for wid in sorted(kwargs["native_window_ids"]) if wid not in self.content]
+            if rows:
+                result["browsers"] = {"google_chrome": {"available": True, "errors": [], "profiles": [
+                    {"profile": "Default", "app_id": "google-chrome", "windows": rows}]}}
+            return result
+        self.capture.side_effect = capture
+
+    def chrome_and_nemo(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        rows = [{"id": f"window-{wid}", "_native_id": wid, "workspace": "Alpha", "workspace_index": 0,
+                 "monitor": {"index": 0, "connector": "HDMI-1"}, "geometry": FRAME, "state": "normal",
+                 "type": "normal", "incognito": False, "groups": [],
+                 "tabs": [{"url": f"https://example.test/{wid}", "active": True, "pinned": False, "group": None}]}
+                for wid in (31, 32)]
+        snapshot["browsers"] = {"google_chrome": {"available": True, "errors": [], "profiles": [
+            {"profile": "Default", "app_id": "google-chrome", "windows": rows}]}}
+        calls = []
+
+        def effect(one, args):
+            calls.append(args.category)
+            if args.category == "browsers":
+                raise ProviderEffectNotStarted("companion did not connect")
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        self.enterContext(patch.object(cli, "_restore", side_effect=effect))
+        connected = self.enterContext(patch.object(session.browser, "connected_profiles", return_value=[]))
+        return snapshot, calls, connected
+
+    def test_refused_chrome_profile_is_called_once_and_shared_block_is_kept(self):
+        snapshot, calls, _ = self.chrome_and_nemo()
+        blocked = {}
+        with self.assertRaisesRegex(CommandError, "companion did not connect; Not started"):
+            self.restore(snapshot, blocked=blocked)
+        self.assertEqual(calls, ["file-manager", "browsers"])
+        self.assertEqual(list(blocked), [("chrome", "Default")])
+        self.assertEqual({key: value["state"] for key, value in self.receipts.items()},
+                         {"window-1": "not_started", "window-3": "verified"})  # No receipt for the second window.
+        with self.assertRaisesRegex(CommandError, "Not started"):
+            self.restore(snapshot, blocked=blocked, receipts=copy.deepcopy(self.receipts))
+        self.assertEqual(calls, ["file-manager", "browsers"])
+
+    def test_native_chrome_window_without_companion_stops_only_chrome_items(self):
+        snapshot, calls, connected = self.chrome_and_nemo()
+        self.window(30, app="google-chrome")
+        blocked = {}
+        with self.assertRaisesRegex(CommandError, "without a connected companion"):
+            self.restore(snapshot, blocked=blocked)
+        self.assertEqual(calls, ["file-manager"])
+        self.assertEqual({key: value["state"] for key, value in self.receipts.items()}, {"window-3": "verified"})
+        self.assertIn(("chrome", "Default"), blocked)
+        with self.assertRaises(CommandError):
+            session.prepare_park("Alpha", "token")
+        self.assertEqual(set(session.capture_workspaces(["Alpha"])[1]), {"Alpha"})
+        connected.return_value = ["Default"]
+        with self.assertRaisesRegex(CommandError, "companion is unavailable"):  # Strict once connected.
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+
+    def test_failure_isolation_blocks_only_the_provider_group_that_failed(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+        for error, calls, second in ((ProviderEffectNotStarted("refused"), 2, "verified"),
+                                     (RuntimeError("failed"), 1, None)):
+            with self.subTest(error=error):
+                self.state["windows"].clear()
+                self.receipts.clear()
+
+                def effect(one, args, failure=error):
+                    if switch._native_ids(one) == [11]:
+                        raise failure
+                    self.window(22, uri="file:///example/12")
+                    return {"file-manager": good_evidence(22)}
+
+                with patch.object(cli, "_restore", side_effect=effect) as restore:
+                    with self.assertRaisesRegex(RuntimeError, str(error)):
+                        self.restore(snapshot)
+                    self.assertEqual(restore.call_count, calls)
+                self.assertEqual(self.receipts.get("window-2", {}).get("state"), second)
+
+    def test_abort_precedes_the_requested_receipt_and_stops_at_once(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+        abort = Mock(side_effect=session.RestoreAbort("stopped"))
+        with patch.object(cli, "_restore") as restore:
+            with self.assertRaises(session.RestoreAbort):
+                self.restore(snapshot, abort_check=abort)
+            restore.assert_not_called()
+        abort.assert_called_once_with()
+        self.assertEqual(self.receipts, {})
+
+    def test_unchanged_inventory_is_reused_after_the_effect_guard(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+        self.window(11)
+        self.window(12)
+        self.restore(snapshot)
+        self.assertEqual(self.capture.call_count, 2)  # Initial and final.
+        self.assertEqual(self.before.call_count, 4)
+        self.capture.reset_mock()
+        self.record = lambda key, value: self.state["windows"][0].update(title=key)
+        self.restore(snapshot)
+        self.assertEqual(self.capture.call_count, 3)
+
+    def test_own_bootstrap_blank_is_not_foreign_but_is_never_checkpointed(self):
+        blank = "about:blank#wsctl-bootstrap-" + "a" * 32
+        self.browser_rows(blank)
+        self.window(30, app="google-chrome")
+        self.assertIn("bootstrap", session.capture_workspaces(["Alpha"])[1]["Alpha"])
+
+        def effect(one, args):
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        with patch.object(session.browser, "connected_profiles", return_value=["Default"]), \
+                patch.object(cli, "_restore", side_effect=effect) as restore:
+            self.restore(recipe((11, 0, "file:///example/11")))
+            restore.assert_called_once()
+        with self.assertRaisesRegex(CommandError, "bootstrap"):
+            session.prepare_park("Alpha", "token")
+        with self.assertRaisesRegex(CommandError, "bootstrap"):
+            session.capture_workspace("Alpha")
+
+    def test_recipe_bootstrap_window_is_never_disposed_after_its_restore(self):
+        self.browser_rows("about:blank#wsctl-bootstrap-" + "a" * 32)
+        self.window(30, app="google-chrome")
+        snapshot = self.capture(native_window_ids={30})
+
+        with patch.object(session.browser, "connected_profiles", return_value=["Default"]), \
+                patch.object(session.browser, "dispose_stale_bootstraps") as dispose, \
+                patch.object(session, "_clear_browser_marker") as clear:
+            self.restore(snapshot)
+        clear.assert_called_once()
+        dispose.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_capture_failure_between_items_keeps_the_earlier_error(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+
+        def effect(one, args):
+            self.capture.side_effect = CommandError("inventory unavailable")
+            self.window(21)
+            raise RuntimeError("first failed")
+
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaisesRegex(CommandError, "first failed; inventory unavailable"):
+                self.restore(snapshot)
+        restore.assert_called_once()
+
+    def test_unmanaged_window_is_skipped_by_checkpoint_and_restore_but_not_park(self):
+        self.window(11)
+
+        def capture(**kwargs):
+            if not any(window["id"] == 12 for window in self.state["windows"]):
+                self.window(12, app="unknown-app")  # Appears between the two samples.
+            return self.capture_live(**kwargs)
+
+        self.capture.side_effect = capture
+        with self.assertRaisesRegex(CommandError, "recovery provider"):
+            self.park()
+        recipes, errors = session.capture_workspaces(["Alpha"])
+        self.assertEqual((errors, switch._native_ids(recipes["Alpha"])), ({}, [11]))
+        self.assertEqual(session.unmanaged_window_ids(self.state, "Alpha", ()), frozenset({12}))
+        self.restore(recipes["Alpha"])
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
 
     def test_verified_first_item_survives_failure_and_retry_of_second(self):
         snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))

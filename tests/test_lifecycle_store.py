@@ -215,6 +215,7 @@ stateless=true
 headless=true
 '''
         cfg.write_text(text)
+        cfg.chmod(0o600)
         config = load_config(cfg)
         self.assertEqual(config.profiles["quiet"]["research"], "parked")
         self.assertEqual(config.applications["helper"].argv, ("/usr/bin/sleep", "30"))
@@ -232,6 +233,7 @@ headless=true
         cfg = self.root / "lifecycle.toml"
         text = 'version=1\n[workspaces.writing]\nname="Writing"\n'
         cfg.write_text(text)
+        cfg.chmod(0o600)
         self.assertEqual(load_config(cfg).singleton_owners, {})
         cfg.write_text(text + '[singleton_owners]\ndiscord="writing"\n')
         self.assertEqual(load_config(cfg).singleton_owners, {"discord": "writing"})

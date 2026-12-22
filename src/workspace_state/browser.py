@@ -5,8 +5,10 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
+import sys
 import time
 import uuid
 from copy import deepcopy
@@ -492,10 +494,11 @@ def _chrome_process_present() -> bool:
     return False
 
 
-def _bootstrap_windows(profile: str, directory: str) -> list[dict]:
+def _bootstrap_windows(profile: str, directory: str | None) -> list[dict]:
     captured = request_browser("capture", {"runtime_identity": True}, profile=profile, timeout=2)
     if (not isinstance(captured, dict) or captured.get("profile") != profile
-            or captured.get("profile_directory") != directory or not isinstance(captured.get("windows"), list)
+            or (directory is not None and captured.get("profile_directory") != directory)
+            or not isinstance(captured.get("windows"), list)
             or any(not isinstance(window, dict) or type(window.get("runtime_window_id")) is not int
                    for window in captured["windows"])):
         raise BrowserUnavailable("Chrome bootstrap cannot verify the exact companion inventory")
@@ -519,6 +522,41 @@ def _bootstrap_tab_id(window: dict, url: str) -> int | None:
             or type(native_tabs[0][0]) is not int or native_tabs[0][0] <= 0 or native_tabs[0][1] != -1):
         return None
     return native_tabs[0][0]
+
+
+def is_bootstrap_url(url: object) -> bool:
+    return isinstance(url, str) and re.fullmatch(r"about:blank#wsctl-bootstrap-[0-9a-f]{32}", url) is not None
+
+
+def dispose_stale_bootstraps(profile: str, authority_guard: Callable[[], None]) -> int:
+    """Close unchanged bootstrap blanks while other windows keep the profile open.
+
+    The companion rechecks the exact tab. A refusal only leaves a blank behind.
+    """
+    disposed = 0
+    try:
+        windows = _bootstrap_windows(profile, None)
+        blanks = []
+        for window in windows:
+            tabs = window.get("tabs")
+            url = tabs[0].get("url") if isinstance(tabs, list) and len(tabs) == 1 and isinstance(tabs[0], dict) else None
+            if is_bootstrap_url(url) and (tab_id := _bootstrap_tab_id(window, url)) is not None:
+                blanks.append({"window_id": window["runtime_window_id"], "tab_id": tab_id, "url": url})
+        if len(blanks) == len(windows):
+            return 0
+    except BrowserUnavailable as error:
+        print(f"wsctl: Chrome bootstrap windows were not checked: {error}", file=sys.stderr, flush=True)
+        return 0
+    for blank in blanks:
+        authority_guard()
+        try:
+            response = request_browser("dispose_bootstrap_window", blank, profile=profile, timeout=2)
+            if not isinstance(response, dict) or response.get("disposed") is not True:
+                raise BrowserUnavailable("disposal was not confirmed")
+            disposed += 1
+        except BrowserUnavailable as error:
+            print(f"wsctl: Chrome bootstrap window was kept: {error}", file=sys.stderr, flush=True)
+    return disposed
 
 
 def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
@@ -549,7 +587,8 @@ def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
         authority_guard()
     try:
         launch_graphical_service([command, f"--profile-directory={directory}", "--new-window",
-                                  "--hide-crash-restore-bubble", url], "chrome-bootstrap", workspace_launch=token)
+                                  "--hide-crash-restore-bubble", url], f"chrome-{directory}",
+                                 workspace_launch=token)
         deadline = time.monotonic() + timeout
         detail = "Chrome companion did not connect"
         while time.monotonic() < deadline:

@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import sys
 import time
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 
 from . import browser, cli, desktop, lifecycle_force, lifecycle_kitty, operations, storage, workspace_switch as switch
 from .checkpoint import CaptureContext, CURRENT_VERSION, migrate
-from .lifecycle_store import external_window_ids
+from .lifecycle_store import StateError, external_window_ids
 from .provider_results import (EvidenceState, NATIVE_HANDOFF_PREFIX, ProviderEffectNotStarted,
                                ProviderRestoreError, placement_frame_matches)
 from .util import CommandError
@@ -21,7 +22,21 @@ from .util import CommandError
 Record = Callable[[str, dict], None]
 
 
-def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = ()) -> tuple[dict, dict[int, dict]]:
+class RestoreAbort(StateError):
+    """Restoration was stopped before the next attempt was journaled."""
+
+
+def _native_chrome(shell: dict, slot: dict) -> set[int]:
+    windows = list(switch._windows(shell, slot).values())
+    return {window["id"] for window in browser._chrome_shell_windows([], {"windows": windows})}
+
+
+def _bootstrap_row(row: dict, key: tuple) -> bool:
+    return key[0] == "chrome" and len(row["tabs"]) == 1 and browser.is_bootstrap_url(row["tabs"][0].get("url"))
+
+
+def _classified(shell: dict, name: str, external_app_ids: tuple[str, ...],
+                hidden: frozenset[int] = frozenset()) -> tuple[dict, dict[int, dict], dict[int, dict], list[str]]:
     slot = switch._slot(shell, name)
     if slot["name"] != name:
         raise CommandError("Workspace name changed")
@@ -37,12 +52,35 @@ def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = ()
                for window in shell["windows"]):
         raise CommandError("External application identity overlaps a managed recovery provider")
     known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True,
-                                                excluded_windows=frozenset(external))
+                                                excluded_windows=frozenset(external) | hidden)
     for wid, window in known.items():
         if not switch._known_identity(cli, apps, window, lifecycle=True):
             unknown[wid] = window
-    problems.extend(f"{name}: {switch._describe(window)} has no verified recovery provider"
-                    for window in unknown.values())
+    return slot, known, unknown, problems
+
+
+def unmanaged_window_ids(shell: dict, name: str, external_app_ids: tuple[str, ...]) -> frozenset[int]:
+    """Windows without a recovery provider: never saved, restored or closed."""
+    return frozenset(_classified(shell, name, external_app_ids)[2])
+
+
+def _has_bootstrap_tab(window: dict) -> bool:
+    return any(browser.is_bootstrap_url(tab.get("url")) for tab in window["tabs"])
+
+
+def _refuse_bootstrap(recipe: dict) -> None:
+    if any(_has_bootstrap_tab(row) for _, row in browser.browser_windows(switch.snapshot_view._browser_state(recipe))):
+        raise CommandError("Close the empty Chrome bootstrap window; the previous checkpoint is retained")
+
+
+def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = (), unmanaged_ok: bool = False,
+               hidden: frozenset[int] = frozenset()) -> tuple[dict, dict[int, dict]]:
+    slot, known, unknown, problems = _classified(shell, name, external_app_ids, hidden)
+    if unmanaged_ok:
+        known = {wid: window for wid, window in known.items() if wid not in unknown}
+    else:
+        problems.extend(f"{name}: {switch._describe(window)} has no verified recovery provider"
+                        for window in unknown.values())
     if slot["blocking_windows"]:
         problems.append(f"{name}: GNOME reports additional blocking windows")
     if problems:
@@ -120,8 +158,10 @@ def _capture_scoped(shell: dict, slot: dict, windows: dict[int, dict], *, for_cl
 
 
 def _check_capture(shell: dict, slot: dict, windows: dict[int, dict], current: dict, *,
-                   external_app_ids: tuple[str, ...] = ()) -> None:
-    latest_slot, latest_windows = _inventory(current, slot["name"], external_app_ids=external_app_ids)
+                   external_app_ids: tuple[str, ...] = (), unmanaged_ok: bool = False,
+                   hidden: frozenset[int] = frozenset()) -> None:
+    latest_slot, latest_windows = _inventory(current, slot["name"], external_app_ids=external_app_ids,
+                                             unmanaged_ok=unmanaged_ok, hidden=hidden)
     if (current["enable_epoch"] != shell["enable_epoch"] or latest_slot["index"] != slot["index"]
             or desktop.desktop_topology_signature(current) != desktop.desktop_topology_signature(shell)
             or switch._witness(latest_windows) != switch._witness(windows)):
@@ -137,6 +177,7 @@ def capture_workspace(name: str, *, shell=None, for_close: bool = False,
     slot, windows = _inventory(shell, name, external_app_ids=external_app_ids)
     snapshot = _capture_scoped(shell, slot, windows, for_close=for_close)
     _check_capture(shell, slot, windows, desktop.capture_shell(), external_app_ids=external_app_ids)
+    _refuse_bootstrap(snapshot)
     return snapshot
 
 
@@ -149,7 +190,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
     recipes, errors = {}, {}
     for name in dict.fromkeys(names):
         try:
-            targets[name] = _inventory(shell, name, external_app_ids=external_apps.get(name, ()))
+            targets[name] = _inventory(shell, name, external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
         except (OSError, RuntimeError, ValueError) as error:
             errors[name] = str(error)
     windows = {wid: window for _, group in targets.values() for wid, window in group.items()}
@@ -164,7 +205,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
     retried = False
     for name, (slot, group) in targets.items():
         try:
-            _check_capture(shell, slot, group, current, external_app_ids=external_apps.get(name, ()))
+            _check_capture(shell, slot, group, current, external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
             if group:
                 try:
                     if captured is None:
@@ -179,7 +220,9 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
                         raise
                     retried = True
                     recipe = _capture_scoped(shell, slot, group, for_close=False, passive_browser=passive_browser)
-                    _check_capture(shell, slot, group, desktop.capture_shell(), external_app_ids=external_apps.get(name, ()))
+                    _check_capture(shell, slot, group, desktop.capture_shell(),
+                                   external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
+                _refuse_bootstrap(recipe)
                 recipes[name] = recipe
             else:
                 recipes[name] = _empty_recipe(shell)
@@ -191,7 +234,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
         for name in list(recipes):
             slot, group = targets[name]
             try:
-                _check_capture(shell, slot, group, final, external_app_ids=external_apps.get(name, ()))
+                _check_capture(shell, slot, group, final, external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
             except (OSError, RuntimeError, ValueError) as error:
                 del recipes[name]
                 errors[name] = str(error)
@@ -218,6 +261,7 @@ def prepare_park(name: str, token: str, *, close_safe_apps: Collection[str] = ()
     snapshot = _capture_scoped(shell, slot, windows, for_close=True)
     current = desktop.capture_shell()
     _check_capture(shell, slot, windows, current)
+    _refuse_bootstrap(snapshot)
     _verify_safe_apps(snapshot, current, slot, close_safe_apps)
     return {"name": name, "token": token, "epoch": shell["enable_epoch"],
             "originals": switch._witness(windows), "snapshot": snapshot,
@@ -523,10 +567,16 @@ def _observe(name: str, before_effect: Callable[[], None], *,
              external_app_ids: tuple[str, ...] = ()) -> tuple[dict, dict, list]:
     before_effect()
     shell = desktop.capture_shell()
-    slot, windows = _inventory(shell, name, external_app_ids=external_app_ids)
+    # Without a companion a native Chrome window has no provider identity. It is
+    # left out here only; restore_workspace then launches no Chrome item there.
+    hidden = frozenset(_native_chrome(shell, switch._slot(shell, name)))
+    if hidden and browser.connected_profiles():
+        hidden = frozenset()
+    scope = {"external_app_ids": external_app_ids, "unmanaged_ok": True, "hidden": hidden}
+    slot, windows = _inventory(shell, name, **scope)
     snapshot = _capture_scoped(shell, slot, windows, for_close=False)
     current = desktop.capture_shell()
-    _check_capture(shell, slot, windows, current, external_app_ids=external_app_ids)
+    _check_capture(shell, slot, windows, current, **scope)
     return current, snapshot, list(switch._window_recipes(snapshot))
 
 
@@ -755,12 +805,17 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                       receipts: dict | None = None, trusted_tmux: dict | None = None,
                       external_app_ids: tuple[str, ...] = (),
                       before_effect: Callable[[], None], record: Record,
-                      progress: Callable[[str], None] | None = None) -> None:
+                      progress: Callable[[str], None] | None = None, blocked: dict | None = None,
+                      abort_check: Callable[[], None] | None = None) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
     Never launch again after an uncertain attempt in the same or an unknown
     boot. Observe existing content first, and leave missing or ambiguous
     evidence for explicit repair.
+
+    One failed item does not stop the others; StateError stops immediately.
+    A refused provider group collects in `blocked`, keyed ("chrome", profile),
+    ("desktop app", id) or (provider,), and gets no further launch.
     """
     snapshot = _identify(migrate(snapshot))
     storage.validate(snapshot)
@@ -771,15 +826,32 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                      for item, key, _ in switch._window_recipes(snapshot) if key[0] == "vscode"
                      and _same_session_resume_receipt(receipt := receipts.get(item["_lifecycle_id"], {}))}
 
-    def observe():
+    blocked = {} if blocked is None else blocked
+    last: list = []  # Desktop witness, recipe and items of the last full observation.
+
+    def witness_of(shell: dict) -> tuple:
+        return (shell.get("enable_epoch"), desktop.desktop_topology_signature(shell),
+                {wid: tuple(window.get(field) for field in ("pid", "workspace", "title", "geometry"))
+                 for wid, window in switch._everything(shell).items()})
+
+    def observe(*, reuse: bool = False):
+        if reuse and last:
+            before_effect()
+            current = desktop.capture_shell()
+            if witness_of(current) == last[0]:
+                return current, last[1], last[2]
         # This context is limited to the read-only restoration observation;
         # checkpoints/parking cannot capture these in-progress markers.
         with vscode.lifecycle_restore_observation(token, editor_claims):
-            return _observe(name, before_effect, **({"external_app_ids": external_app_ids} if external_app_ids else {}))
+            result = _observe(name, before_effect,
+                              **({"external_app_ids": external_app_ids} if external_app_ids else {}))
+        last[:] = [witness_of(result[0]), *result[1:]]
+        return result
 
     shell, live, items = observe()
     slot = switch._slot(shell, name)
     targets = _targets(snapshot, name, shell)
+    targets.sort(key=lambda target: target[1][0] == "chrome")  # The slowest and most fragile provider goes last.
     claimed: set[int] = set()
     assignments = {}
     redirect_proofs = {}
@@ -791,15 +863,19 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 and isinstance(receipt.get("tmux_session"), str)):
             trusted_sessions.setdefault(receipt["tmux_session"], []).append(receipt["tmux_identity"])
     restored_epoch = shell["enable_epoch"]
+    states: dict[str, str] = {}
+    # A recipe's own bootstrap tab is a saved window, so its profile keeps every blank.
+    disposed_profiles = {profile["profile"] for profile, saved in
+                         browser.browser_windows(switch.snapshot_view._browser_state(snapshot))
+                         if _has_bootstrap_tab(saved)}
+    write_receipt = record
 
-    for item, key, target in targets:
-        shell, live, items = observe()
-        slot = switch._slot(shell, name)
-        if shell["enable_epoch"] != restored_epoch:
-            raise CommandError("GNOME session changed during restoration")
-        if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
-               for saved in assignments.values()):
-            raise CommandError("A previously assigned window moved or disappeared")
+    def record(key: str, value: dict) -> None:
+        write_receipt(key, value)
+        states[key] = value["state"]
+
+    def restore_one(item: dict, key: tuple, shell: dict, live: dict, items: list, slot: dict) -> None:
+        group = key[:2] if key[0] in {"chrome", "desktop app"} else key[:1]
         item_id = item["_lifecycle_id"]
         target = desktop.resolve_placement_target(
             next(place for row, _, place in switch._window_recipes(snapshot) if row["_lifecycle_id"] == item_id),
@@ -882,6 +958,11 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             ):
                 raise CommandError("A live window could represent several saved occurrences")
         else:
+            if key[0] == "chrome" and _native_chrome(shell, slot) - {row["_native_id"] for row, _, _ in items}:
+                # The companion could connect mid-attempt and duplicate that window.
+                blocked.setdefault(group, "a Chrome window is open without a connected companion")
+            if group in blocked:
+                raise CommandError(f"Not started after an earlier refusal: {blocked[group]}")
             # Do not mutate a workspace that contains unaccounted windows.
             owned_editor = None
             marker = None
@@ -898,7 +979,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                    and not (editor_resume and observed_key[:2] == key[:2]
                             and (owned_editor == (row["_native_id"], row.get("_vscode_instance"))
                                  or row.get("_vscode_resume_marker") == marker))
-                   for row, observed_key, _ in items if row["_native_id"] not in claimed):
+                   for row, observed_key, _ in items
+                   if row["_native_id"] not in claimed and not _bootstrap_row(row, observed_key)):
                 raise CommandError("Workspace contains a window not accounted for by its recipe")
             if (receipt.get("action") == "restore" and receipt.get("state") != "not_started"
                     and not resume_only
@@ -929,6 +1011,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                         social_apps.desktop_id(app)
             before_effect()
             if not resume_only:
+                if abort_check is not None:
+                    abort_check()
                 record(item_id, _receipt("restore", "requested", shell["enable_epoch"], **close_proof))
             # A refusal after journaling but before the provider is still an
             # observed no-effect outcome. A crash before this write would
@@ -942,6 +1026,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             try:
                 if progress is not None:
                     progress("restoring-applications")
+                last.clear()  # An effect always requires a new full capture.
                 with desktop.saved_monitor_scope(snapshot.get("desktop", {}).get("monitors", [])):
                     if chrome_resume_id is not None:
                         evidence = _resume_chrome_item(snapshot, item, key, token, target,
@@ -982,13 +1067,16 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                     trusted_identity = identity
                 _verify_item(snapshot, live, shell, item, key, target, current)
             except (OSError, RuntimeError, ValueError) as error:
+                state = "not_started" if isinstance(error, ProviderEffectNotStarted) else "failed"
+                if ((state == "failed" and not resume_only)
+                        or (key[0] == "chrome" and key[1] not in browser.connected_profiles())):
+                    blocked[group] = str(error)
                 if resume_only:
                     if editor_resume and isinstance(error, ProviderRestoreError):
                         latest = [result.to_dict() for result in error.results]
                         if _editor_handoff(latest):
                             record(item_id, {**receipt, "resume_evidence": latest})
                     raise  # No new launch occurred; keep the previous effect receipt intact.
-                state = "not_started" if isinstance(error, ProviderEffectNotStarted) else "failed"
                 failure = _receipt("restore", state, restored_epoch, detail=str(error), **close_proof)
                 if isinstance(error, ProviderRestoreError):
                     failure["evidence"] = [result.to_dict() for result in error.results]
@@ -1024,9 +1112,48 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             profile = key[1]
             _clear_browser_marker(profile, f"{token}:{profile}:{item['id']}", before_effect,
                                   browser_id=current["_browser_window_id"])
+            if profile not in disposed_profiles:
+                disposed_profiles.add(profile)
+                if browser.dispose_stale_bootstraps(profile, before_effect):
+                    time.sleep(.3)  # Let the closed native window leave the next capture.
+
+    errors = []
+    for item, key, _ in targets:
+        started = time.monotonic()
+        try:
+            shell, live, items = observe(reuse=True)
+            slot = switch._slot(shell, name)
+        except StateError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append(error)  # Without an inventory no later item can launch safely.
+            break
+        if shell["enable_epoch"] != restored_epoch:
+            raise CommandError("GNOME session changed during restoration")
+        if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
+               for saved in assignments.values()):
+            raise CommandError("A previously assigned window moved or disappeared")
+        item_id, reason = item["_lifecycle_id"], ""
+        try:
+            restore_one(item, key, shell, live, items, slot)
+            outcome = "verified"
+        except StateError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append(error)
+            # An earlier receipt of an item refused before journaling is unchanged.
+            outcome, reason = states.get(item_id, "refused"), f": {error}"
+        print(f"wsctl: restore {name} {key[0]} {item_id} {outcome} {time.monotonic() - started:.1f}s{reason}",
+              file=sys.stderr, flush=True)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise CommandError("; ".join(dict.fromkeys(map(str, errors)))) from errors[0]
 
     shell, live, items = observe()
-    if shell["enable_epoch"] != restored_epoch or {item["_native_id"] for item, _, _ in items} != claimed:
+    present = {row["_native_id"] for row, key, _ in items
+               if row["_native_id"] in claimed or not _bootstrap_row(row, key)}
+    if shell["enable_epoch"] != restored_epoch or present != claimed:
         raise CommandError("Workspace contains unmatched or missing windows")
     for item, key, target in _targets(snapshot, name, shell):
         witness = assignments[item["_lifecycle_id"]]
