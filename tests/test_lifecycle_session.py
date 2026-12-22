@@ -1513,6 +1513,36 @@ class LifecycleSessionTests(unittest.TestCase):
                 patch.object(cli, "_restore", side_effect=effect) as restore:
             self.restore(recipe((11, 0, "file:///example/11")))
             restore.assert_called_once()
+        with self.assertRaisesRegex(CommandError, "bootstrap"):
+            session.prepare_park("Alpha", "token")
+        with self.assertRaisesRegex(CommandError, "bootstrap"):
+            session.capture_workspace("Alpha")
+
+    def test_recipe_bootstrap_window_is_never_disposed_after_its_restore(self):
+        self.browser_rows("about:blank#wsctl-bootstrap-" + "a" * 32)
+        self.window(30, app="google-chrome")
+        snapshot = self.capture(native_window_ids={30})
+
+        with patch.object(session.browser, "connected_profiles", return_value=["Default"]), \
+                patch.object(session.browser, "dispose_stale_bootstraps") as dispose, \
+                patch.object(session, "_clear_browser_marker") as clear:
+            self.restore(snapshot)
+        clear.assert_called_once()
+        dispose.assert_not_called()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_capture_failure_between_items_keeps_the_earlier_error(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+
+        def effect(one, args):
+            self.capture.side_effect = CommandError("inventory unavailable")
+            self.window(21)
+            raise RuntimeError("first failed")
+
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaisesRegex(CommandError, "first failed; inventory unavailable"):
+                self.restore(snapshot)
+        restore.assert_called_once()
 
     def test_unmanaged_window_is_skipped_by_checkpoint_and_restore_but_not_park(self):
         self.window(11)
