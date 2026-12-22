@@ -185,6 +185,32 @@ class LifecycleSessionTests(unittest.TestCase):
         self.assertEqual([call.kwargs["native_window_ids"] for call in self.capture.call_args_list],
                          [frozenset({11, 22}), frozenset({11}), frozenset({22})])
 
+    def test_passive_checkpoint_keeps_browser_capture_read_only_during_scoped_retry(self):
+        self.window(11, app="google-chrome")
+        self.window(22, 1, app="google-chrome")
+
+        def capture(**kwargs):
+            self.assertTrue(kwargs["browsers_by_title"])
+            self.assertTrue(kwargs["include_native_ids"])
+            result = recipe()
+            if 11 in kwargs["native_window_ids"]:
+                result["capture_errors"] = {"browsers": ["unverified browser inventory"]}
+            rows = [{"id": "window-2", "_native_id": 22, "_browser_window_id": 72,
+                     "workspace": "Beta", "workspace_index": 1,
+                     "monitor": {"index": 0, "connector": "HDMI-1"}, "geometry": FRAME, "state": "normal",
+                     "type": "normal", "incognito": False, "groups": [],
+                     "tabs": [{"url": "https://example.test/notes", "active": True, "pinned": False, "group": None}]}]
+            result["browsers"] = {"google_chrome": {"available": True, "errors": [], "profiles": [
+                {"profile": "Default", "app_id": "google-chrome", "windows": rows}]}}
+            return result
+
+        self.capture.side_effect = capture
+        recipes, errors = session.capture_workspaces(NAMES, passive_browser=True)
+        self.assertEqual(set(recipes), {"Beta"})
+        self.assertIn("Alpha", errors)
+        self.assertEqual([call.kwargs["native_window_ids"] for call in self.capture.call_args_list],
+                         [frozenset({11, 22}), frozenset({11}), frozenset({22})])
+
     def test_independent_retry_rechecks_native_witnesses(self):
         self.window(11)
         self.window(22, 1)

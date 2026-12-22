@@ -248,6 +248,59 @@ class TitleCaptureTests(unittest.TestCase):
         titles.assert_called_once()
         self.assertTrue(result["available"])
 
+    def passive_capture(self, windows, natives, *, changed=None, summaries=None):
+        original = {"available": True, "enable_epoch": "fixture", "windows": [
+            {**window, "pid": 1234} for window in natives]}
+        second = deepcopy(original)
+        if changed:
+            changed(second)
+        if summaries is None:
+            summaries = [{"id": window["runtime_window_id"], "active_title": browser._active_title(window)}
+                         for window in windows]
+        with (patch.object(browser, "_host_paths", return_value=["socket"]),
+              patch.object(browser, "_request_path", return_value=profile(*deepcopy(windows))) as capture,
+              patch.object(browser, "capture_shell", side_effect=[original, second]),
+              patch.object(browser, "request_browser", return_value=summaries) as request,
+              patch.object(browser, "_identify_native_window", side_effect=AssertionError("no markers"))):
+            result = browser.capture_browser(shell=original, names=["Life", "Work", "Study"],
+                                             by_title=True, include_native_ids=True)
+            capture.assert_called_once_with("socket", "capture")
+            request.assert_called_once_with("list_windows", {}, profile="Default", timeout=2)
+            return result["profiles"][0]["windows"]
+
+    def test_passive_lifecycle_capture_sets_only_unique_native_identities(self):
+        windows = [chrome_window(11, "New Tab", "chrome://newtab/"),
+                   chrome_window(12, "New Tab", "chrome://newtab/"),
+                   chrome_window(13, "Inbox", "https://mail.example.test/")]
+        natives = [native(1, "New Tab - Google Chrome", 0), native(2, "New Tab - Google Chrome", 0),
+                   native(3, "Inbox - Google Chrome", 1)]
+        one, two, mail = self.passive_capture(windows, natives)
+        for ambiguous in (one, two):
+            self.assertNotIn("_native_id", ambiguous)
+            self.assertNotIn("_browser_window_id", ambiguous)
+            self.assertTrue(ambiguous["placement_ambiguous"])
+        self.assertEqual((mail["_native_id"], mail["_browser_window_id"], mail["workspace_index"]), (3, 13, 1))
+
+        # Even when focus/size could distinguish the placements, those
+        # signals alone cannot prove native identities for lifecycle capture.
+        natives[1].update(workspace=2, active=True, geometry={"x": 0, "y": 0, "width": 800, "height": 600})
+        windows[1].update(focused=True, bounds={"left": 0, "top": 0, "width": 800, "height": 600})
+        one, two, mail = self.passive_capture(windows, natives)
+        self.assertTrue(one["placement_ambiguous"] and two["placement_ambiguous"])
+        self.assertEqual(mail["_native_id"], 3)
+
+    def test_passive_lifecycle_capture_refuses_inventory_changes(self):
+        windows = [chrome_window(11, "Inbox", "https://mail.example.test/")]
+        natives = [native(1, "Inbox - Google Chrome", 0)]
+        for change in (lambda shell: shell["windows"][0].update(pid=5678),
+                       lambda shell: shell["windows"][0].update(workspace=2),
+                       lambda shell: shell.update(enable_epoch="restarted")):
+            with self.subTest(change=change), self.assertRaisesRegex(BrowserUnavailable, "changed while matching"):
+                self.passive_capture(windows, natives, changed=change)
+        with self.assertRaisesRegex(BrowserUnavailable, "changed while matching"):
+            self.passive_capture(windows, natives, summaries=[{"id": 11, "active_title": "Inbox"},
+                                                             {"id": 12, "active_title": "Inbox"}])
+
 
 if __name__ == "__main__":
     unittest.main()

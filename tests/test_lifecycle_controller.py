@@ -878,6 +878,17 @@ class LifecycleControllerTests(TestCase):
 
 
 class LegacyFenceTests(TestCase):
+    def test_automatic_checkpoint_cli_requests_passive_browser_capture(self):
+        workspace = Workspace("alpha", "Alpha")
+        config = Configuration({"alpha": workspace}, {}, {}, True)
+        with (patch.object(lifecycle_store, "load_config", return_value=config),
+              patch.object(lifecycle.Controller, "checkpoint", return_value={"alpha": {"state": "verified"}}) as capture,
+              patch.object(lifecycle, "operation_lock", side_effect=lambda **kwargs: contextlib.nullcontext()),
+              patch.object(lifecycle, "_require_owner"), contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(["lifecycle", "checkpoint", "--auto"]), 0)
+        capture.assert_called_once_with(initialize=False, prepare=False, final=False, accept_closed=False,
+                                        workspace_id=None, passive_browser=True)
+
     def test_migration_prepare_cli_is_explicit_disabled_only_and_uses_operation_lock(self):
         workspace = Workspace("alpha", "Alpha")
         disabled = Configuration({"alpha": workspace}, {}, {}, False)
