@@ -7,7 +7,7 @@ all writes, and revisions detect accidental stale writes.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
 import copy
@@ -65,6 +65,7 @@ class Configuration:
     applications: dict[str, Application]
     enabled: bool = False
     compact_workspaces: bool = False
+    singleton_owners: dict[str, str] = field(default_factory=dict)
 
     def workspace(self, identifier: str) -> Workspace:
         try:
@@ -187,7 +188,16 @@ def load_config(path: Path | None = None) -> Configuration:
         if (type(stateless) is not bool or restart is not False or row.get("headless") is not True):
             raise StateError(f"application {identifier} has an invalid stop/restart policy")
         applications[identifier] = Application(identifier, row["workspace"], tuple(argv), stateless, restart)
-    return Configuration(workspaces, profiles, applications, document.get("enabled", False), compact)
+    singleton_owners = document.get("singleton_owners", {})
+    if not isinstance(singleton_owners, dict):
+        raise StateError("invalid shared singleton application owners")
+    if singleton_owners:
+        from .social_apps import APP_BY_ID
+        if any(app not in APP_BY_ID or APP_BY_ID[app].independent_windows
+               or not isinstance(owner, str) or owner not in workspaces
+               for app, owner in singleton_owners.items()):
+            raise StateError("singleton owners must map built-in shared applications to configured workspace IDs")
+    return Configuration(workspaces, profiles, applications, document.get("enabled", False), compact, singleton_owners)
 
 
 def configured() -> bool:

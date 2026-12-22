@@ -311,6 +311,31 @@ class Controller:
         if self.external_app_ids and state_store.external_window_ids(shell, self._slot(workspace, shell), self.external_app_ids):
             raise StateError("external application windows remain in this workspace; move or close them manually before parking")
 
+    def _check_singleton_recipe(self, workspace: Workspace, snapshot: dict) -> None:
+        """A shared singleton has one restore owner, even across old recipes."""
+        for app, owner in self.config.singleton_owners.items():
+            if owner != workspace.id and (snapshot.get("social_apps") or {}).get(app, {}).get("windows"):
+                raise StateError(f"{app}: checkpoint belongs to {workspace.name}, but its configured singleton owner is "
+                                 f"{self.config.workspace(owner).name}; migrate the saved placement before restoring")
+
+    def _check_singleton_windows(self, workspace: Workspace, shell: dict) -> None:
+        if not self.config.singleton_owners:
+            return
+        from .social_apps import APP_BY_ID, matching_windows
+        native = {"windows": list(_complete_native_inventory(shell).values())}
+        slots = {slot["name"]: slot["index"] for slot in workspace_switch._slots(shell).values()}
+        local = slots.get(workspace.name)
+        for app, owner in self.config.singleton_owners.items():
+            owner_name = self.config.workspace(owner).name
+            owner_slot = slots.get(owner_name)
+            for window in matching_windows(APP_BY_ID[app], native):
+                position = window.get("workspace")
+                if position == owner_slot and owner_slot is not None and not window.get("sticky"):
+                    continue
+                if workspace.id == owner or (local is not None and position == local):
+                    raise StateError(f"{APP_BY_ID[app].label}: move the shared window to {owner_name} before retrying; "
+                                     "the existing application window was preserved")
+
     def _check_external_stop_receipts(self, workspace: Workspace, state: dict, shell: dict) -> None:
         receipts = state.get("external_stop_receipts", {})
         recovery_boot = state.get("external_stop_recovery_boot")
@@ -399,7 +424,9 @@ class Controller:
             self._before_effect(workspace, state)
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
-            lifecycle_slots.remove(shell, workspace.name)
+            self._check_singleton_windows(workspace, shell)
+            after = lifecycle_slots.remove(shell, workspace.name)
+            self._check_singleton_windows(workspace, after)
             return state
         except (OSError, ValueError, RuntimeError) as error:
             self._retry_error(workspace, state, error)
@@ -416,7 +443,10 @@ class Controller:
 
     def _verify_retained(self, workspace: Workspace, state: dict, shell: dict, slot: dict | None) -> None:
         """Verify a retained workspace without capturing, restoring or changing its priority."""
-        self.store.recipe(workspace, state)
+        recipe = self.store.recipe(workspace, state)
+        self._check_singleton_windows(workspace, shell)
+        if state["desired"] != "parked":
+            self._check_singleton_recipe(workspace, recipe)
         if state["desired"] == "parked":
             self._check_external_stop_receipts(workspace, state, shell)
         if state["desired"] == "parked" and slot is not None:
@@ -435,8 +465,11 @@ class Controller:
         latest = self.store.read(workspace)
         if latest["revision"] != state["revision"]:
             raise StateError("lifecycle intent changed during the operation")
-        if state["desired"] == "parked" and self.external_app_ids and not external_stop:
-            self._check_external_parking(workspace, desktop.capture_shell())
+        if state["desired"] == "parked" and (self.config.singleton_owners or (self.external_app_ids and not external_stop)):
+            shell = desktop.capture_shell()
+            self._check_singleton_windows(workspace, shell)
+            if self.external_app_ids and not external_stop:
+                self._check_external_parking(workspace, shell)
 
     def _retry_error(self, workspace: Workspace, state: dict, error: Exception) -> dict:
         state.update(observed="partial", attention=[_message(error)])
@@ -553,6 +586,11 @@ class Controller:
                     observed = state["desired"]
                 if state.get("migration_blocked"):
                     observed = "partial"
+                try:
+                    self._check_singleton_windows(workspace, shell)
+                except StateError as error:
+                    observed = "partial"
+                    detail.append(_message(error))
                 if slot is None and (state["desired"] != "parked" or state["phase"] != "idle"):
                     observed = "partial"
                     detail.append("workspace slot is missing")
@@ -581,6 +619,8 @@ class Controller:
                 if state["checkpoint"]:
                     try:
                         recipe = self.store.recipe(workspace, state)
+                        if state["desired"] != "parked":
+                            self._check_singleton_recipe(workspace, recipe)
                         if (state["phase"] == "idle" and state["desired"] != "parked"
                                 and len(_records(recipe)) != managed_count):
                             detail.append("live windows differ from the saved checkpoint")
@@ -730,6 +770,7 @@ class Controller:
         entry = lifecycle_force_park.prepare(workspace.name, token)
         shell = desktop.capture_shell()
         self._check_external_parking(workspace, shell)
+        self._check_singleton_windows(workspace, shell)
         # Validate against the earlier checkpoint/journal, before the new
         # forced entry can itself authorize a newly arrived window.
         self._check_parking_opening(workspace, state, shell)
@@ -776,6 +817,7 @@ class Controller:
                     results[workspace.id] = {"state": "skipped", "detail": foreign_fences[workspace.name]}
                     continue
                 _check_slot(workspace, shell)
+                self._check_singleton_windows(workspace, shell)
                 if final and not state["checkpoint"]:
                     results[workspace.id] = {"state": "skipped", "detail": "no prior verified checkpoint during session ending"}
                     continue
@@ -818,6 +860,8 @@ class Controller:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
                 _check_captured_inventory(recipe, workspace, current)
+                self._check_singleton_windows(workspace, current)
+                self._check_singleton_recipe(workspace, recipe)
                 recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
                 if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
@@ -873,6 +917,7 @@ class Controller:
                 raise StateError(f"owned application {app.id} remains running")
         shell = desktop.capture_shell()
         self._check_external_parking(workspace, shell)
+        self._check_singleton_windows(workspace, shell)
         slot = self._slot(workspace, shell)
         if slot is not None and not workspace_switch._empty(shell, slot):
             raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
@@ -967,6 +1012,8 @@ class Controller:
             # supersedes originals from the interrupted parking transaction.
             state["transition"]["originals"] = {}
         self._before_effect(workspace, state)
+        if self.config.singleton_owners and state["desired"] != "parked":
+            self._check_singleton_windows(workspace, desktop.capture_shell())
         state.update(desired="parked", observed="parked", phase="idle", attention=[], observation=observation,
                      priority={"managed_units": 0, "cpu": "no-managed-units", "io": "no-managed-units"},
                      resource_release={"verified_owned_units": len(state["runtime"]),
@@ -977,6 +1024,7 @@ class Controller:
               external_stop: bool = False) -> dict:
         self._report_phase("preparing-workspace")
         shell = desktop.capture_shell()
+        self._check_singleton_windows(workspace, shell)
         self._check_external_stop_receipts(workspace, state, shell)
         self._check_parking_opening(workspace, state, shell)
         if external_stop and workspace.external_stop_argv:
@@ -989,6 +1037,7 @@ class Controller:
             self.store.recipe(workspace, state)
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
+            self._check_singleton_windows(workspace, shell)
             slot = self._slot(workspace, shell)
             if slot is not None and (workspace_switch._windows(shell, slot) or slot.get("blocking_windows")):
                 raise StateError("unexpected windows are present in the parked workspace; leave them unchanged")
@@ -1023,9 +1072,11 @@ class Controller:
                 capture_attention = [f"Recovery may be incomplete after forced parking: {_message(error)}"]
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
+            self._check_singleton_windows(workspace, shell)
             self._check_parking_opening(workspace, state, shell)
             if snapshot is not None:
                 _check_captured_inventory(snapshot, workspace, shell)
+                self._check_singleton_recipe(workspace, snapshot)
             if snapshot is not None and state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
                                                             state=state, shell=shell):
                 if not (accept_live_departure and _same_observation(state, shell)
@@ -1107,6 +1158,7 @@ class Controller:
             self._report_phase("verifying-workspace")
             shell = desktop.capture_shell()
             self._check_external_parking(workspace, shell)
+            self._check_singleton_windows(workspace, shell)
             slot = workspace_switch._slot(shell, workspace.name)
             if workspace_switch._windows(shell, slot) or slot.get("blocking_windows"):
                 raise StateError("new windows appeared during parking; archived recipe preserved")
@@ -1139,6 +1191,9 @@ class Controller:
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
+        self._check_singleton_recipe(workspace, snapshot)
+        if self.config.singleton_owners:
+            self._check_singleton_windows(workspace, desktop.capture_shell())
         if state["phase"] == "parking" and (state.get("transition") or {}).get("forced"):
             self._report_phase("recovering")
             transition = state["transition"]
@@ -1233,6 +1288,7 @@ class Controller:
             self._report_phase("verifying-workspace")
             priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired, before_effect=before)
             shell = desktop.capture_shell()
+            self._check_singleton_windows(workspace, shell)
             witnesses = {str(receipt["witness"]["id"]): {"pid": receipt["witness"]["pid"],
                          "workspace": receipt["witness"]["workspace"]}
                          for receipt in state["receipts"].values()
@@ -1258,13 +1314,16 @@ class Controller:
         state = self.store.write(workspace, state)
         try:
             shell = desktop.capture_shell()
+            self._check_singleton_windows(workspace, shell)
             for app, receipt in self._runtime_rows(workspace, state):
                 if runtime.verify_headless(workspace, app, receipt, shell)["state"] != "running":
                     raise StateError(f"managed application {app.id} stopped; reconcile or launch it explicitly")
             priority = runtime.priorities(workspace, self._runtime_rows(workspace, state), desired,
                                           before_effect=lambda: self._before_effect(workspace, state))
+            shell = desktop.capture_shell()
+            self._check_singleton_windows(workspace, shell)
             state.update(observed=desired, phase="idle", transition=None, priority=priority,
-                         observation=_observed(desktop.capture_shell()))
+                         observation=_observed(shell))
             return self.store.write(workspace, state)
         except (OSError, ValueError, RuntimeError) as error:
             self._retry_error(workspace, state, error)
@@ -1277,6 +1336,7 @@ class Controller:
         _check_effects()
         shell = desktop.capture_shell()
         state = self.store.read(workspace)
+        self._check_singleton_windows(workspace, shell)
         if self._parking_from_previous_boot(state):
             self._report_phase("recovering")
             state = self._rollback_opening(workspace, state, prior_boot_parking=True)
@@ -1317,10 +1377,12 @@ class Controller:
                 and _same_observation(state, shell)
                 and ((state["phase"] == "idle" and state["observed"] in {"active", "background"}
                       and state["desired"] != desired) or state["phase"] == "prioritizing")):
+            if self.config.singleton_owners:
+                self._check_singleton_recipe(workspace, self.store.recipe(workspace, state))
             return self._priority_transition(workspace, state, desired)
         if (slot is not None and not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
                 and state["phase"] == "idle" and _same_observation(state, shell)):
-            self.store.recipe(workspace, state)
+            self._check_singleton_recipe(workspace, self.store.recipe(workspace, state))
             if state["runtime"]:
                 return self._priority_transition(workspace, state, desired)
             return state  # A repeated profile must not replay deliberately closed windows.
@@ -1595,12 +1657,15 @@ class Controller:
             raise StateError("resolve the existing transition and owned applications before adopting live state")
         shell = desktop.capture_shell()
         _check_slot(workspace, shell)
+        self._check_singleton_windows(workspace, shell)
         result = self._session().capture_workspace(workspace.name, shell=shell,
                     **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during capture")
         _check_captured_inventory(result, workspace, current)
+        self._check_singleton_windows(workspace, current)
+        self._check_singleton_recipe(workspace, result)
         state.update(desired="active", observed="active", observation=_observed(current),
                      migration_blocked=False, attention=[], checkpoint_attention=[], recovery_attention=[], receipts={}, transition=None,
                      checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(result, current))
