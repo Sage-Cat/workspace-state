@@ -2115,6 +2115,54 @@ async function testInterruptedNativeWorkspaceGroup() {
     reset();
 }
 
+async function testDisposableBootstrapWindow() {
+    const url = `about:blank#wsctl-bootstrap-${'a'.repeat(32)}`;
+    const setup = () => {
+        reset();
+        const target = chromeWindow(17, [url]);
+        target.tabs[0].groupId = -1;
+        windows = [target, chromeWindow(18, ['https://example.test/keep'])];
+        return {window_id: target.id, tab_id: target.tabs[0].id, url};
+    };
+    const dispose = payload => context.dispatch({action: 'dispose_bootstrap_window', payload});
+    let payload = setup();
+    assert.ok((await context.dispatch({action: 'ping'})).capabilities.includes('dispose_bootstrap_window'));
+    assert.equal((await dispose(payload)).disposed, true);
+    assert.equal(windows[0].tabs.length, 0);
+    assert.equal(windows[1].tabs.length, 1);
+    assert.equal(removedWindows.length, 0);
+
+    for (const change of [
+        () => { windows[0].type = 'popup'; },
+        () => { windows[0].incognito = true; },
+        () => { windows[0].tabs[0].url = 'https://example.test/replaced'; },
+        () => { windows[0].tabs[0].pendingUrl = 'https://example.test/pending'; },
+        () => { windows[0].tabs[0].pinned = true; },
+        () => { windows[0].tabs[0].active = false; },
+        () => { windows[0].tabs[0].groupId = 42; },
+        () => { windows[1].tabs[0].url = url; },
+        () => { windows[0].tabs.push(chromeWindow(17, ['https://example.test/new']).tabs[0]); },
+        () => { onGetTab = () => { windows[0].tabs[0].pendingUrl = 'https://example.test/changed'; }; },
+    ]) {
+        payload = setup();
+        change();
+        await assert.rejects(() => dispose(payload), /changed or is ambiguous/);
+        assert.ok(windows[0].tabs.some(tab => tab.id === payload.tab_id));
+        assert.equal(removedWindows.length, 0);
+    }
+    payload = setup();
+    await assert.rejects(() => dispose({...payload, url: 'about:blank'}), /valid bootstrap/);
+    await assert.rejects(() => dispose({...payload, tab_id: 0}), /valid bootstrap/);
+    await assert.rejects(() => dispose({...payload, window_id: 18}), /changed or is ambiguous/);
+    await assert.rejects(() => dispose({...payload, tab_id: windows[1].tabs[0].id}), /changed or is ambiguous/);
+    onRemoveTabs = () => { windows[0].tabs.push(chromeWindow(17, ['https://example.test/new']).tabs[0]); };
+    assert.equal((await dispose(payload)).disposed, true);
+    assert.equal(windows[0].tabs.length, 1);
+    assert.equal(windows[0].tabs[0].url, 'https://example.test/new');
+    assert.equal(removedWindows.length, 0);
+    reset();
+}
+
 async function main() {
     await testWorkspaceArchive();
     await testWorkspaceMarkerPendingTransition();
@@ -2499,6 +2547,7 @@ async function main() {
     await testIdentificationLeases();
     await testOwnedStartupVerificationAndAbort();
     await testParkedTabsIdentificationFence();
+    await testDisposableBootstrapWindow();
     console.log('Chrome extension protocol tests passed');
 }
 

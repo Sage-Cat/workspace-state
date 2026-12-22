@@ -478,6 +478,67 @@ class LifecycleSessionTests(unittest.TestCase):
                 self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
             restore.assert_called_once()
 
+    def test_cold_chrome_bootstrap_is_disposed_before_strict_lifecycle_observation(self):
+        snapshot, _ = self.chrome_resume_fixture()
+        self.receipts.clear()
+        self.state["windows"] = []
+        profile = snapshot["browsers"]["google_chrome"]["profiles"][0]
+        saved = profile["windows"][0]
+        blank = session.browser.BrowserBootstrap("Default", "Default", "a" * 32, "about:blank#wsctl-bootstrap-" + "a" * 32,
+                                                70, 50, 20, 4321, 0, "current")
+        verified = PhaseEvidence(EvidenceState.VERIFIED)
+        phases = []
+
+        def observe(name, before_effect):
+            phases.append([window["id"] for window in self.state["windows"]])
+            live = recipe()
+            rows = [{**saved, "_native_id": window["id"], "_browser_window_id": 71}
+                    for window in self.state["windows"] if window["id"] == 21]
+            for window in self.state["windows"]:
+                if window["id"] == 20:
+                    rows.append({**saved, "id": "blank", "_native_id": 20, "_browser_window_id": 70,
+                                 "tabs": [{"url": blank.url, "active": True, "pinned": False, "group": None}]})
+            if rows:
+                live["browsers"] = {"google_chrome": {"available": True, "errors": [],
+                                    "profiles": [{**profile, "windows": rows}]}}
+            return copy.deepcopy(self.state), live, list(switch._window_recipes(live))
+
+        def bootstrap(chrome, *, authority_guard):
+            self.assertIs(authority_guard, self.before)
+            self.assertEqual(self.receipts["window-1"]["state"], "requested")
+            self.window(20, 0, app="google-chrome", pid=4321)
+            return blank
+
+        def restore(chrome, **options):
+            self.assertIs(options["authority_guard"], self.before)
+            self.assertEqual([window["id"] for window in self.state["windows"]], [20])
+            self.window(21, 0, app="google-chrome", pid=4321)
+            return [session.browser.BrowserRestoreResult("restored", True, ProviderItemResult(
+                "chrome", "Default/window-3", verified, verified, verified))]
+
+        def dispose(bootstrap, window, token, *, authority_guard):
+            self.assertIs(authority_guard, self.before)
+            self.assertEqual(bootstrap, blank)
+            self.assertEqual(token, "token:Default:window-3")
+            self.assertEqual([window["id"] for window in self.state["windows"]], [20, 21])
+            self.close_live(20)
+
+        with (patch.object(session, "_observe", side_effect=observe),
+              patch.object(cli, "ensure_browser_profiles", side_effect=session.browser.BrowserProfileConnectionTimeout("timed out")),
+              patch.object(cli, "bootstrap_browser_profile", side_effect=bootstrap),
+              patch.object(cli, "connected_profiles", return_value=["Default"]),
+              patch.object(cli, "browser_companion_info", return_value={"protocol_version": cli.BROWSER_PROTOCOL_VERSION,
+                  "capabilities": list(cli.BROWSER_REQUIRED_CAPABILITIES | {"dispose_bootstrap_window"})}),
+              patch.object(cli, "restore_browser", side_effect=restore),
+              patch.object(cli, "dispose_browser_bootstrap", side_effect=dispose),
+              patch.object(cli, "stale_recipe_message", return_value=None),
+              patch.object(cli, "request_browser", return_value={"exists": True, "window_id": 71}),
+              patch.object(session, "_clear_browser_marker")):
+            self.restore(snapshot)
+        self.assertEqual(phases, [[], [], [21], [21]])
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+        self.assertEqual(self.receipts["window-1"]["witness"]["id"], 21)
+
     def test_failed_chrome_placement_resumes_only_the_verified_claim_without_launching(self):
         snapshot, inherited = self.chrome_resume_fixture()
         neighbor = copy.deepcopy(self.state["windows"][1])

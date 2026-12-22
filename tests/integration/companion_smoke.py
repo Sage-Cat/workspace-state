@@ -84,6 +84,29 @@ def stop(process):
             process.wait(timeout=3)
 
 
+def switch_chrome_worker(extension, current, new_release, revision, old_workers, capability):
+    from workspace_state import deployment
+
+    shutil.copytree(current.resolve(), new_release)
+    for worker in new_release.glob('service-worker-r-*.js'):
+        worker.unlink()
+    worker = new_release / 'service-worker.js'
+    worker.write_text(worker.read_text().replace("'installed_build_activation',",
+                                                f"'installed_build_activation', {capability!r},"))
+    (new_release / 'buildInfo.js').write_text(f"globalThis.WSCTL_BUILD_REVISION = {revision!r};\n")
+    (new_release / 'build-info.json').write_text(json.dumps({'revision': revision}))
+    deployment._package_chrome_worker(new_release, {'manifest': 'manifest.json', 'source': 'service-worker.js'}, revision)
+    current_worker = f'service-worker-{revision}.js'
+    for name in [*old_workers, current_worker]:
+        target = extension / name
+        target.unlink(missing_ok=True)
+        target.symlink_to(current / current_worker)
+    replacement = current.with_name('chrome-next')
+    replacement.symlink_to(new_release)
+    replacement.replace(current)
+    return current_worker
+
+
 def chrome(root, output, *, lifecycle_scenario=None):
     from workspace_state import browser, desktop, deployment
     executable = shutil.which('google-chrome')
@@ -205,19 +228,8 @@ raise SystemExit(result)
         # stamp and main script, then reconnect the private native host: a cached
         # activation-aware worker must reload itself without touching user tabs.
         before_upgrade = browser.request_browser('capture', profile='Default', timeout=1)
-        shutil.copytree(initial_release, upgraded_release)
-        (upgraded_release / initial_worker).unlink()
-        worker = upgraded_release / 'service-worker.js'
-        worker.write_text(worker.read_text().replace("'installed_build_activation',",
-                                                    "'installed_build_activation', 'upgrade_fixture',"))
-        (upgraded_release / 'buildInfo.js').write_text(f"globalThis.WSCTL_BUILD_REVISION = {upgraded_revision!r};\n")
-        (upgraded_release / 'build-info.json').write_text(json.dumps({'revision': upgraded_revision}))
-        deployment._package_chrome_worker(upgraded_release, worker_spec, upgraded_revision)
-        upgraded_worker = f'service-worker-{upgraded_revision}.js'
-        (extension / upgraded_worker).symlink_to(current_release / upgraded_worker)
-        replacement = root / 'chrome-next'
-        replacement.symlink_to(upgraded_release)
-        replacement.replace(current_release)
+        upgraded_worker = switch_chrome_worker(extension, current_release, upgraded_release,
+                                               upgraded_revision, [initial_worker], 'upgrade_fixture')
         cached = browser.request_browser('ping', profile='Default', timeout=1)
         assert cached['build']['revision'] == initial_revision, cached
         assert 'upgrade_fixture' not in cached['capabilities'], cached
@@ -255,11 +267,13 @@ raise SystemExit(result)
         if lifecycle_scenario is not None:
             from run_chrome_closed_sessions import Chrome
             return lifecycle_scenario(Chrome(process, input_write, output_read), loaded['result']['id'], page.as_uri(), mapping)
+        from run_chrome_closed_sessions import Chrome
+        cdp = Chrome(process, input_write, output_read)
+        disposable = chrome_disposable_bootstrap(cdp, loaded['result']['id'])
         switch = None
         if 'workspace_switch' in ping['capabilities'] and 'close_window' in desktop.capture_shell()['capabilities']:
-            from run_chrome_closed_sessions import Chrome
-            cdp = Chrome(process, input_write, output_read)
             switch = chrome_workspace_switch(cdp, loaded['result']['id'], page.as_uri(), mapping, output)
+        before_cold = browser.request_browser('capture', profile='Default', timeout=2)
         # Only the wrapper in this private profile can write this PID receipt.
         # Disable reconnection, then kill that exact process through a pidfd.
         (root / 'host-disabled').touch()
@@ -294,9 +308,43 @@ raise SystemExit(result)
         before = {item['id']: {key: item.get(key) for key in keys} for item in loss_windows}
         after = {item['id']: {key: item.get(key) for key in keys} for item in observed}
         assert after == before, (before, after)
+        # Persist Chrome's real registered extension, stop it completely, then
+        # switch packages while no browser is running. Never re-register or
+        # reload manually; the cold browser must connect from the old profile.
+        cdp.close()
+        wait_for(lambda: not browser._shell_browser_windows(desktop.capture_shell(), 'google-chrome'))
+        # The real browser writes this registration on exit. Its previous
+        # version remains on disk while the new release is published.
+        preference = json.loads((profile / 'Default/Preferences').read_text())
+        registration = preference['extensions']['settings'][loaded['result']['id']]
+        registered_version = registration.get('service_worker_registration_info', {}).get('version')
+        if registered_version is not None:
+            assert registered_version == deployment._chrome_worker_version(upgraded_revision), registered_version
+        (root / 'host-disabled').unlink()
+        cold_revision = 'r-' + '3' * 24
+        cold_release = root / 'chrome-release-cold'
+        switch_chrome_worker(extension, current_release, cold_release, cold_revision,
+                             [initial_worker, upgraded_worker], 'cold_upgrade_fixture')
+        cold = launch([*command[:-2], '--restore-last-session'], output, 'chrome-cold')
+        try:
+            def cold_ready():
+                result = browser.request_browser('ping', profile='Default', timeout=.5)
+                return result if result['build']['revision'] == cold_revision else None
+            cold_ping = wait_for(cold_ready, seconds=25)
+            assert 'cold_upgrade_fixture' in cold_ping['capabilities'], cold_ping
+            def inventory(capture):
+                return sorted(json.dumps({'groups': window['groups'], 'tabs': [
+                    {key: tab[key] for key in ('url', 'pinned', 'active', 'group')} for tab in window['tabs']
+                ]}, sort_keys=True) for window in capture['windows'])
+            expected = inventory(before_cold)
+            wait_for(lambda: inventory(browser.request_browser('capture', profile='Default', timeout=2)) == expected)
+        finally:
+            stop(cold)
         return {'duplicate_title_native_mapping': mapping, 'companion_loss_refused': True,
                 'native_windows_preserved': True, 'build': ping['build'],
                 'cached_worker_same_path_upgrade': True, 'upgrade_tabs_preserved': True,
+                'disposable_bootstrap': disposable, 'cold_worker_alias_upgrade': True,
+                'cold_registered_worker_version': registered_version, 'cold_upgrade_tabs_preserved': True,
                 'workspace_switch': switch or {'skipped': 'The workspace switch capabilities are unavailable'}}
     finally:
         os.close(input_write)
@@ -318,6 +366,43 @@ def chrome_worker_evaluator(cdp, extension_id):
             cdp.call('Target.detachFromTarget', {'sessionId': cdp.session})
 
     return evaluate
+
+
+def chrome_disposable_bootstrap(cdp, extension_id):
+    from workspace_state import browser
+
+    evaluate = chrome_worker_evaluator(cdp, extension_id)
+    before = {item['id'] for item in browser.request_browser('list_windows', profile='Default')}
+
+    def create(marker):
+        return evaluate(f"""(async () => {{
+            const url = {json.dumps(marker)};
+            const window = await chrome.windows.create({{url, type: 'normal'}});
+            const tab = await wait(async () => {{
+                const [candidate] = await chrome.tabs.query({{windowId: window.id}});
+                return candidate?.url === url && candidate.status === 'complete' && candidate;
+            }});
+            return {{window_id: window.id, tab_id: tab.id, url}};
+        }})()""")
+
+    payload = create('about:blank#wsctl-bootstrap-' + 'a' * 32)
+    assert browser.request_browser('dispose_bootstrap_window', payload, profile='Default')['disposed'] is True
+    wait_for(lambda: {item['id'] for item in browser.request_browser('list_windows', profile='Default')} == before)
+    changed = create('about:blank#wsctl-bootstrap-' + 'b' * 32)
+    window_id = changed['window_id']
+    try:
+        evaluate(f"chrome.tabs.create({{windowId: {window_id}, url: 'about:blank', active: false}})")
+        try:
+            browser.request_browser('dispose_bootstrap_window', changed, profile='Default')
+        except browser.BrowserUnavailable as error:
+            assert 'changed or is ambiguous' in str(error), str(error)
+        else:
+            raise AssertionError('bootstrap cleanup closed a changed window')
+        assert evaluate(f"chrome.tabs.query({{windowId: {window_id}}}).then(tabs => tabs.length)") == 2
+    finally:
+        evaluate(f'chrome.windows.remove({window_id})')
+    wait_for(lambda: {item['id'] for item in browser.request_browser('list_windows', profile='Default')} == before)
+    return {'marker_removed': True, 'changed_window_preserved': True}
 
 
 def seed_identical_tabs(evaluate, fixture_url, mapping):
