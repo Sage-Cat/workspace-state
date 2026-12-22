@@ -17,7 +17,7 @@ import sys
 import time
 import uuid
 
-from . import checkpoint, desktop, operations, storage, workspace_switch
+from . import browser, checkpoint, desktop, lifecycle_hud, operations, storage, workspace_switch
 from . import lifecycle_store as state_store
 from . import lifecycle_runtime as runtime
 from . import lifecycle_slots, lifecycle_force_park, lifecycle_external
@@ -27,6 +27,9 @@ from .util import CommandError
 MISSING_CHECKPOINT_WINDOWS = (
     "previous windows are missing; last-good recipe retained (checkpoint --accept-closed requires explicit intent)"
 )
+COMPANION_WAIT_SECONDS = 90
+COMPANION_HINT = ("Reload the Workspace State companion in chrome://extensions, then run: "
+                  "systemctl --user restart wsctl-lifecycle-restore.service")
 
 
 @contextmanager
@@ -186,10 +189,23 @@ def _checkpoint_witnesses(snapshot: dict, shell: dict) -> dict:
             for window in shell["windows"] if window.get("id") in ids}
 
 
-def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict) -> None:
+def _unmanaged(workspace: Workspace, shell: dict) -> frozenset[int]:
+    from .lifecycle_session import unmanaged_window_ids
+    return unmanaged_window_ids(shell, workspace.name, workspace.external_app_ids)
+
+
+def _not_saved(shell: dict, ids: frozenset[int]) -> list[str]:
+    native = workspace_switch._everything(shell)
+    names = ", ".join(sorted(workspace_switch._describe(native[wid]) for wid in ids))
+    return [f"Not saved (no recovery provider): {names}"] if ids else []
+
+
+def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict,
+                              unmanaged: frozenset[int] = frozenset()) -> None:
     slot = workspace_switch._slot(shell, workspace.name)
     captured = [item.get("_native_id") for item, _, _ in _records(snapshot)]
-    managed = set(workspace_switch._windows(shell, slot)) - state_store.external_window_ids(shell, slot, workspace.external_app_ids)
+    managed = (set(workspace_switch._windows(shell, slot)) - unmanaged
+               - state_store.external_window_ids(shell, slot, workspace.external_app_ids))
     if (any(type(wid) is not int or wid <= 0 for wid in captured)
             or len(captured) != len(set(captured))
             or set(captured) != managed
@@ -197,7 +213,7 @@ def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict)
         raise StateError("Workspace windows changed after capture; previous checkpoint retained")
 
 
-def _retains_previous(previous: dict, new: dict, *, state: dict, shell: dict) -> bool:
+def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict) -> int:
     """A missing recipe is not evidence the user deliberately closed it.
 
     Within one compositor epoch exact native IDs allow edited content to be
@@ -212,12 +228,12 @@ def _retains_previous(previous: dict, new: dict, *, state: dict, shell: dict) ->
         # Both captures are scoped to the same unique named workspace. GNOME
         # renumbers its slots when an earlier empty workspace is removed.
         slot = workspace_switch._slot(shell, state["name"])
-        return all(now.get(identifier) == {"pid": witness["pid"], "workspace": slot["index"]}
+        return sum(now.get(identifier) != {"pid": witness["pid"], "workspace": slot["index"]}
                    for identifier, witness in witnesses.items())
     # Provider keys are tuples. Using repr makes a nested list/hashable value
     # comparison explicit without storing private application state in logs.
-    return not (Counter(repr(key) for _, key, _ in old_rows)
-                - Counter(repr(key) for _, key, _ in new_rows))
+    return sum((Counter(repr(key) for _, key, _ in old_rows)
+                - Counter(repr(key) for _, key, _ in new_rows)).values())
 
 
 def _message(error: Exception) -> str:
@@ -274,6 +290,7 @@ class Controller:
         self._profile_plan = None
         self._profile_workspace = None
         self._profile_started = 0.0
+        self._login = None  # (report, blocked provider groups, abort check) during login.
 
     def _report_phase(self, phase: str, *, current: int | None = None, count: int | None = None,
                       required: bool = False) -> None:
@@ -459,7 +476,11 @@ class Controller:
                 raise StateError(f"owned application {app.id} is not {expected}")
 
     def _before_effect(self, workspace: Workspace, state: dict, *, external_stop: bool = False) -> None:
-        _check_effects()
+        try:
+            _check_effects()
+        except StateError as error:
+            from .lifecycle_session import RestoreAbort
+            raise RestoreAbort(str(error)) from error  # An ending session is not a failed restore.
         if state_store.load_config() != self.config:
             raise StateError("lifecycle configuration changed during the operation")
         latest = self.store.read(workspace)
@@ -580,7 +601,13 @@ class Controller:
                     observed = "unknown" if state["phase"] == "idle" else "partial"
                 windows = workspace_switch._windows(shell, slot) if slot is not None else {}
                 external = state_store.external_window_ids(shell, slot, workspace.external_app_ids)
-                managed_count = len(set(windows) - external)
+                unmanaged = frozenset()
+                if windows:
+                    try:
+                        unmanaged = _unmanaged(workspace, shell)
+                    except (OSError, ValueError, RuntimeError):
+                        pass  # Count every window; the checkpoint reports the refusal.
+                managed_count = len(set(windows) - external - unmanaged)
                 legacy_drift = slot is not None and _legacy_checkpoint_drift(state, shell)
                 if legacy_drift:
                     observed = state["desired"]
@@ -860,15 +887,19 @@ class Controller:
                 if workspace.name in errors or workspace.name not in recipes:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
-                _check_captured_inventory(recipe, workspace, current)
+                unmanaged = _unmanaged(workspace, current)
+                _check_captured_inventory(recipe, workspace, current, unmanaged)
                 self._check_singleton_windows(workspace, current)
                 self._check_singleton_recipe(workspace, recipe)
                 recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
                 if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
-                    if not _retains_previous(previous, recipe, state=state, shell=current):
+                    if missing := _missing_windows(previous, recipe, state=state, shell=current):
                         if not accept_closed:
-                            raise StateError(MISSING_CHECKPOINT_WINDOWS)
+                            raise StateError(
+                                f"{missing} saved window(s) are missing; last-good recipe retained. If closed on "
+                                f"purpose, run: wsctl lifecycle checkpoint {'--prepare ' if prepare else ''}"
+                                f"--accept-closed --workspace {identifier}")
                         # An explicitly accepted migration refresh keeps the
                         # prior complete recipe available for manual recovery.
                         pins = state.setdefault("recovery_checkpoints", [])
@@ -877,7 +908,8 @@ class Controller:
                         recovery_attention = list(dict.fromkeys([*recovery_attention,
                             "Earlier migration checkpoint retained because previous windows are missing"]))
                 next_state = dict(state, observation=_observed(current), observed="partial" if stopped else state["desired"],
-                                  attention=[f"managed application {name} stopped; explicit reconciliation is needed" for name in stopped],
+                                  attention=[*(f"managed application {name} stopped; explicit reconciliation is needed"
+                                               for name in stopped), *_not_saved(current, unmanaged)],
                                   checkpoint_attention=recovery_attention, recovery_attention=recovery_attention,
                                   checkpoint_observation=_observed(current),
                                   checkpoint_windows=_checkpoint_witnesses(recipe, current))
@@ -1078,8 +1110,8 @@ class Controller:
             if snapshot is not None:
                 _check_captured_inventory(snapshot, workspace, shell)
                 self._check_singleton_recipe(workspace, snapshot)
-            if snapshot is not None and state["checkpoint"] and not _retains_previous(self.store.recipe(workspace, state), snapshot,
-                                                            state=state, shell=shell):
+            if snapshot is not None and state["checkpoint"] and _missing_windows(
+                    self.store.recipe(workspace, state), snapshot, state=state, shell=shell):
                 if not (accept_live_departure and _same_observation(state, shell)
                         and state.get("checkpoint_observation") == _observed(shell)
                         and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == _current_boot_id()):
@@ -1234,10 +1266,12 @@ class Controller:
         state.update(desired=desired, observed="partial", phase="opening", transition=previous, attention=[])
         state = self.store.write(workspace, state)
         def restore_progress(phase: str) -> None:
+            restored = sum(receipt.get("action") == "restore" and receipt.get("state") == "verified"
+                           for receipt in state["receipts"].values())
+            if self._login is not None:
+                self._login[0].workspace(workspace.id, "running", "Restoring", current=restored)
             if self._profile_plan is not None:
-                self._report_phase(phase, current=sum(
-                    receipt.get("action") == "restore" and receipt.get("state") == "verified"
-                    for receipt in state["receipts"].values()), count=len(_records(snapshot)))
+                self._report_phase(phase, current=restored, count=len(_records(snapshot)))
         def record(key: str, value: dict) -> None:
             nonlocal state
             state["receipts"][key] = value
@@ -1267,6 +1301,8 @@ class Controller:
                                               receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
                                               before_effect=before, record=record,
                                               **({"progress": restore_progress} if self._profile_plan is not None else {}),
+                                              **({"blocked": self._login[1], "abort_check": self._login[2]}
+                                                 if self._login is not None else {}),
                                               **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
             # Only explicitly opted-in stateless applications previously launched
             # by the manager can be recreated. No saved arbitrary command replay.
@@ -1298,6 +1334,9 @@ class Controller:
             tmux = {receipt["tmux_session"]: receipt["tmux_identity"] for receipt in state["receipts"].values()
                     if receipt.get("action") == "restore" and receipt.get("state") == "verified"
                     and isinstance(receipt.get("tmux_session"), str) and isinstance(receipt.get("tmux_identity"), dict)}
+            # Every window is verified now, so an earlier manual dashboard close request is stale.
+            recovery_attention = [item for item in recovery_attention
+                                  if "Close the archived Kitty dashboard" not in item]
             if any(isinstance(receipt.get("evidence"), dict) and receipt["evidence"].get("chrome_redirects")
                    for receipt in state["receipts"].values()):
                 pins = state.setdefault("recovery_checkpoints", [])
@@ -1398,6 +1437,7 @@ class Controller:
 
     def login(self) -> dict:
         """Reconcile allowed workspaces without repeating interrupted close effects."""
+        from .lifecycle_session import RestoreAbort
         outcomes = {}
         workspaces = list(self.config.workspaces.values())
         if self.config.compact_workspaces:
@@ -1409,29 +1449,107 @@ class Controller:
                 except (OSError, ValueError, RuntimeError):
                     return False  # the normal loop will report the invalid state
             workspaces.sort(key=parked)
+        stages = []
         for workspace in workspaces:
+            total = 0
             try:
                 state = self.store.read(workspace)
-                if not state.get("migration_blocked") and self._parking_from_previous_boot(state):
-                    state = self._rollback_opening(workspace, state, prior_boot_parking=True)
-                if state.get("migration_blocked") or state["phase"] == "parking":
-                    outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
-                    continue
                 if state["desired"] == "parked":
-                    self._finish_park(workspace, state)  # verify only; compact mode also removes an empty slot
-                    outcomes[workspace.id] = {"state": "skipped", "detail": "verified parked workspace"}
                     continue
-                self.set(workspace.id, state["desired"])
-                outcomes[workspace.id] = {"state": "verified"}
-            except (OSError, ValueError, RuntimeError) as error:
-                outcomes[workspace.id] = {"state": "failed", "detail": _message(error)}
-                try:
-                    current = self.store.read(workspace)
-                    if current["desired"] == "parked" and current["phase"] == "idle":
-                        self._retry_error(workspace, current, error)
-                except (OSError, ValueError, RuntimeError):
-                    pass
+                total = len(_records(self.store.recipe(workspace, state)))
+            except (OSError, ValueError, RuntimeError):
+                pass  # The restore loop reports the invalid state.
+            stages.append((workspace.id, workspace.name, total))
+        report = lifecycle_hud.LoginReport(stages)
+
+        def abort_check() -> None:
+            if report.aborted():
+                raise RestoreAbort("Startup restoration was stopped by the user")
+
+        self._login = report, {}, abort_check
+        hint = None
+        try:
+            for workspace in workspaces:
+                abort_check()
+                self._login_workspace(workspace, outcomes)
+            hint = self._retry_after_companion(workspaces, outcomes)
+        except RestoreAbort:
+            pass  # Unfinished workspaces are reported as stopped, not failed.
+        finally:
+            self._login = None
+        report.finish(outcomes, hint=hint)
         return outcomes
+
+    def _login_workspace(self, workspace: Workspace, outcomes: dict) -> None:
+        from .lifecycle_session import RestoreAbort
+        report = self._login[0]
+        try:
+            state = self.store.read(workspace)
+            if not state.get("migration_blocked") and self._parking_from_previous_boot(state):
+                state = self._rollback_opening(workspace, state, prior_boot_parking=True)
+            if state.get("migration_blocked") or state["phase"] == "parking":
+                outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
+                report.workspace(workspace.id, "degraded", outcomes[workspace.id]["detail"])
+                return
+            if state["desired"] == "parked":
+                self._finish_park(workspace, state)  # verify only; compact mode also removes an empty slot
+                outcomes[workspace.id] = {"state": "skipped", "detail": "verified parked workspace"}
+                return
+            report.workspace(workspace.id, "running", "Restoring")
+            self.set(workspace.id, state["desired"])
+            outcomes[workspace.id] = {"state": "verified"}
+        except RestoreAbort:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            outcomes[workspace.id] = {"state": "failed", "detail": _message(error)}
+            try:
+                current = self.store.read(workspace)
+                if current["desired"] == "parked" and current["phase"] == "idle":
+                    self._retry_error(workspace, current, error)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        try:
+            shell = desktop.capture_shell()
+            unsaved = _not_saved(shell, _unmanaged(workspace, shell))
+        except (OSError, ValueError, RuntimeError):
+            unsaved = []
+        outcome = outcomes[workspace.id]
+        if outcome["state"] == "failed":
+            outcome["detail"] = "; ".join([outcome["detail"], *unsaved])
+        report.workspace(workspace.id, "ready" if outcome["state"] == "verified" else "failed",
+                         outcome.get("detail") or "; ".join(["Restored", *unsaved]))
+
+    def _retry_after_companion(self, workspaces: list[Workspace], outcomes: dict) -> str | None:
+        """Retry failed workspaces once if a blocked Chrome profile's companion connects.
+
+        Unresolved attempts stay fenced by their receipts. Return the manual
+        step when a companion never connected.
+        """
+        report, blocked, abort_check = self._login
+        waiting = {key[1] for key in blocked if key[0] == "chrome"}
+        if not waiting:
+            return None
+        failed = [workspace for workspace in workspaces
+                  if outcomes.get(workspace.id, {}).get("state") == "failed"]
+        report.note("Waiting for the Chrome companion")
+        for workspace in failed:
+            report.workspace(workspace.id, "waiting", "Waiting for the Chrome companion")
+        deadline = time.monotonic() + COMPANION_WAIT_SECONDS
+        while True:
+            abort_check()
+            connected = waiting.intersection(browser.connected_profiles())
+            if connected == waiting or time.monotonic() >= deadline:
+                break
+            time.sleep(2)
+        for profile in connected:
+            del blocked["chrome", profile]
+        if connected:
+            report.note("Restoring workspaces")
+            for workspace in failed:
+                abort_check()
+                del outcomes[workspace.id]
+                self._login_workspace(workspace, outcomes)
+        return COMPANION_HINT if connected != waiting else None
 
     def reconcile(self, workspace_id: str) -> dict:
         """Explicitly recover missing applications in an unparked workspace."""
@@ -1705,9 +1823,21 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
                 "enabled": False, "busy": False,
                 "compact_workspaces": False})
         return 0
-    config = state_store.load_config()
-    controller = Controller(config, Store())
     command = args.lifecycle_command
+    try:
+        config = state_store.load_config()
+        if command == "login":
+            if config.enabled:
+                # The shell's monitor identities and optional navigation extension
+                # can still be loading when the graphical target starts.
+                from .cli import _wait_for_shell
+                _wait_for_shell(60, set(desktop.DESKTOP_REQUIRED_CAPABILITIES))
+            _require_owner(config)
+    except (OSError, ValueError, RuntimeError) as error:
+        if command == "login":  # A refusal before the operation lock must still be visible.
+            lifecycle_hud.LoginReport([]).fail(_message(error))
+        raise
+    controller = Controller(config, Store())
     if command == "list":
         _print(_operation(controller.list))
         return 0
@@ -1727,17 +1857,12 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         raise StateError("automatic checkpoints cannot accept closed windows")
     if command == "checkpoint" and args.prepare and (config.enabled or args.auto or args.final or args.initialize):
         raise StateError("migration checkpoint preparation requires disabled mode and cannot run automatically, during shutdown or initialization")
-    if command == "login" and config.enabled:
-        # The shell's monitor identities and optional navigation extension
-        # can still be loading when the graphical target starts.
-        from .cli import _wait_for_shell
-        _wait_for_shell(60, set(desktop.DESKTOP_REQUIRED_CAPABILITIES))
     if command == "checkpoint" and args.final:
         if not config.enabled:
             raise StateError("lifecycle mode is disabled")
         # Only a verified capture is attempted; the graphical owner's D-Bus
         # interface may be shutting down. No restore or process effect occurs.
-    elif command not in {"migrate", "recover", "retire-runtime"}:
+    elif command not in {"login", "migrate", "recover", "retire-runtime"}:
         if not (command == "checkpoint" and (args.initialize or args.prepare) and not config.enabled):
             _require_owner(config)
     try:
