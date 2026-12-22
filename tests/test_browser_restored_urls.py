@@ -56,6 +56,19 @@ class RestoredUrlTests(unittest.TestCase):
         live = snapshot("https://login.example.test/sso?next=%2Fissues")
         self.assertFalse(shows(saved, live))
 
+    def test_site_root_is_only_allowed_with_specific_claim_evidence(self):
+        saved = snapshot("https://portal.example.test/form")
+        live = snapshot("https://portal.example.test/")
+        self.assertFalse(shows(saved, live))
+        expected, actual = recipe(saved)[0], recipe(live)[0]
+        proof = browser_reconciliation.claimed_redirects(expected, [
+            {"index": 0, "saved": expected["tabs"][0]["url"], "found": actual["tabs"][0]["url"]}])
+        self.assertTrue(browser_reconciliation.same_claimed_redirected_window(expected, actual, proof))
+        for url in ("https://portal.example.test/other", "https://login.example.test/", "https://portal.example.test/?q=1", "https://portal.example.test:0/", "http://portal.example.test/"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                browser_reconciliation.claimed_redirects(expected, [
+                    {"index": 0, "saved": expected["tabs"][0]["url"], "found": url}])
+
     def test_switch_on_keeps_pin_active_tab_and_tab_count(self):
         saved = snapshot("https://docs.example.test/page")
         pinned = copy.deepcopy(saved)

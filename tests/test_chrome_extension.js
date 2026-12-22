@@ -2163,7 +2163,95 @@ async function testDisposableBootstrapWindow() {
     reset();
 }
 
+async function testClaimedWorkspaceRootRedirect() {
+    reset();
+    const savedWindow = chromeWindow(5, ['https://example.test/form', 'https://example.test/other']);
+    const saved = await context.captureWindow(savedWindow, 0);
+    const marker = 'e'.repeat(64);
+    const token = 'park:Default:redirect';
+    const payload = {window: saved, workspace_switch: true, marker, restore_token: token, place_expected: true, allow_root_redirects: true};
+    windows.push(savedWindow);
+    await context.dispatch({action: 'prepare_workspace_window', payload: {marker, window_id: 5, window: saved}});
+    const markerUrl = savedWindow.tabs[2].url;
+    windows.splice(0, 1);
+    chrome.sessions = {
+        getRecentlyClosed: async () => [{window: {sessionId: 'original', tabs: [{url: markerUrl}]}}],
+        restore: async () => { windows.push(savedWindow); return {window: savedWindow}; },
+    };
+    onNavigate = (_tab, url) => {
+        if (url === markerUrl + '-ready')
+            savedWindow.tabs[0].url = 'https://example.test/';
+    };
+    const result = await context.dispatch({action: 'restore_window', payload});
+    assert.equal(result.urls_restored, true);
+    assert.equal(result.url_redirects.length, 1);
+    assert.equal(result.url_redirects[0].saved, 'https://example.test/form');
+    assert.equal(result.url_redirects[0].found, 'https://example.test/');
+    assert.equal(saved.tabs[0].url, 'https://example.test/form');
+    const worker = loadWorker();
+    const status = () => worker.dispatch({action: 'restore_status', payload: {window: saved,
+        marker, restore_token: token, workspace_resume: true, expected_window_id: 5}});
+    assert.equal((await status()).workspace_resume_verified, true);
+    const old = savedWindow.tabs[0].id;
+    savedWindow.tabs[0].id = nextTabId++;
+    await assert.rejects(status, /content differs/);
+    savedWindow.tabs[0].id = old;
+    savedWindow.tabs[0].url = 'https://example.test/different';
+    await assert.rejects(status, /content differs/);
+    savedWindow.tabs[0].url = 'https://other.example.test/';
+    await assert.rejects(status, /content differs/);
+    savedWindow.tabs[0].url = 'https://example.test/';
+    const wrong = {...saved, tabs: saved.tabs.map((tab, index) => index === 0 ?
+        {...tab, url: 'https://example.test/not-requested'} : tab)};
+    const read = window => worker.dispatch({action: 'restore_status', payload: {window,
+        marker, restore_token: token}});
+    assert.equal((await read(wrong)).urls_restored, false);
+    await worker.dispatch({action: 'cancel_workspace_window', payload: {marker, window_id: 5}});
+    assert.equal((await read(saved)).urls_restored, true);
+    savedWindow.tabs[0].id = nextTabId++;
+    assert.equal((await read(saved)).urls_restored, false, 'same URL on a new tab ID must fail after marker cleanup');
+    savedWindow.tabs[0].id = old;
+    await chrome.storage.session.clear();
+    assert.equal((await read(saved)).exists, false, 'lost navigation evidence must fail closed');
+}
+
+async function testUnprovenRootRedirectRefused() {
+    for (const early of [false, true]) {
+        reset();
+        const target = chromeWindow(5, ['https://example.test/form']);
+        windows.push(target);
+        const saved = await context.captureWindow(target, 0);
+        const marker = 'f'.repeat(64);
+        await context.dispatch({action: 'prepare_workspace_window', payload: {marker, window_id: 5, window: saved}});
+        const markerUrl = target.tabs[1].url;
+        windows.splice(0, 1);
+        chrome.sessions = {
+            getRecentlyClosed: async () => [{window: {sessionId: 'original', tabs: [{url: markerUrl}]}}],
+            restore: async () => {
+                if (early)
+                    target.tabs[0].url = 'https://example.test/';
+                windows.push(target);
+                return {window: target};
+            },
+        };
+        onNavigate = (_tab, url) => {
+            if (url === markerUrl + '-ready')
+                target.tabs[0].url = 'https://example.test/';
+        };
+        const reopen = () => context.dispatch({action: 'restore_window', payload: {window: saved, marker,
+            restore_token: 'park:Default:redirect', workspace_switch: true, place_expected: true,
+            allow_root_redirects: early}});
+        if (early)
+            await assert.rejects(reopen, /differs from its archived tabs/);
+        else
+            assert.equal((await reopen()).urls_restored, false, 'legacy workspace switch is strict');
+        assert.equal(session['park:Default:redirect'].navigationTabs, undefined);
+    }
+}
+
 async function main() {
+    await testClaimedWorkspaceRootRedirect();
+    await testUnprovenRootRedirectRefused();
     await testWorkspaceArchive();
     await testWorkspaceMarkerPendingTransition();
     await testWorkspaceResumeStatusIsStrictlyObservational();

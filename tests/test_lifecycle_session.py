@@ -567,6 +567,49 @@ class LifecycleSessionTests(unittest.TestCase):
             clear.assert_called_once()
             self.assertEqual(clear.call_args.kwargs["browser_id"], 71)
 
+    def test_redirected_workspace_resumes_only_exact_native_claim(self):
+        snapshot, inherited = self.chrome_resume_fixture()
+        source = snapshot["browsers"]["google_chrome"]["profiles"][0]
+        saved = source["windows"][0]
+        original = saved["tabs"][0]["url"]
+        redirects = [(0, original, "https://example.test/")]
+        status = {"exists": True, "window_id": 71, "created": True, "urls_restored": True, "group_warnings": [], "url_redirects": [
+            {"index": 0, "saved": original, "found": "https://example.test/"}]}
+        verified = PhaseEvidence(EvidenceState.VERIFIED)
+
+        def observe(name, before_effect):
+            live = recipe()
+            if self.state["windows"][0]["workspace"] == 0:
+                item = copy.deepcopy(saved)
+                item.update(_native_id=21, _browser_window_id=71)
+                item["tabs"][0]["url"] = "https://example.test/"
+                live["browsers"] = {"google_chrome": {"available": True, "errors": [],
+                                    "profiles": [{**source, "windows": [item]}]}}
+            return copy.deepcopy(self.state), live, list(switch._window_recipes(live))
+
+        def resume(**options):
+            self.assertEqual(options["expected_window_id"], 71)
+            self.state["windows"][0]["workspace"] = 0
+            return ProviderItemResult("chrome", "Default/window-3", verified, verified, verified, reused=True,
+                                      chrome_redirects=tuple(redirects), chrome_window_id=71)
+
+        with (patch.object(session, "_observe", side_effect=observe),
+              patch.object(session.browser, "workspace_resume_status", return_value=status),
+              patch.object(cli, "request_browser", return_value=status) as status_read,
+              patch.object(session.browser, "resume_workspace_placement", side_effect=resume),
+              patch.object(session, "_clear_browser_marker"),
+              patch.object(cli, "_restore") as launch):
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            launch.assert_not_called()
+            self.assertEqual(self.receipts["window-1"]["evidence"]["chrome_redirects"], [list(redirects[0])])
+            self.assertEqual(saved["tabs"][0]["url"], original)
+            self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            launch.assert_not_called()
+            status_read.return_value = {**status, "url_redirects": [], "urls_restored": False}
+            with self.assertRaisesRegex(CommandError, "redirect evidence changed"):
+                self.restore(snapshot, receipts=copy.deepcopy(self.receipts))
+            launch.assert_not_called()
+
     def test_failed_chrome_claim_refusal_preserves_the_existing_journal_and_window(self):
         snapshot, inherited = self.chrome_resume_fixture()
         before = copy.deepcopy(self.state)

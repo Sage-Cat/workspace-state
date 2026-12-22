@@ -277,6 +277,26 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(self.store.read(self.beta), before)
         self.assertEqual(self.desktop()["workspaces"], shell()["workspaces"])
 
+    def test_activation_pins_recipe_with_scoped_redirect_advisory(self):
+        parked = self.controller.set("alpha", "parked")
+        def restore(name, snapshot, actual, *, before_effect, record, **kwargs):
+            before_effect()
+            record("one", {"action": "restore", "state": "verified",
+                           "evidence": {"chrome_redirects": [[0, "https://site.test/form", "https://site.test/"]],
+                                        "chrome_window_id": 7}})
+        self.session.restore_workspace.side_effect = restore
+        activated = self.controller.set("alpha", "active")
+        self.assertIn(parked["checkpoint"], activated["recovery_checkpoints"])
+        self.assertEqual(activated["checkpoint"], parked["checkpoint"])
+        self.assertEqual(activated["observed"], "active")
+        updated = recipe()
+        updated["created_at"] = "2026-01-01T00:00:00+00:00"
+        self.session.capture_workspaces.return_value = ({"Alpha": updated}, {})
+        self.session.capture_workspaces.side_effect = None
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], "verified")
+        self.assertNotEqual(self.store.read(self.alpha)["checkpoint"], parked["checkpoint"])
+        self.assertIn(parked["checkpoint"], self.store.read(self.alpha)["recovery_checkpoints"])
+
     def test_partial_parking_preserves_recipe_and_can_retry(self):
         def interrupted(entry, *, record, **kwargs):
             record("one", {"action": "close", "state": "requested"})
