@@ -92,8 +92,10 @@ across retries, including a failed slot insertion.
 
 `lifecycle login` restores one workspace and one item at a time, with Chrome
 windows last in each workspace. A failed item does not stop the others. A
-refused launch blocks further launches of its provider group (one Chrome
-profile, one desktop app, otherwise the provider) for the rest of the login;
+failed launch, or a Chrome refusal while that profile's companion is not
+connected, blocks further launches of its provider group (one Chrome profile,
+one desktop app, otherwise the provider) for the rest of the login; other
+refusals without an effect block nothing, and
 existing windows can still be adopted. A lifecycle configuration or compositor
 change still stops at once. While no Chrome companion is connected, restore
 observation leaves native Chrome windows out and launches no Chrome item in a
