@@ -108,12 +108,14 @@ Otherwise the status names the manual step: reload the companion, then restart
 `wsctl-lifecycle-restore.service`.
 
 The coordinator holding the operation lock publishes a startup status with one
-stage per unparked workspace for the login HUD; a refusal before the lock is
+stage per unparked workspace for the login HUD, adding one for a parked
+workspace only if its verification fails; a refusal before the lock is
 published as failed, and a killed or timed out service closes only its own
 status. Abort is honored before a new restore request, between workspaces and
 during the companion wait. The current item finishes, nothing is closed and the
 unfinished workspaces are shown as stopped. The end of the graphical session
-stops restoration the same way instead of marking a workspace failed.
+also stops restoration: unfinished workspaces are shown as not restored instead
+of failed.
 
 ## Runtime and safety
 
