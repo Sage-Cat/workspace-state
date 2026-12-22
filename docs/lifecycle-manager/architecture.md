@@ -88,6 +88,33 @@ window requires a verified close receipt before a replacement can be launched.
 Explicit missing-slot reconciliation preserves its original absence checks
 across retries, including a failed slot insertion.
 
+## Login restore
+
+`lifecycle login` restores one workspace and one item at a time, with Chrome
+windows last in each workspace. A failed item does not stop the others. A
+refused launch blocks further launches of its provider group (one Chrome
+profile, one desktop app, otherwise the provider) for the rest of the login;
+existing windows can still be adopted. A lifecycle configuration or compositor
+change still stops at once. While no Chrome companion is connected, restore
+observation leaves native Chrome windows out and launches no Chrome item in a
+workspace that has one. The provider's own empty bootstrap window is not treated
+as foreign, is disposed of after the first verified window of that profile and
+is never saved in a checkpoint.
+
+After the first pass, a blocked Chrome profile is waited for up to 90 seconds.
+Once its companion connects, failed workspaces are applied once more. Requested
+and failed receipts stay fenced, so this launches only what was never attempted.
+Otherwise the status names the manual step: reload the companion, then restart
+`wsctl-lifecycle-restore.service`.
+
+The coordinator holding the operation lock publishes a startup status with one
+stage per unparked workspace for the login HUD; a refusal before the lock is
+published as failed, and a killed or timed out service closes only its own
+status. Abort is honored before a new restore request, between workspaces and
+during the companion wait. The current item finishes, nothing is closed and the
+unfinished workspaces are shown as stopped. The end of the graphical session
+stops restoration the same way instead of marking a workspace failed.
+
 ## Runtime and safety
 
 Cgroups are hierarchical; use `systemd-run --user` with an explicit unit and separate workspace slice for launched commands. Never place shared applications in a workspace-owned slice merely because their window is there. Explicit configuration plus observed invocation ID, cgroup path, boot/session witness and window/app mapping are required for ownership. For an owned application, require exact process and workspace ownership before stopping. Attempt normal window or unit closure first; unresolved recovery content does not prevent explicit parking. Shared or unverified processes remain protected. A process may fork outside its unit or forward its request to an existing singleton; never infer ownership from launcher success. Stop only the verified private unit, never the entire user slice; recheck the exact receipt immediately before requesting stop. Prefer graceful window/application close. Default escalation after refusal or timeout uses exact verified application scopes and pinned process identities. Record scope membership and boot before signaling. A surviving tray process may be stopped using the pre-close identity proof. Escalation succeeds only when the target windows are gone and the verified scope is empty. Background priority uses relative CPUWeight and IOWeight only when supported, no memory caps or GPU guarantees; restoring active priorities removes throttling. Measure cgroup memory/CPU/I/O counters and population where available, GPU/VRAM external metrics only with safe proven attribution. No cgroup freezing as a substitute for releasing memory. Dedicated units can be used for explicitly configured stateless tools or future adapters with fully verified ownership. Agent Deck/tmux may retain running tasks; never kill shared server or active agent process automatically. Report parked with residual shared resources explicitly or partial when exclusively owned work cannot be safely stopped.
