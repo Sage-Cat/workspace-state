@@ -8,6 +8,7 @@ if sys.version_info < (3, 11):
 import argparse
 import ast
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -355,6 +356,67 @@ def _symlink(path: Path, target: str | Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _rename_preserving_mode(source: Path, destination: Path, *,
+                            on_moved: Callable[[os.stat_result | None], None] | None = None) -> None:
+    """Move an owned read-only directory without changing its saved permissions."""
+    try:
+        source.rename(destination)
+    except PermissionError as error:
+        # Linux needs write permission on a directory itself when updating its
+        # parent. An existing immutable extension can therefore require a
+        # temporary owner-write bit for the backup and the reverse move.
+        if error.errno != errno.EACCES or source.parent == destination.parent:
+            raise
+        info = source.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or mode & stat.S_IWUSR):
+            raise
+        # Preserve special permission bits too; an unprivileged owner cannot
+        # necessarily restore set-group-ID for an unrelated group.
+        if mode & stat.S_ISGID and info.st_gid not in {os.getegid(), *os.getgroups()}:
+            raise
+        fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            opened = os.fstat(fd)
+            if (not os.path.samestat(info, opened) or opened.st_uid != info.st_uid
+                    or opened.st_gid != info.st_gid or stat.S_IMODE(opened.st_mode) != mode):
+                raise ValueError(f'directory changed before backup: {source}') from error
+            os.fchmod(fd, mode | stat.S_IWUSR)
+            try:
+                if not os.path.samestat(source.lstat(), opened):
+                    raise ValueError(f'directory changed before backup: {source}') from error
+                source.rename(destination)
+                # Record the actual move before restoring the directory mode,
+                # so a permission error there still leaves a recoverable backup.
+                if on_moved is not None:
+                    on_moved(opened)
+            finally:
+                # The descriptor refers to the original inode whichever path
+                # it occupies after the attempted rename.
+                os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    else:
+        if on_moved is not None:
+            on_moved(None)
+
+
+def _restore_directory_mode(path: Path, original: os.stat_result) -> None:
+    """Repair permissions after rolling back a move that failed its mode reset."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = os.fstat(fd)
+        if (not os.path.samestat(original, current) or current.st_uid != original.st_uid
+                or current.st_gid != original.st_gid):
+            raise ValueError(f'directory changed before mode recovery: {path}')
+        mode = stat.S_IMODE(original.st_mode)
+        if stat.S_IMODE(current.st_mode) != mode:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def _containers(release: dict, locations: Locations, profiles: tuple[str, ...]) -> set[Path]:
     result = set()
     for component in release['manifest']['components']:
@@ -498,6 +560,14 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
         masks = {target: bindings.get(target, link) for target, link in masked.items()}
         transaction = locations.releases / 'backups' / uuid.uuid4().hex
         changes = []
+
+        def backup_path(path: Path) -> Path:
+            backup = transaction / str(len(changes))
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            _rename_preserving_mode(path, backup,
+                                    on_moved=lambda original: changes.append((path, backup, original)))
+            return backup
+
         inventory_path = locations.config / 'workspace-state/alerts.d/owned-systems.toml'
         inventory_source = release_path / 'components/workspace-state/config/owned-systems.toml'
         inventory_update = None
@@ -517,14 +587,11 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
         try:
             for path in sorted(containers):
                 if path.is_symlink():
-                    backup = transaction / str(len(changes))
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    path.rename(backup)
-                    changes.append((path, backup))
+                    backup = backup_path(path)
                     container_originals[str(path)] = str(backup)
                     path.mkdir(parents=True)
                 elif not path.exists():
-                    changes.append((path, None))
+                    changes.append((path, None, None))
                     path.mkdir(parents=True)
             for target in sorted(set(bindings) | set(old_bindings)):
                 path = Path(target)
@@ -538,10 +605,9 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                     continue
                 backup = None
                 if path.exists() or path.is_symlink():
-                    backup = transaction / str(len(changes))
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    path.rename(backup)
-                changes.append((path, backup))
+                    backup = backup_path(path)
+                else:
+                    changes.append((path, None, None))
                 if target in bindings:
                     if target not in old_bindings and backup is not None:
                         originals[target] = str(backup)
@@ -558,10 +624,7 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                 path = Path(old_container)
                 if path in containers or not original_path:
                     continue
-                backup = transaction / str(len(changes))
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                path.rename(backup)
-                changes.append((path, backup))
+                backup_path(path)
                 original = Path(original_path)
                 if original.is_symlink():
                     _symlink(path, os.readlink(original))
@@ -572,10 +635,9 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                 mode = 0o600
                 if inventory_path.exists():
                     mode = stat.S_IMODE(inventory_path.stat().st_mode)
-                    backup = transaction / str(len(changes))
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    inventory_path.rename(backup)
-                changes.append((inventory_path, backup))
+                    backup = backup_path(inventory_path)
+                else:
+                    changes.append((inventory_path, None, None))
                 inventory_path.parent.mkdir(parents=True, exist_ok=True)
                 inventory_path.write_text(inventory_update)
                 inventory_path.chmod(mode)
@@ -585,7 +647,7 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
             _symlink(locations.releases / 'current', revision)
             installed = {'revision': revision, 'mode': 'development' if development else 'release', 'profiles': list(profiles), 'bindings': bindings,
                          'preserved_unit_masks': masks,
-                         'originals': originals, 'containers': container_originals, 'backup_directory': str(transaction), 'backups': {str(path): str(backup) for path, backup in changes if backup is not None}, 'activation': activation,
+                         'originals': originals, 'containers': container_originals, 'backup_directory': str(transaction), 'backups': {str(path): str(backup) for path, backup, _ in changes if backup is not None}, 'activation': activation,
                          'boot_id': _boot_id(), 'applied_at': _utc_now() if activation == 'applied' else None,
                          'previous': (old_previous.name if old_previous else None) if old == release_path else old.name if old else None}
             _json(state_path, installed)
@@ -598,13 +660,20 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                 _symlink(locations.releases / 'previous', old_previous.name)
             else:
                 (locations.releases / 'previous').unlink(missing_ok=True)
-            for path, backup in reversed(changes):
+            for index, (path, backup, original) in reversed(list(enumerate(changes))):
                 if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
+                    # A restored original may include read-only directories and
+                    # files. Preserve the failed transaction's copy rather than
+                    # attempting recursive deletion with insufficient rights.
+                    discard = transaction / 'discard' / str(index)
+                    discard.parent.mkdir(parents=True, exist_ok=True)
+                    _rename_preserving_mode(path, discard)
                 else:
                     path.unlink(missing_ok=True)
                 if backup is not None:
-                    backup.rename(path)
+                    _rename_preserving_mode(backup, path)
+                    if original is not None:
+                        _restore_directory_mode(path, original)
             raise
         return installed
 
