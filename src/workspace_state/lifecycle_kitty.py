@@ -141,8 +141,26 @@ def _dashboard_scope(pid: int, binary: Path, proc_root: Path) -> dict:
         raise CommandError("Cannot identify one scoped Agent Deck dashboard") from error
 
 
+def _owned_descendants(shell: dict, pid: int, kitty: Path, children: dict[int, list[int]],
+                       proc_root: Path) -> tuple[set[int], set[int]]:
+    """Separate independent native Kitty windows from this window's own panes."""
+    descendants = _descendants(pid, children)
+    all_windows = [*shell["windows"], *shell["other_windows"]]
+    counts = Counter(row.get("pid") for row in all_windows)
+    roots = {row["pid"] for row in shell["windows"] if row.get("pid") in descendants
+             and counts[row["pid"]] == 1 and type(row.get("id")) is int
+             and row.get("client_type") == "wayland" and row.get("sticky") is False
+             and matches(row) and _same_image(row["pid"], kitty, proc_root)}
+    nested = set()
+    for root in roots:
+        nested.update(_descendants(root, children))
+    # The independent child roots themselves remain part of the witness, but
+    # activity deeper in another native window cannot contaminate our pane.
+    return descendants - roots - nested, roots - nested
+
+
 def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], children: dict[int, list[int]],
-                    proc_root: Path) -> tuple[dict, dict]:
+                    proc_root: Path) -> tuple[dict, dict, set[int]]:
     """Identify a single foreground dashboard, with no unrelated live pane processes."""
     kitty, deck = binaries
     pid, wid = window.get("pid"), window.get("id")
@@ -152,8 +170,8 @@ def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], chil
             or sum(item.get("pid") == pid for item in [*shell["windows"], *shell["other_windows"]]) != 1
             or not _same_image(pid, kitty, proc_root)):
         raise CommandError("Kitty does not have an independently verified native window")
-    descendants = _descendants(pid, children)
-    identities = {child: _process_identity(child, proc_root) for child in descendants | {pid}}
+    descendants, boundaries = _owned_descendants(shell, pid, kitty, children, proc_root)
+    identities = {child: _process_identity(child, proc_root) for child in descendants | boundaries | {pid}}
     if any(identity is None for identity in identities.values()):
         raise CommandError("Kitty process identity changed during observation")
     dashboards = [child for child in descendants if _same_image(child, deck, proc_root)]
@@ -188,7 +206,21 @@ def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], chil
     names = {item.get("index"): item.get("name") for item in shell["workspaces"]}
     placement = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}
     placement["workspace_name"] = names.get(window.get("workspace"))
-    return {"_native_id": wid, "dashboard": scope, "placement": placement}, identities
+    return {"_native_id": wid, "dashboard": scope, "placement": placement}, identities, boundaries
+
+
+def require_safe_close(shell: dict, window: dict, *, proc_root: Path = Path("/proc")) -> None:
+    """An independent native child or an unverified pane prevents automatic closure."""
+    binaries = _binaries(_configuration())
+    children = _children_map(proc_root)
+    _, identities, boundaries = _observe_window(shell, window, binaries, children, proc_root)
+    if boundaries:
+        raise CommandError("Kitty owns another independent native window; leave its parent open")
+    latest = _children_map(proc_root)
+    own, boundaries = _owned_descendants(shell, window["pid"], binaries[0], latest, proc_root)
+    if (boundaries or own != set(identities) - {window["pid"]}
+            or any(_process_identity(pid, proc_root) != identity for pid, identity in identities.items())):
+        raise CommandError("Kitty process ownership changed before close")
 
 
 def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
@@ -206,17 +238,18 @@ def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/p
     observed = []
     for window in targets:
         try:
-            item, identities = _observe_window(shell, window, binaries, children, proc_root)
+            item, identities, boundaries = _observe_window(shell, window, binaries, children, proc_root)
             validate({**record, "windows": [item]})
-            observed.append((window["pid"], item, identities))
+            observed.append((window["pid"], item, identities, boundaries))
         except (OSError, RuntimeError, ValueError) as error:
             errors[window["id"]] = str(error)
     try:
         latest = _children_map(proc_root)
     except OSError:
         return record, {window["id"]: "Cannot recheck Kitty process ownership" for window in targets}
-    for pid, item, identities in observed:
-        if (_descendants(pid, latest) != set(identities) - {pid}
+    for pid, item, identities, boundaries in observed:
+        own, current_boundaries = _owned_descendants(shell, pid, binaries[0], latest, proc_root)
+        if (current_boundaries != boundaries or own | current_boundaries != set(identities) - {pid}
                 or any(_process_identity(child, proc_root) != identity for child, identity in identities.items())):
             errors[item["_native_id"]] = "Kitty process tree changed during capture"
         else:

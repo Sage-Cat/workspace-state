@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from . import desktop, lifecycle_force, operations, workspace_switch as switch
+from . import desktop, lifecycle_force, lifecycle_kitty, operations, workspace_switch as switch
 from .util import CommandError
 
 
@@ -47,6 +47,9 @@ def prepare(name: str, token: str) -> dict:
     """Record native identities independently of the recoverable app recipe."""
     shell = desktop.capture_shell()
     _, windows, _ = _inventory(shell, name)
+    for window in windows.values():
+        if lifecycle_kitty.matches(window):
+            lifecycle_kitty.require_safe_close(shell, window)
     return {"name": name, "token": token, "epoch": shell["enable_epoch"],
             "boot_id": _boot(), "originals": switch._witness(windows),
             "close_safe_apps": [], "forced": True}
@@ -157,7 +160,14 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             fields.update(method="scope-sigkill", force_scope=scope)
             write(key, "requested", witness, fields)
 
-        lifecycle_force.force_close(witness, inventory=inventory, before_effect=before_effect,
+        def guarded_effect() -> None:
+            before_effect()
+            live_shell, _, live_windows = current()
+            live = live_windows.get(witness["id"])
+            if live is not None and lifecycle_kitty.matches(live):
+                lifecycle_kitty.require_safe_close(live_shell, live)
+
+        lifecycle_force.force_close(witness, inventory=inventory, before_effect=guarded_effect,
                                     record_scope=record_scope, prepared_scope=scope_for(fields))
 
     def attempt(window: dict) -> None:
@@ -166,6 +176,11 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         key = key_for(wid)
         fields = fields_for(journal.get(key, {}))
         try:
+            if lifecycle_kitty.matches(window):
+                live_shell, _, live_windows = current()
+                live = live_windows.get(wid)
+                if live is not None:
+                    lifecycle_kitty.require_safe_close(live_shell, live)
             if not fields:
                 try:
                     scope = lifecycle_force.prepare_scope(witness, inventory=inventory)
@@ -179,6 +194,8 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             live = windows.get(wid)
             if live is None:
                 return
+            if lifecycle_kitty.matches(live):
+                lifecycle_kitty.require_safe_close(now, live)
             all_windows = switch._everything(now)
             family = {member for member in all_windows if _descends_from(all_windows, member, wid)}
             if family - windows.keys():

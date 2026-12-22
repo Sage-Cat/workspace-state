@@ -22,6 +22,7 @@ _PROTECTED_IMAGES = frozenset({
     "systemd", "dbus-daemon", "dbus-broker", "dbus-broker-launch", "gdm", "gdm-wayland-session",
     "gnome-keyring-daemon", "ssh-agent", "sshd", "gpg-agent", "pipewire", "pipewire-pulse",
     "wireplumber", "pulseaudio", "xdg-desktop-portal", "at-spi-bus-launcher", "at-spi2-registryd", "tmux",
+    "kitty", "agent-deck",
 })
 _PROTECTED_PREFIXES = ("systemd-", "gnome-session-", "gnome-shell-", "dbus-", "xdg-desktop-portal-", "gdm-")
 
@@ -103,7 +104,7 @@ def _member(pid: int) -> tuple[graphical_stop.Process, str]:
             or not stat.S_ISREG(info.st_mode) or identity.executable != (info.st_dev, info.st_ino)):
         raise CommandError("Application process executable or ownership cannot be verified")
     if _protected_image(target):
-        raise CommandError("Application scope contains a protected system, session or tmux process")
+        raise CommandError("Application scope contains a protected system, session or terminal process")
     return identity, target
 
 
