@@ -36,6 +36,9 @@ except ImportError:
 
 SCHEMA_VERSION = 1
 _EXCLUDED = {'.git', 'node_modules', '__pycache__', 'profiles', 'logs', 'snapshots', 'sessions', '.env'}
+_CHROME_WORKER_NAME = re.compile(r'service-worker-(r-[0-9a-f]{24})\.js')
+_CHROME_WORKER_ALIAS_LIMIT = 64
+_CHROME_RELEASE_SCAN_LIMIT = 128
 
 
 class ActivationDeferred(RuntimeError):
@@ -224,6 +227,13 @@ def _inventory(manifest: dict, source_root: Path, stale: dict | None = None) -> 
     return records, sources
 
 
+def _chrome_worker_version(revision: str) -> str:
+    version = [int(revision[index:index + 4], 16) for index in range(2, 18, 4)]
+    if not any(version):
+        version[-1] = 1
+    return '.'.join(str(part) for part in version)
+
+
 def _package_chrome_worker(root: Path, spec: dict[str, str], revision: str) -> None:
     """Give each sealed worker a fresh URL and embed its identity in the same bytes."""
     manifest_path = root / _relative(spec['manifest'])
@@ -234,11 +244,8 @@ def _package_chrome_worker(root: Path, spec: dict[str, str], revision: str) -> N
     manifest['background']['service_worker'] = worker.name
     # Chrome can retain the old registration on restart when only the worker URL
     # changes. A distinct unpacked version makes it register the new entrypoint.
-    version = [int(revision[index:index + 4], 16) for index in range(2, 18, 4)]
-    if not any(version):
-        version[-1] = 1
     manifest['version_name'] = f"{manifest.get('version', '0')} ({revision})"
-    manifest['version'] = '.'.join(str(part) for part in version)
+    manifest['version'] = _chrome_worker_version(revision)
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
 
 
@@ -515,6 +522,77 @@ def _changed_bindings(state: dict, locations: Locations) -> list[str]:
             if target not in masked and (not Path(target).is_symlink() or os.readlink(target) != link)]
 
 
+def _retained_chrome_workers(versions: set[str], locations: Locations) -> set[str]:
+    """Recover a worker URL only from a unique matching sealed release."""
+    if not versions:
+        return set()
+    matches: dict[str, list[Path]] = {}
+    for count, path in enumerate(locations.releases.glob('r-*')):
+        if count >= _CHROME_RELEASE_SCAN_LIMIT:
+            return set()  # uniqueness cannot be established within the bound
+        if not re.fullmatch(r'r-[0-9a-f]{24}', path.name) or path.is_symlink() or not path.is_dir():
+            continue
+        version = _chrome_worker_version(path.name)
+        if version in versions:
+            matches.setdefault(version, []).append(path)
+    result = set()
+    for version, paths in matches.items():
+        if len(paths) != 1:
+            continue
+        path = paths[0]
+        worker = f'service-worker-{path.name}.js'
+        relative = Path('components/workspace-state/chrome-extension')
+        try:
+            release = verify_release(path)
+            manifest = _load(path / relative / 'manifest.json', {})
+            if ((relative / worker).as_posix() in release['files'] and manifest['version'] == version
+                    and manifest['background']['service_worker'] == worker):
+                result.add(worker)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return result
+
+
+def _chrome_worker_aliases(bindings: dict[str, str], previous: dict, revision: str,
+                           locations: Locations) -> dict[str, str]:
+    """Keep registered worker URLs readable across installed release switches."""
+    directory = locations.data / 'workspace-state/chrome-extension'
+    source = locations.releases / 'current/components/workspace-state/chrome-extension'
+    canonical = directory / f'service-worker-{revision}.js'
+    destination = str(source / canonical.name)
+    if bindings.get(str(canonical)) != destination or previous.get('mode') != 'release':
+        return {}
+    old_bindings = previous.get('bindings', {})
+    prior = directory / f"service-worker-{previous.get('revision')}.js"
+    if old_bindings.get(str(prior)) != str(source / prior.name):
+        return {}
+
+    # Only carry forward previously managed names. A cached registration can
+    # also identify an exact missing URL from an earlier, pruned release. It
+    # may create a new alias but can never replace an unowned file or symlink.
+    candidates = {Path(target) for target, link in old_bindings.items()
+                  if Path(target).parent == directory and _CHROME_WORKER_NAME.fullmatch(Path(target).name)
+                  and Path(link).parent == source and _CHROME_WORKER_NAME.fullmatch(Path(link).name)}
+    registrations = [entry for entry in _chrome_registration(locations) if entry['managed']]
+    versions = {entry['registered_worker_version'] for entry in registrations if entry.get('registered_worker_version')}
+    cached_workers = {entry['registered_worker'] for entry in registrations if entry.get('registered_worker')}
+    known_versions = {_chrome_worker_version(_CHROME_WORKER_NAME.fullmatch(path.name).group(1))
+                      for path in candidates | {canonical}}
+    cached_workers |= _retained_chrome_workers(versions - known_versions, locations)
+    for worker in cached_workers:
+        path = directory / worker
+        if not path.exists() and not path.is_symlink():
+            candidates.add(path)
+    candidates.discard(canonical)
+    # Prioritize the most recently installed worker and registered URLs before
+    # the bounded set of historical aliases (including currently closed profiles).
+    ordered = sorted(candidates, key=lambda path: (
+        path != prior, _chrome_worker_version(_CHROME_WORKER_NAME.fullmatch(path.name).group(1)) not in versions,
+        path.name))
+    return {str(path): destination for path in ordered[:_CHROME_WORKER_ALIAS_LIMIT]
+            if str(path) not in bindings}
+
+
 def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = (), development: bool = False,
             activation: str = 'pending', host_check: bool = True) -> dict:
     """Publish a release. `installation.json` is the installation receipt: with
@@ -552,6 +630,8 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
         masked = _preserved_unit_masks(previous_install, locations)
         for target in _changed_bindings(previous_install, locations):
             raise ValueError(f'installed path changed; preserved: {target}')
+        worker_aliases = {} if development else _chrome_worker_aliases(bindings, previous_install, revision, locations)
+        bindings.update(worker_aliases)
         for target in bindings:
             if target not in masked and _unit_mask(Path(target), locations):
                 raise ValueError(f'unrecorded user unit mask; preserved: {target}')
@@ -601,6 +681,12 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                     continue
                 if _unit_mask(path, locations):
                     raise ValueError(f'user unit mask changed during installation; preserved: {path}')
+                if target in worker_aliases and target not in old_bindings:
+                    # A recovered cached URL adds a managed link only if the
+                    # name is still free. Never back up and replace a new file.
+                    path.symlink_to(bindings[target])
+                    changes.append((path, None, None))
+                    continue
                 if path.is_symlink() and target in bindings and os.readlink(path) == bindings[target]:
                     continue
                 backup = None
@@ -1216,7 +1302,7 @@ def _diagnostic_json(path: Path) -> dict:
         return {'_read_error': str(error)}
 
 
-def _chrome_registration(locations: Locations) -> list[dict]:
+def _chrome_registration(locations: Locations, installed_revision: str | None = None) -> list[dict]:
     expected = locations.data / 'workspace-state/chrome-extension'
     result = []
     for path in sorted((locations.config / 'google-chrome').glob('*/Preferences'))[:32]:
@@ -1229,10 +1315,28 @@ def _chrome_registration(locations: Locations) -> list[dict]:
             if not registered:
                 continue
             managed = Path(registered).absolute() == expected.absolute() and not expected.is_symlink()
+            version = (entry.get('service_worker_registration_info') or {}).get('version')
+            if not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,5}(\.[0-9]{1,5}){0,3}', version) or any(int(part) > 65535 for part in version.split('.')):
+                version = None
+            worker = (entry.get('manifest') or {}).get('background', {}).get('service_worker')
+            match = _CHROME_WORKER_NAME.fullmatch(worker) if isinstance(worker, str) else None
+            # A manifest can describe different code from the registered worker.
+            # Only use an exact generated URL when its registered version agrees.
+            if not match or _chrome_worker_version(match.group(1)) != version:
+                worker = None
+            stale = bool(managed and version and installed_revision and
+                         _chrome_worker_version(installed_revision) != version)
+            action = None
+            if not managed:
+                action = ('Re-register Load unpacked from the managed directory using the unchanged manifest key/ID; '
+                          'reloading the checkout path cannot activate this release.')
+            elif stale:
+                action = ('Chrome has an older worker registration. If the companion is unavailable, open Chrome '
+                          'and use Reload in chrome://extensions when restoration is idle.')
             result.append({'profile': path.parent.name, 'registered_path': registered, 'managed_path': str(expected),
-                           'managed': managed, 'activation_action': None if managed else
-                           'Re-register Load unpacked from the managed directory using the unchanged manifest key/ID; reloading the checkout path cannot activate this release.'})
-        except (OSError, ValueError, TypeError):
+                           'managed': managed, 'registered_worker_version': version, 'registered_worker': worker,
+                           'registration_stale': stale, 'activation_action': action})
+        except (OSError, ValueError, TypeError, AttributeError):
             continue
     return result
 
@@ -1330,7 +1434,7 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
             'components': entries, 'changed_installed_paths': changed, 'preserved_unit_masks': masked, 'host_config': _host_config_report(locations),
             'stored_releases': sum(1 for path in locations.releases.glob('r-*') if _REVISION.fullmatch(path.name)) if locations.releases.is_dir() else 0,
             'backup_directories': sum(1 for _ in (locations.releases / 'backups').iterdir()) if (locations.releases / 'backups').is_dir() else 0,
-            'chrome_registration': _chrome_registration(locations),
+            'chrome_registration': _chrome_registration(locations, installed['revision'] if installed else None),
             'operation_context': operation.get('operation_context', status.get('operation_context')), 'operation_state': status.get('operation_state'),
             'checkpoint_version': checkpoint.get('version'),
             'diagnostic_errors': {name: value['_read_error'] for name, value in

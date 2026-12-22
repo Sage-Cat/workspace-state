@@ -26,8 +26,9 @@ from .desktop import (
     workspace_names,
     wait_for_scoped_handoff,
 )
-from .util import CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ADVISORY_PREFIX, placement_accepted,
+from .util import (CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home,
+                   workspace_launch_matches)
+from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderRestoreError, ADVISORY_PREFIX, placement_accepted,
                               native_handoff_token, placement_frame_matches)
 
 
@@ -36,6 +37,10 @@ _serialized_identification = serialized_identification()
 
 class BrowserUnavailable(RuntimeError):
     pass
+
+
+class BrowserProfileConnectionTimeout(BrowserUnavailable):
+    """The selected profile was launched but did not connect before the deadline."""
 
 
 class BrowserTransportUnavailable(BrowserUnavailable):
@@ -427,10 +432,196 @@ def ensure_browser_profiles(chrome: dict[str, Any], *, timeout: float = 15,
     if missing:
         message = "Chrome companion did not connect for profile(s): " + ", ".join(sorted(missing))
         if unavailable is None:
-            raise BrowserUnavailable(message)
+            raise BrowserProfileConnectionTimeout(message)
         for name in missing:
             unavailable[name] = f"Chrome companion did not connect for profile {name!r}"
     return launched
+
+
+@dataclass(frozen=True)
+class BrowserBootstrap:
+    profile: str
+    directory: str
+    token: str
+    url: str
+    window_id: int
+    tab_id: int
+    native_id: int
+    pid: int
+    workspace: int
+    epoch: str
+
+
+def _bootstrap_inventory() -> tuple[dict, dict[int, dict]]:
+    from .lifecycle import _complete_native_inventory
+    shell = capture_shell(timeout=2)
+    try:
+        inventory = _complete_native_inventory(shell)
+    except CommandError as error:
+        raise BrowserUnavailable(str(error)) from error
+    if not isinstance(shell.get("enable_epoch"), str) or not shell["enable_epoch"]:
+        raise BrowserUnavailable("Chrome bootstrap requires the current GNOME window epoch")
+    return shell, inventory
+
+
+def _chrome_process_present() -> bool:
+    # A visible request can be redirected into a preexisting Chrome process.
+    # Refuse that path even if its windows are not currently visible or known.
+    browser_names = {"chrome", "google-chrome", "google-chrome-s", "chromium", "chromium-browse"}
+    try:
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                if process.stat().st_uid != os.getuid():
+                    continue
+                name = (process / "comm").read_text().strip().casefold()
+                if name in browser_names:
+                    return True
+                try:
+                    executable = (process / "exe").readlink().name.casefold()
+                except (FileNotFoundError, PermissionError):
+                    continue
+                if executable.removesuffix(" (deleted)") in browser_names:
+                    return True
+            except FileNotFoundError:
+                continue  # Process exited during observation.
+    except OSError as error:
+        raise BrowserUnavailable("Cannot verify absence of existing Chrome processes") from error
+    return False
+
+
+def _bootstrap_windows(profile: str, directory: str) -> list[dict]:
+    captured = request_browser("capture", {"runtime_identity": True}, profile=profile, timeout=2)
+    if (not isinstance(captured, dict) or captured.get("profile") != profile
+            or captured.get("profile_directory") != directory or not isinstance(captured.get("windows"), list)
+            or any(not isinstance(window, dict) or type(window.get("runtime_window_id")) is not int
+                   for window in captured["windows"])):
+        raise BrowserUnavailable("Chrome bootstrap cannot verify the exact companion inventory")
+    windows = captured["windows"]
+    if len({window["runtime_window_id"] for window in windows}) != len(windows):
+        raise BrowserUnavailable("Chrome bootstrap companion inventory has ambiguous window IDs")
+    return windows
+
+
+def _bootstrap_tab_id(window: dict, url: str) -> int | None:
+    tabs, identity = window.get("tabs"), window.get("runtime_identity")
+    if (window.get("type") != "normal" or window.get("incognito") is not False or window.get("groups") != []
+            or not isinstance(tabs, list) or len(tabs) != 1 or not isinstance(tabs[0], dict)
+            or tabs[0].get("url") != url or tabs[0].get("active") is not True
+            or tabs[0].get("pinned") is not False or tabs[0].get("group") is not None
+            or not isinstance(identity, dict) or identity.get("groups") != []):
+        return None
+    native_tabs = identity.get("tabs")
+    if (not isinstance(native_tabs, list) or len(native_tabs) != 1
+            or not isinstance(native_tabs[0], list) or len(native_tabs[0]) != 2
+            or type(native_tabs[0][0]) is not int or native_tabs[0][0] <= 0 or native_tabs[0][1] != -1):
+        return None
+    return native_tabs[0][0]
+
+
+def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
+                              authority_guard: Callable[[], None] | None = None) -> BrowserBootstrap | None:
+    """Fallback for a cold scoped Chrome launch that exited without a companion.
+
+    Positive preconditions precede the visible launch. Any error after it is
+    an unresolved effect, even if the companion never connects.
+    """
+    profiles = chrome.get("profiles", [])
+    if len(profiles) != 1:
+        raise BrowserUnavailable("A cold visible Chrome bootstrap requires exactly one saved profile")
+    profile = str(profiles[0].get("profile") or "Default")
+    directory = str(profiles[0].get("profile_directory") or ("Default" if profile == "Default" else ""))
+    command_name = SUPPORTED_BROWSER_COMMANDS.get(_normalized_app_id(str(profiles[0].get("app_id") or "google-chrome")))
+    command = shutil.which(command_name) if command_name else None
+    if not command or not directory:
+        raise BrowserUnavailable("Chrome bootstrap has no supported saved profile directory")
+    connected = connected_profiles(strict_transport=True)
+    if profile in connected:
+        return None  # The background-only launch connected after its deadline.
+    shell, inventory = _bootstrap_inventory()
+    if connected or any(_looks_like_chrome(window) for window in inventory.values()) or _chrome_process_present():
+        raise BrowserUnavailable("Chrome is already running; open or reload the companion in the existing profile")
+    token = uuid.uuid4().hex
+    url = f"about:blank#wsctl-bootstrap-{token}"
+    if authority_guard:
+        authority_guard()
+    try:
+        launch_graphical_service([command, f"--profile-directory={directory}", "--new-window",
+                                  "--hide-crash-restore-bubble", url], "chrome-bootstrap", workspace_launch=token)
+        deadline = time.monotonic() + timeout
+        detail = "Chrome companion did not connect"
+        while time.monotonic() < deadline:
+            if profile in connected_profiles():
+                try:
+                    current, native = _bootstrap_inventory()
+                    if current["enable_epoch"] != shell["enable_epoch"]:
+                        raise BrowserUnavailable("GNOME window epoch changed")
+                    visible = [window for window in native.values() if _looks_like_chrome(window)
+                               or workspace_launch_matches(window.get("pid"), token)]
+                    windows = _bootstrap_windows(profile, directory)
+                    if len(windows) == 1 and len(visible) == 1:
+                        browser_window, native_window = windows[0], visible[0]
+                        tab_id = _bootstrap_tab_id(browser_window, url)
+                        pid = native_window.get("pid")
+                        if (tab_id is not None and type(native_window.get("workspace")) is int
+                                and workspace_launch_matches(pid, token)
+                                and native_window["id"] not in inventory
+                                and any(window["id"] == native_window["id"] for window in current["windows"])):
+                            return BrowserBootstrap(profile, directory, token, url, browser_window["runtime_window_id"],
+                                                    tab_id, native_window["id"], pid, native_window["workspace"],
+                                                    current["enable_epoch"])
+                    detail = "Chrome bootstrap window is missing, changed or ambiguous"
+                except BrowserUnavailable as error:
+                    detail = str(error)
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        raise BrowserUnavailable(detail)
+    except (RuntimeError, OSError) as error:
+        raise ProviderRestoreError(f"Visible Chrome bootstrap has an unresolved effect: {error}. "
+                                   "Inspect the opened Chrome windows and companion before retrying.") from error
+
+
+def dispose_browser_bootstrap(bootstrap: BrowserBootstrap, window: dict, restore_token: str,
+                              *, timeout: float = 5, authority_guard: Callable[[], None] | None = None) -> None:
+    """Dispose only the unchanged, owned blank after a verified target restore."""
+    status = workspace_resume_status(bootstrap.profile, window, restore_token)
+    if status["window_id"] == bootstrap.window_id or status.get("workspace_placed") is not True:
+        raise BrowserUnavailable("Chrome bootstrap replacement is not a distinct verified placed window")
+    shell, native = _bootstrap_inventory()
+    if shell["enable_epoch"] != bootstrap.epoch:
+        raise BrowserUnavailable("Chrome bootstrap GNOME window epoch changed")
+    windows = _bootstrap_windows(bootstrap.profile, bootstrap.directory)
+    browser_window = next((item for item in windows if item["runtime_window_id"] == bootstrap.window_id), None)
+    native_window = native.get(bootstrap.native_id)
+    if browser_window is None and native_window is None:
+        return  # The user already closed the disposable window.
+    if (browser_window is None or native_window is None or _bootstrap_tab_id(browser_window, bootstrap.url) != bootstrap.tab_id
+            or native_window.get("pid") != bootstrap.pid or native_window.get("workspace") != bootstrap.workspace
+            or not workspace_launch_matches(bootstrap.pid, bootstrap.token)):
+        raise BrowserUnavailable("Chrome bootstrap window changed; inspect and close it manually if appropriate")
+    replacement = workspace_resume_status(bootstrap.profile, window, restore_token, expected_window_id=status["window_id"])
+    if replacement.get("workspace_placed") is not True:
+        raise BrowserUnavailable("Chrome bootstrap replacement is no longer verified")
+    if authority_guard:
+        authority_guard()
+    response = request_browser("dispose_bootstrap_window", {"window_id": bootstrap.window_id,
+                               "tab_id": bootstrap.tab_id, "url": bootstrap.url}, profile=bootstrap.profile, timeout=2)
+    if not isinstance(response, dict) or response.get("disposed") is not True:
+        raise BrowserUnavailable("Chrome bootstrap disposal was not confirmed")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current, observed = _bootstrap_inventory()
+        if current["enable_epoch"] != bootstrap.epoch:
+            raise BrowserUnavailable("GNOME epoch changed during Chrome bootstrap disposal")
+        if bootstrap.native_id not in observed:
+            # Check the replacement survives closing the last disposable window.
+            settled = workspace_resume_status(bootstrap.profile, window, restore_token,
+                                               expected_window_id=status["window_id"])
+            if settled.get("workspace_placed") is not True:
+                raise BrowserUnavailable("Chrome bootstrap replacement placement was lost during disposal")
+            return
+        time.sleep(min(.1, max(0, deadline - time.monotonic())))
+    raise BrowserUnavailable("Chrome bootstrap window disappearance was not verified")
 
 
 def _browser_session_signature(windows: Any, profile: str) -> str:

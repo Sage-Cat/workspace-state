@@ -24,12 +24,15 @@ from .browser import (
     BROWSER_PROTOCOL_VERSION,
     BROWSER_REQUIRED_CAPABILITIES,
     BrowserHostStalled,
+    BrowserProfileConnectionTimeout,
     BrowserTransportUnavailable,
     BrowserUnavailable,
+    bootstrap_browser_profile,
     browser_companion_info,
     browser_windows,
     capture_browser,
     connected_profiles,
+    dispose_browser_bootstrap,
     ensure_browser_profiles,
     request_browser,
     restore_browser,
@@ -1648,7 +1651,7 @@ def _restore_browsers(
     reconciliation = None
     unpaired_items: list[tuple[str, str]] = []
     reconciliation_source = snapshot
-    authority_guard = None
+    authority_guard = getattr(args, "lifecycle_before_effect", None) if lifecycle_scope else None
     owner = None
     def require_reconciliation_owner():
         nonlocal owner, authority_guard
@@ -1686,6 +1689,7 @@ def _restore_browsers(
         return 0
     launched_browsers: list[str] = []
     blocked_errors = {}
+    bootstrap = None
     if not args.dry_run:
         required = {str(profile.get("profile") or "Default") for profile, _window in selected}
         if start_browser:
@@ -1725,7 +1729,14 @@ def _restore_browsers(
                 print(f"started {browser} companion")
         if workspace_switch:
             try:
-                ensure_browser_profiles(chrome, workspace_switch=True)
+                if authority_guard:
+                    authority_guard()
+                try:
+                    ensure_browser_profiles(chrome, workspace_switch=True)
+                except BrowserProfileConnectionTimeout:
+                    if not lifecycle_scope or len(selected) != 1 or args.no_place:
+                        raise
+                    bootstrap = bootstrap_browser_profile(chrome, authority_guard=authority_guard)
             except BrowserUnavailable as error:
                 if lifecycle_scope:
                     # Profile startup suppresses native session replay. No
@@ -1739,6 +1750,8 @@ def _restore_browsers(
         missing = sorted(required - connected - blocked_errors.keys())
         if missing and not start_browser:
             message = "Chrome companion is not connected for profile(s): " + ", ".join(missing)
+            if bootstrap is not None:
+                raise ProviderRestoreError(message + "; inspect the opened Chrome bootstrap window")
             if lifecycle_scope:
                 raise ProviderEffectNotStarted(message)
             raise RuntimeError(message)
@@ -1756,8 +1769,12 @@ def _restore_browsers(
                         f"Chrome companion for profile {profile_name!r} is outdated; "
                         "reload the Workspace State Companion before browser restore",
                     )
+                if bootstrap is not None and "dispose_bootstrap_window" not in capabilities:
+                    raise BrowserUnavailable("Chrome companion lacks safe bootstrap disposal; reload the companion")
             except BrowserUnavailable as error:
                 if not start_browser:
+                    if bootstrap is not None:
+                        raise ProviderRestoreError(f"{error}; inspect the opened Chrome bootstrap window") from error
                     if lifecycle_scope:
                         raise ProviderEffectNotStarted(str(error)) from error
                     raise
@@ -1878,6 +1895,12 @@ def _restore_browsers(
                         and all(item.content.state != EvidenceState.WAITING for item in item_evidence)):
                     continue  # Observe the already submitted handoffs as one batch below.
                 raise ProviderRestoreError("; ".join(result.message for result in unsuccessful), item_evidence)
+            if bootstrap is not None:
+                if (len(item_evidence) != 1 or not item_evidence[0].success
+                        or item_evidence[0].placement.state is not EvidenceState.VERIFIED):
+                    raise ProviderRestoreError("Chrome bootstrap replacement was not fully verified", item_evidence)
+                dispose_browser_bootstrap(bootstrap, window, restore_token, authority_guard=authority_guard)
+                bootstrap = None
             completed += 1
             if report_status:
                 update_stage(
@@ -1890,6 +1913,13 @@ def _restore_browsers(
             if isinstance(error, BrowserHostStalled):
                 transport_down.setdefault(profile_name, str(error))
             failures.append(f"{profile_name}/{label}: {error}")
+            if bootstrap is not None:
+                failures.append("Chrome bootstrap window may remain open; inspect it before retrying")
+                for index in range(evidence_before, len(evidence)):
+                    item = evidence[index]
+                    if item.success:
+                        evidence[index] = dataclass_replace(item, attention=(*item.attention,
+                            "Chrome bootstrap cleanup was not verified"))
             if len(evidence) == evidence_before:
                 evidence.append(ProviderItemResult("chrome", f"{profile_name}/{label}",
                     PhaseEvidence(EvidenceState.FAILED, str(error), True)))

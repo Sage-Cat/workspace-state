@@ -594,6 +594,7 @@ def _restore_item(snapshot: dict, name: str, item: dict, key: tuple, *, token: s
     args = argparse.Namespace(category=_category(key), workspace=name, session=None, select=False,
                               dry_run=False, no_place=False, verify_codex=False, wait=45,
                               workspace_switch=True, lifecycle=True, switch_token=token,
+                              lifecycle_before_effect=before_effect,
                               allow_discord_tray=(key != ("desktop app", "discord")
                                                   or len(snapshot["social_apps"]["discord"]["windows"]) == 1),
                               vscode_resume_only=resume_only,

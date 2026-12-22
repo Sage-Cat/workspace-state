@@ -81,6 +81,7 @@ const MUTATING_ACTIONS = new Set([
     'release_window_identification', 'release_expired_identifications',
     'renew_window_identification',
     'prepare_workspace_window', 'cancel_workspace_window', 'confirm_workspace_placement',
+    'dispose_bootstrap_window',
 ]);
 
 async function configuration() {
@@ -1399,6 +1400,26 @@ async function focusWindow(payload) {
     });
 }
 
+async function disposeBootstrapWindow(payload) {
+    const {window_id, tab_id, url} = payload;
+    if (!Number.isSafeInteger(window_id) || window_id <= 0 || !Number.isSafeInteger(tab_id) || tab_id <= 0 ||
+        typeof url !== 'string' || !/^about:blank#wsctl-bootstrap-[0-9a-f]{32}$/.test(url))
+        throw new Error('A valid bootstrap window, tab and marker are required');
+    const matches = tab => tab?.id === tab_id && tab.windowId === window_id && tab.url === url &&
+        (!tab.pendingUrl || tab.pendingUrl === url) && tab.active === true && tab.pinned === false && tab.groupId === -1;
+    const windows = await chrome.windows.getAll({populate: true, windowTypes: ['normal', 'popup']});
+    const markers = windows.flatMap(window => window.tabs ?? [])
+        .filter(tab => tab.url === url || tab.pendingUrl === url);
+    const window = windows.find(window => window.id === window_id);
+    if (markers.length !== 1 || !window || window.type !== 'normal' || window.incognito !== false ||
+        window.tabs?.length !== 1 || !matches(window.tabs[0]) || !matches(await chrome.tabs.get(tab_id)))
+        throw new Error('Chrome bootstrap window changed or is ambiguous; preserved');
+    // Close only the verified tab. A user tab opened after the populated
+    // window observation must survive even if it appeared just before removal.
+    await chrome.tabs.remove(tab_id);
+    return {disposed: true};
+}
+
 function isIdentificationPage(value) {
     try {
         const url = new URL(value);
@@ -1867,6 +1888,7 @@ async function dispatchAction(message) {
                 'identification_lease_lifecycle',
                 'asynchronous_restore_verification',
                 'cooperative_restore_abort',
+                'dispose_bootstrap_window',
             ],
         };
     }
@@ -1877,12 +1899,14 @@ async function dispatchAction(message) {
     case 'confirm_workspace_placement':
     case 'prepare_workspace_window':
     case 'cancel_workspace_window':
+    case 'dispose_bootstrap_window':
     case 'restore_window':
     case 'recreate_window': {
         const handler = {
             confirm_workspace_placement: confirmWorkspacePlacement,
             prepare_workspace_window: prepareWorkspaceWindow,
             cancel_workspace_window: cancelWorkspaceWindow,
+            dispose_bootstrap_window: disposeBootstrapWindow,
             restore_window: restoreWindow,
             recreate_window: payload => restoreWindow({...payload, recreate_window: true}),
         }[message.action];
