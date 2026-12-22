@@ -333,6 +333,7 @@ raise SystemExit(result)
         # Production background launch; a visible blank window only if Chrome exits.
         cold_command = [*command[:-2], '--hide-crash-restore-bubble']
         cold_start = 'background'
+        background_exit_code = None
         started = time.monotonic()
         cold = launch([*cold_command, '--no-startup-window'], output, 'chrome-cold')
         try:
@@ -343,6 +344,8 @@ raise SystemExit(result)
                 return result if result['build']['revision'] == revision else None
             cold_ping = wait_for(cold_ready, seconds=30)
             if 'exited' in cold_ping:
+                background_exit_code = cold_ping['exited']
+                assert background_exit_code == 0, ('background Chrome failed', background_exit_code)
                 cold_start = 'visible_blank_window'
                 cold = launch([*cold_command, '--new-window', 'about:blank'], output, 'chrome-cold-visible')
                 cold_ping = wait_for(cold_ready, seconds=started + 30 - time.monotonic())
@@ -357,6 +360,7 @@ raise SystemExit(result)
                 **({} if candidate else {'cached_worker_same_path_upgrade': True, 'upgrade_tabs_preserved': True}),
                 'disposable_bootstrap': disposable, 'candidate': bool(candidate),
                 'cold_start': cold_start, 'cold_ping_seconds': cold_seconds,
+                'background_exit_code': background_exit_code,
                 'cold_registered_worker_version': registered_version,
                 'workspace_switch': switch or {'skipped': 'The workspace switch capabilities are unavailable'}}
     finally:
