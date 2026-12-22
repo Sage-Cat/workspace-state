@@ -77,7 +77,7 @@ kitty_config_directory = "/example/kitty-config"
 
 Configure only verified installed binaries. The adapter saves a dashboard's
 Agent Deck profile/group, exact native identity and physical placement. It does
-not serialize arbitrary Kitty panes or replay agent commands. Parking attempts native closure. If a dashboard or non-dashboard window cannot be captured completely, the previous recipe is retained and the exact target-window fallback may close it. A shared or unverified Kitty/tmux process scope remains protected.
+not serialize arbitrary Kitty panes or replay agent commands. Parking attempts native closure. If a dashboard or non-dashboard window cannot be captured completely, the previous recipe is retained and the exact target-window fallback may close it. A shared or unverified Kitty/tmux process scope remains protected. Independently verified native Kitty descendant windows are excluded from the parent dashboard capture. Parking refuses to close their parent while any such window remains, and force escalation protects Kitty, Agent Deck and tmux processes.
 
 ## CLI
 

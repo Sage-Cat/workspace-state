@@ -273,3 +273,7 @@ preserved during installation and rollback. Doctor reports them separately from
 modified installed paths; the receipt records the intended canonical unit link
 for later manual recovery. An unrecorded mask or other changed binding still
 requires review before installation.
+
+A VSCodium diagnostic ignores only disappeared or connection-refused socket
+endpoints from earlier editor processes. It still requires a live companion
+response and reports other diagnostic failures and mixed running builds.
