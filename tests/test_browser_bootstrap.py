@@ -11,7 +11,8 @@ from workspace_state.provider_results import (EvidenceState, PhaseEvidence, Prov
 
 
 TOKEN = "a" * 32
-URL = f"about:blank#wsctl-bootstrap-{TOKEN}"
+URL = f"about:blank#wsctl-bootstrap-{TOKEN}"  # A legacy bootstrap that only the companion disposes.
+DATA_URL = browser.bootstrap_url(TOKEN)
 PROFILE = {"profile": "Default", "profile_directory": "Default", "app_id": "google-chrome"}
 NATIVE = {"id": 11, "pid": 100, "workspace": 0, "app_id": "google-chrome"}
 WINDOW = {"runtime_window_id": 31, "type": "normal", "incognito": False, "groups": [],
@@ -30,6 +31,12 @@ def capture(*windows):
     return {**PROFILE, "windows": list(windows)}
 
 
+def data_window():
+    window = deepcopy(WINDOW)
+    window["tabs"][0]["url"] = DATA_URL
+    return window
+
+
 class BrowserBootstrapTests(TestCase):
     def setUp(self):
         self.enterContext(patch.object(browser.shutil, "which", return_value="/usr/bin/google-chrome"))
@@ -46,13 +53,55 @@ class BrowserBootstrapTests(TestCase):
     def test_cold_start_creates_exactly_one_owned_neutral_window(self):
         self.connected.side_effect = [[], ["Default"]]
         self.shell.side_effect = [shell(), shell(NATIVE)]
-        self.request.return_value = capture(WINDOW)
+        self.request.return_value = capture(data_window())
         guard = Mock()
-        self.assertEqual(browser.bootstrap_browser_profile(CHROME, authority_guard=guard), BOOTSTRAP)
+        self.assertEqual(browser.bootstrap_browser_profile(CHROME, authority_guard=guard),
+                         browser.BrowserBootstrap("Default", "Default", TOKEN, DATA_URL, 31, 51, 11, 100, 0, "epoch"))
         guard.assert_called_once_with()
+        # Chrome replaces a command-line about:blank#fragment with a New Tab page.
         self.launch.assert_called_once_with(
             ["/usr/bin/google-chrome", "--profile-directory=Default", "--new-window",
-             "--hide-crash-restore-bubble", URL], "chrome-Default", workspace_launch=TOKEN)
+             "--hide-crash-restore-bubble", DATA_URL], "chrome-Default", workspace_launch=TOKEN)
+        self.assertEqual(DATA_URL, f"data:text/html,<title>wsctl-bootstrap-{TOKEN}</title>")
+        self.assertTrue(browser.is_bootstrap_url(DATA_URL))
+        for url in ("chrome://newtab/", DATA_URL + " ", DATA_URL.replace("</title>", ""), URL + "0"):
+            self.assertFalse(browser.is_bootstrap_url(url), url)
+
+    def test_data_bootstrap_closes_only_its_owned_titled_native_window(self):
+        bootstrap = browser.BrowserBootstrap("Default", "Default", TOKEN, DATA_URL, 31, 51, 11, 100, 0, "epoch")
+        titled = {**NATIVE, "title": f"wsctl-bootstrap-{TOKEN} - Google Chrome"}
+        target = {**WINDOW, "runtime_window_id": 32}
+        listed = shell(titled, {**NATIVE, "id": 12}, workspaces=[{"index": 0, "name": "Main"}])
+        self.shell.side_effect = [listed, listed, shell({**NATIVE, "id": 12})]
+        self.request.return_value = capture(data_window(), target)
+        guard = Mock()
+        with (patch.object(browser, "workspace_resume_status", return_value={"window_id": 32, "workspace_placed": True}),
+              patch.object(browser, "close_window") as close):
+            browser.dispose_browser_bootstrap(bootstrap, TARGET, "restore-token", authority_guard=guard)
+        guard.assert_called_once_with()
+        close.assert_called_once_with(11, workspace=0, name="Main", pid=100, epoch="epoch")
+        self.assertEqual([call.args[0] for call in self.request.call_args_list], ["capture"])
+        for native in ({**titled, "pid": 101}, {**titled, "title": "New Tab - Google Chrome"}):
+            with self.subTest(native=native):
+                self.shell.side_effect = None
+                self.shell.return_value = shell(native, workspaces=[{"index": 0, "name": "Main"}])
+                with (patch.object(browser, "workspace_resume_status", return_value={"window_id": 32, "workspace_placed": True}),
+                      patch.object(browser, "close_window") as close):
+                    with self.assertRaisesRegex(browser.BrowserUnavailable, "changed|missing or ambiguous"):
+                        browser.dispose_browser_bootstrap(bootstrap, TARGET, "restore-token")
+                close.assert_not_called()
+
+    def test_background_start_stops_waiting_once_chrome_exits(self):
+        for present, polls in ((False, range(1, 8)), (True, range(50, 400))):
+            with self.subTest(present=present):
+                self.process.return_value = present
+                self.connected.reset_mock()
+                with patch.object(browser.time, "monotonic", side_effect=(step / 10 for step in count())):
+                    with self.assertRaisesRegex(browser.BrowserProfileConnectionTimeout,
+                                                "exited without a window" if not present else "Default$"):
+                        browser.ensure_browser_profiles({"profiles": [PROFILE]}, workspace_switch=True, timeout=30)
+                # The background launch cannot connect once Chrome has quit.
+                self.assertIn(self.connected.call_count, polls)
 
     def test_late_connection_needs_no_visible_window(self):
         self.connected.return_value = ["Default"]
