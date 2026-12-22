@@ -1,7 +1,9 @@
 import argparse
+import errno
 import json
 import tomllib
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -148,6 +150,180 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
         self.assertIn('first', target.read_text())
         self.assertEqual(custom.read_text(), '# custom\nvalue = 7\n')
         self.assertEqual((self.locations.releases / 'current').resolve().name, first['revision'])
+
+    def test_install_and_rollback_preserve_unmanaged_read_only_extension(self):
+        original_manifest = self.manifest.read_text()
+        self.manifest.write_text(original_manifest.replace(
+            ', {source=".", target="{data}/extensions/tool"}', ''))
+        first = self.stage()
+        release.install(first['revision'], self.locations)
+        target = self.locations.data / 'extensions/tool'
+        target.mkdir(parents=True)
+        payload = target / 'original.js'
+        payload.write_text('original extension')
+        payload.chmod(0o444)
+        target.chmod(0o555)
+        original = target.stat()
+        self.manifest.write_text(original_manifest)
+        second = self.stage()
+        installed = release.install(second['revision'], self.locations)
+        backup = Path(installed['originals'][str(target)])
+        self.assertTrue(target.is_symlink())
+        self.assertTrue(os.path.samestat(backup.stat(), original))
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((backup / payload.name).stat().st_mode), 0o444)
+        self.assertEqual((backup / payload.name).read_text(), 'original extension')
+        release.rollback(self.locations)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE(payload.stat().st_mode), 0o444)
+        self.assertEqual(payload.read_text(), 'original extension')
+
+    def test_read_only_extension_restored_exactly_after_install_failure(self):
+        target = self.locations.data / 'extensions/tool'
+        target.mkdir(parents=True)
+        payload = target / 'original.js'
+        payload.write_text('original extension')
+        payload.chmod(0o444)
+        target.chmod(0o555)
+        original = target.stat()
+        staged = self.stage()
+        original_json = release._json
+
+        def fail_state(path, value):
+            if path.name == 'installation.json':
+                raise OSError('disk full')
+            return original_json(path, value)
+
+        with patch.object(release, '_json', side_effect=fail_state):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                release.install(staged['revision'], self.locations)
+        self.assertFalse(target.is_symlink())
+        self.assertTrue(os.path.samestat(target.stat(), original))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE(payload.stat().st_mode), 0o444)
+        self.assertEqual(payload.read_text(), 'original extension')
+        self.assertFalse((self.locations.releases / 'current').exists())
+
+    def test_failed_release_rollback_restores_binding_after_copying_read_only_original(self):
+        original_manifest = self.manifest.read_text()
+        self.manifest.write_text(original_manifest.replace(
+            ', {source=".", target="{data}/extensions/tool"}', ''))
+        first = self.stage()
+        release.install(first['revision'], self.locations)
+        target = self.locations.data / 'extensions/tool'
+        target.mkdir(parents=True)
+        nested = target / 'nested'
+        nested.mkdir()
+        payload = nested / 'original.js'
+        payload.write_text('original extension')
+        payload.chmod(0o444)
+        nested.chmod(0o555)
+        target.chmod(0o555)
+        self.manifest.write_text(original_manifest)
+        second = self.stage()
+        installed = release.install(second['revision'], self.locations)
+        link = os.readlink(target)
+        backup = Path(installed['originals'][str(target)])
+        original_json = release._json
+
+        def fail_state(path, value):
+            if path.name == 'installation.json':
+                raise OSError('disk full')
+            return original_json(path, value)
+
+        with patch.object(release, '_json', side_effect=fail_state):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                release.rollback(self.locations)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(os.readlink(target), link)
+        self.assertEqual((self.locations.releases / 'current').resolve().name, second['revision'])
+        self.assertEqual((self.locations.releases / 'previous').resolve().name, first['revision'])
+        self.assertEqual(json.loads((self.locations.releases / 'installation.json').read_text()), installed)
+        self.assertEqual((backup / 'nested/original.js').read_text(), 'original extension')
+        discarded = list(self.locations.releases.glob('backups/*/discard/*'))
+        self.assertEqual(len(discarded), 1)
+        for directory in (discarded[0], discarded[0] / 'nested'):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o555)
+        self.assertEqual((discarded[0] / 'nested/original.js').read_text(), 'original extension')
+        self.assertEqual(stat.S_IMODE((discarded[0] / 'nested/original.js').stat().st_mode), 0o444)
+
+    def test_failed_mode_reset_after_move_is_recorded_and_rolled_back(self):
+        target = self.locations.data / 'extensions/tool'
+        target.mkdir(parents=True)
+        payload = target / 'original.js'
+        payload.write_text('original extension')
+        payload.chmod(0o444)
+        target.chmod(0o555)
+        original = target.stat()
+        staged = self.stage()
+        original_rename = Path.rename
+        original_fchmod = os.fchmod
+        attempts = []
+        mode_changes = []
+
+        def deny_first_rename(path, destination):
+            if path == target:
+                attempts.append(path)
+                if len(attempts) == 1:
+                    raise PermissionError(errno.EACCES, 'permission denied')
+            return original_rename(path, destination)
+
+        def fail_mode_reset(fd, mode):
+            if os.path.samestat(os.fstat(fd), original):
+                mode_changes.append(mode)
+                if len(mode_changes) == 2:
+                    raise OSError('mode reset failed')
+            return original_fchmod(fd, mode)
+
+        with (patch.object(Path, 'rename', autospec=True, side_effect=deny_first_rename),
+              patch.object(os, 'fchmod', side_effect=fail_mode_reset)):
+            with self.assertRaisesRegex(OSError, 'mode reset failed'):
+                release.install(staged['revision'], self.locations)
+        self.assertEqual(mode_changes, [0o755, 0o555, 0o555])
+        self.assertFalse(target.is_symlink())
+        self.assertTrue(os.path.samestat(target.stat(), original))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE(payload.stat().st_mode), 0o444)
+        self.assertEqual(payload.read_text(), 'original extension')
+        self.assertFalse((self.locations.releases / 'current').exists())
+
+    def test_read_only_directory_mode_restored_when_retry_fails(self):
+        source = self.root / 'source' / 'extension'
+        source.mkdir(parents=True)
+        source.chmod(0o555)
+        target = self.root / 'destination' / 'backup'
+        target.parent.mkdir()
+        modes = []
+
+        def fail_rename(path, destination):
+            self.assertEqual(path, source)
+            self.assertEqual(destination, target)
+            modes.append(stat.S_IMODE(path.stat().st_mode))
+            raise PermissionError(errno.EACCES, 'permission denied')
+
+        with patch.object(Path, 'rename', autospec=True, side_effect=fail_rename):
+            with self.assertRaises(PermissionError):
+                release._rename_preserving_mode(source, target)
+        self.assertEqual(modes, [0o555, 0o755])
+        self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o555)
+        self.assertFalse(target.exists())
+
+    def test_move_refusal_never_changes_directory_through_symlink(self):
+        original = self.root / 'extension'
+        original.mkdir()
+        original.chmod(0o555)
+        source = self.root / 'source' / 'link'
+        source.parent.mkdir()
+        source.symlink_to(original, target_is_directory=True)
+        target = self.root / 'destination' / 'backup'
+        target.parent.mkdir()
+        with patch.object(Path, 'rename', side_effect=PermissionError(errno.EACCES, 'permission denied')) as rename:
+            with self.assertRaises(PermissionError):
+                release._rename_preserving_mode(source, target)
+        rename.assert_called_once()
+        self.assertTrue(source.is_symlink())
+        self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0o555)
 
     def test_install_refuses_user_replacement_of_owned_link(self):
         first = self.stage()
