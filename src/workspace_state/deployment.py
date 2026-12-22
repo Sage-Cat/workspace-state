@@ -1130,7 +1130,13 @@ def _runtime_state(spec: dict) -> dict:
                 if not isinstance(value, dict):
                     raise ValueError('invalid companion diagnostic response')
                 values.append(value)
-            except (OSError, ValueError, RuntimeError) as error:
+            except OSError as error:
+                # Match VS Code's live-state discovery: a vanished or refused
+                # endpoint may remain after an abrupt editor shutdown. It
+                # cannot identify a running companion, nor invalidate others.
+                if spec['kind'] != 'vscode' or error.errno not in {errno.ENOENT, errno.ECONNREFUSED}:
+                    errors.append(str(error))
+            except (ValueError, RuntimeError) as error:
                 errors.append(str(error))
             if time.monotonic() >= deadline:
                 errors.append('runtime diagnostic deadline exceeded')
