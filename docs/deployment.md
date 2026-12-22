@@ -72,6 +72,10 @@ for installed execution. Original owned paths are retained in a transaction
 backup directory, with the path mapping in `installation.json`. A user replacement
 of a previously managed link stops installation rather than overwriting it.
 Exceptions roll back changed paths and both release pointers.
+A pre-existing user-owned read-only directory is moved to its backup with
+its original permissions. If installation fails after restoring an original
+read-only directory, the failed transaction's copy is retained in the
+private backup directory while the previous binding is restored.
 
 The filesystem installer only updates owned user files and links. Scheduling and
 pre-login application reload systemd unit definitions, without enabling or starting
