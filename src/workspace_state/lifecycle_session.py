@@ -64,6 +64,15 @@ def unmanaged_window_ids(shell: dict, name: str, external_app_ids: tuple[str, ..
     return frozenset(_classified(shell, name, external_app_ids)[2])
 
 
+def _has_bootstrap_tab(window: dict) -> bool:
+    return any(browser.is_bootstrap_url(tab.get("url")) for tab in window["tabs"])
+
+
+def _refuse_bootstrap(recipe: dict) -> None:
+    if any(_has_bootstrap_tab(row) for _, row in browser.browser_windows(switch.snapshot_view._browser_state(recipe))):
+        raise CommandError("Close the empty Chrome bootstrap window; the previous checkpoint is retained")
+
+
 def _inventory(shell: dict, name: str, *, external_app_ids: tuple[str, ...] = (), unmanaged_ok: bool = False,
                hidden: frozenset[int] = frozenset()) -> tuple[dict, dict[int, dict]]:
     slot, known, unknown, problems = _classified(shell, name, external_app_ids, hidden)
@@ -168,6 +177,7 @@ def capture_workspace(name: str, *, shell=None, for_close: bool = False,
     slot, windows = _inventory(shell, name, external_app_ids=external_app_ids)
     snapshot = _capture_scoped(shell, slot, windows, for_close=for_close)
     _check_capture(shell, slot, windows, desktop.capture_shell(), external_app_ids=external_app_ids)
+    _refuse_bootstrap(snapshot)
     return snapshot
 
 
@@ -212,10 +222,7 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
                     recipe = _capture_scoped(shell, slot, group, for_close=False, passive_browser=passive_browser)
                     _check_capture(shell, slot, group, desktop.capture_shell(),
                                    external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
-                if any(browser.is_bootstrap_url(tab.get("url"))
-                       for _, row in browser.browser_windows(switch.snapshot_view._browser_state(recipe))
-                       for tab in row["tabs"]):
-                    raise CommandError("Close the empty Chrome bootstrap window; the previous checkpoint is retained")
+                _refuse_bootstrap(recipe)
                 recipes[name] = recipe
             else:
                 recipes[name] = _empty_recipe(shell)
@@ -254,6 +261,7 @@ def prepare_park(name: str, token: str, *, close_safe_apps: Collection[str] = ()
     snapshot = _capture_scoped(shell, slot, windows, for_close=True)
     current = desktop.capture_shell()
     _check_capture(shell, slot, windows, current)
+    _refuse_bootstrap(snapshot)
     _verify_safe_apps(snapshot, current, slot, close_safe_apps)
     return {"name": name, "token": token, "epoch": shell["enable_epoch"],
             "originals": switch._witness(windows), "snapshot": snapshot,
@@ -856,7 +864,10 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             trusted_sessions.setdefault(receipt["tmux_session"], []).append(receipt["tmux_identity"])
     restored_epoch = shell["enable_epoch"]
     states: dict[str, str] = {}
-    disposed_profiles: set[str] = set()
+    # A recipe's own bootstrap tab is a saved window, so its profile keeps every blank.
+    disposed_profiles = {profile["profile"] for profile, saved in
+                         browser.browser_windows(switch.snapshot_view._browser_state(snapshot))
+                         if _has_bootstrap_tab(saved)}
     write_receipt = record
 
     def record(key: str, value: dict) -> None:
@@ -1109,8 +1120,14 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     errors = []
     for item, key, _ in targets:
         started = time.monotonic()
-        shell, live, items = observe(reuse=True)
-        slot = switch._slot(shell, name)
+        try:
+            shell, live, items = observe(reuse=True)
+            slot = switch._slot(shell, name)
+        except StateError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append(error)  # Without an inventory no later item can launch safely.
+            break
         if shell["enable_epoch"] != restored_epoch:
             raise CommandError("GNOME session changed during restoration")
         if any(not (window := switch._everything(shell).get(saved["id"])) or _window_witness(window) != saved
