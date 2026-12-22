@@ -99,7 +99,7 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
         path = self.locations.releases / staged['revision']
         self.assertEqual(release.verify_release(path)['revision'], staged['revision'])
 
-    def test_chrome_workers_have_unique_urls_and_inline_release_identity(self):
+    def test_unpinned_chrome_workers_have_unique_urls_and_inline_release_identity(self):
         manifest_path = self.source / 'manifest.json'
         manifest_path.write_text(json.dumps({'background': {'service_worker': 'worker.js'}}))
         (self.source / 'worker.js').write_text('const loaded = globalThis.WSCTL_BUILD_REVISION;\n')
@@ -143,136 +143,84 @@ install = [{source="chrome-extension/*", target="{data}/workspace-state/chrome-e
 ''')
         return self.locations.data / 'workspace-state/chrome-extension'
 
-    def chrome_preferences(self, directory, profile, revision, *, worker=None):
+    def chrome_preferences(self, directory, profile, revision):
         path = self.locations.config / f'google-chrome/{profile}/Preferences'
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({'extensions': {'settings': {'gnccboicpdhhhpdcogeleiegokieocmn': {
             'path': str(directory),
             'service_worker_registration_info': {'version': release._chrome_worker_version(revision)},
-            'manifest': {'background': {'service_worker': worker}},
         }}}}))
         return path
 
-    def test_chrome_upgrade_and_rollback_preserve_the_old_registered_worker_url(self):
+    def pinned_chrome_fixture(self):
         directory = self.managed_chrome_fixture()
+        pin = 'r-' + 'a' * 24
+        sources = {name: release._file_info(path) for name, path in
+                   release._source_files(self.source, ['chrome-extension/*']).items()}
+        self.manifest.write_text(self.manifest.read_text().replace(
+            'source="chrome-extension/worker.js"}',
+            f'source="chrome-extension/worker.js", revision="{pin}", sha256="{release._digest(sources)}"}}\n'
+            'stamps = [{path="chrome-extension/build-info.json", format="json"}, {path="buildInfo.js", format="esm"}]\n'
+            'probes = [{name="chrome", runtime={kind="chrome"}}]'))
+        return directory, pin
+
+    def extension_bytes(self, revision):
+        directory = self.locations.releases / revision / 'components/workspace-state/chrome-extension'
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    def test_pinned_chrome_companion_is_identical_across_releases_until_its_sources_change(self):
+        _, pin = self.pinned_chrome_fixture()
         first = self.stage()['revision']
-        release.install(first, self.locations)
-        previous_worker = directory / f'service-worker-{first}.js'
-        self.tool.write_text('#!/bin/sh\nprintf newer\n')
-        second = self.stage()['revision']
-        installed = release.install(second, self.locations)
-        current_worker = directory / f'service-worker-{second}.js'
-        self.assertEqual(previous_worker.resolve(), current_worker.resolve())
-        self.assertIn(f'WSCTL_BUILD_REVISION = {second!r}', previous_worker.read_text())
-        self.assertEqual(installed['bindings'][str(previous_worker)], installed['bindings'][str(current_worker)])
-        self.assertEqual(release.verify_release(self.locations.releases / second)['revision'], second)
-        self.assertEqual(release.install(second, self.locations), installed)
+        self.tool.write_text('newer')
+        second = self.stage()
+        self.assertNotEqual(first, second['revision'])
+        self.assertEqual(release.companion_revision(second), pin)
+        self.assertEqual(self.extension_bytes(first), self.extension_bytes(second['revision']))
+        self.assertIn(f'service-worker-{pin}.js', self.extension_bytes(first))
+        self.assertEqual(json.loads(self.extension_bytes(first)['build-info.json']), {'revision': pin})
+        stamped = self.locations.releases / second['revision'] / 'components/workspace-state/buildInfo.js'
+        self.assertIn(second['revision'], stamped.read_text())
+        (self.source / 'chrome-extension/worker.js').write_text('changed\n')
+        with self.assertRaisesRegex(ValueError, 'chrome_worker pin'):
+            self.stage()
 
-        release.rollback(self.locations)
-        self.assertEqual(current_worker.resolve(), previous_worker.resolve())
-        self.assertIn(f'WSCTL_BUILD_REVISION = {first!r}', current_worker.read_text())
-        self.assertEqual(release.verify_release(self.locations.releases / first)['revision'], first)
-        current_worker.unlink()
-        current_worker.write_text('unrelated file')
-        with self.assertRaisesRegex(ValueError, 'installed path changed; preserved'):
-            release.install(second, self.locations)
-        self.assertEqual(current_worker.read_text(), 'unrelated file')
-
-    def test_chrome_aliases_prioritize_registered_versions_and_never_adopt_unowned_files(self):
-        directory = self.managed_chrome_fixture()
-        first = self.stage()['revision']
-        release.install(first, self.locations)
+    def test_install_removes_a_previously_managed_worker_alias_and_keeps_other_files(self):
+        directory, pin = self.pinned_chrome_fixture()
+        release.install(self.stage()['revision'], self.locations)
+        worker = directory / f'service-worker-{pin}.js'
+        alias = directory / f'service-worker-{"r-" + "b" * 24}.js'
+        alias.symlink_to(os.readlink(worker))
+        state_path = self.locations.releases / 'installation.json'
+        state = release._load(state_path)
+        state['bindings'][str(alias)] = os.readlink(worker)
+        release._json(state_path, state)
+        unrelated = directory / 'unrelated.js'
+        unrelated.write_text('unrelated file')
         self.tool.write_text('second')
-        second = self.stage()['revision']
-        release.install(second, self.locations)
-        self.tool.write_text('third')
-        third = self.stage()['revision']
-        release.install(third, self.locations)
-        self.chrome_preferences(directory, 'Default', first)
-        missing = 'r-' + 'a' * 24
-        unknown = 'r-' + 'b' * 24
-        occupied = directory / f'service-worker-{unknown}.js'
-        occupied.write_text('unrelated file')
-        self.chrome_preferences(directory, 'Profile 1', missing, worker=f'service-worker-{missing}.js')
-        self.chrome_preferences(directory, 'Profile 2', unknown, worker=occupied.name)
-        invalid = 'r-' + 'c' * 24
-        self.chrome_preferences(directory, 'Profile 3', invalid, worker='../../escape.js')
-        self.tool.write_text('fourth')
-        fourth = self.stage()['revision']
-        with patch.object(release, '_CHROME_WORKER_ALIAS_LIMIT', 3):
-            installed = release.install(fourth, self.locations)
-        expected = {first, third, missing, fourth}
-        worker_paths = {path.name for path in directory.iterdir() if str(path) in installed['bindings']
-                        and release._CHROME_WORKER_NAME.fullmatch(path.name)}
-        self.assertEqual(worker_paths, {f'service-worker-{revision}.js' for revision in expected})
-        self.assertEqual(occupied.read_text(), 'unrelated file')
-        self.assertFalse((directory / f'service-worker-{second}.js').exists())
+        installed = release.install(self.stage()['revision'], self.locations)
+        self.assertFalse(alias.is_symlink())
+        self.assertNotIn(str(alias), installed['bindings'])
+        self.assertEqual(worker.read_bytes(), self.extension_bytes(installed['revision'])[worker.name])
+        self.assertEqual(unrelated.read_text(), 'unrelated file')
 
-    def test_chrome_doctor_reports_stale_registered_worker(self):
-        directory = self.managed_chrome_fixture()
-        first = self.stage()['revision']
-        release.install(first, self.locations)
-        prefs = self.chrome_preferences(directory, 'Default', first)
-        before = prefs.read_bytes()
+    def test_chrome_doctor_compares_the_companion_with_its_own_revision(self):
+        directory, pin = self.pinned_chrome_fixture()
+        release.install(self.stage()['revision'], self.locations)
         self.tool.write_text('second')
-        second = self.stage()['revision']
-        release.install(second, self.locations)
-        result = release._chrome_registration(self.locations, second)[0]
-        self.assertTrue(result['registration_stale'])
-        self.assertIsNone(result['registered_worker'])
-        self.assertIn('Reload', result['activation_action'])
-        self.assertEqual(prefs.read_bytes(), before)
-
-    def test_recovered_chrome_alias_does_not_replace_a_concurrently_created_file(self):
-        directory = self.managed_chrome_fixture()
-        first = self.stage()['revision']
-        initial = release.install(first, self.locations)
-        missing = 'r-' + 'f' * 24
-        new_alias = directory / f'service-worker-{missing}.js'
-        self.chrome_preferences(directory, 'Default', missing, worker=new_alias.name)
-        self.tool.write_text('second')
-        second = self.stage()['revision']
-        plan = release._chrome_worker_aliases
-
-        def competing_creation(*args):
-            aliases = plan(*args)
-            self.assertIn(str(new_alias), aliases)
-            new_alias.write_text('file created during installation')
-            return aliases
-
-        with patch.object(release, '_chrome_worker_aliases', side_effect=competing_creation):
-            with self.assertRaises(FileExistsError):
-                release.install(second, self.locations)
-        self.assertEqual(new_alias.read_text(), 'file created during installation')
-        self.assertEqual(release._pointer(self.locations, 'current').name, first)
-        self.assertEqual(release._load(self.locations.releases / 'installation.json'), initial)
-        self.assertEqual(release._changed_bindings(initial, self.locations), [])
-
-    def test_chrome_alias_recovers_a_registered_version_from_unique_verified_retained_release(self):
-        directory = self.managed_chrome_fixture()
-        retained = self.stage()['revision']
-        self.tool.write_text('second')
-        damaged = self.stage()['revision']
-        (self.locations.releases / damaged / 'components/workspace-state/bin/tool').chmod(0o755)
-        (self.locations.releases / damaged / 'components/workspace-state/bin/tool').write_text('tampered')
-        self.tool.write_text('third')
         current = self.stage()['revision']
         release.install(current, self.locations)
-        self.chrome_preferences(directory, 'Default', retained, worker=f'service-worker-{current}.js')
-        self.chrome_preferences(directory, 'Profile 2', damaged)
-        self.tool.write_text('fourth')
-        next_revision = self.stage()['revision']
-        release.install(next_revision, self.locations)
-        self.assertIn(next_revision, (directory / f'service-worker-{retained}.js').read_text())
-        self.assertFalse((directory / f'service-worker-{damaged}.js').exists())
-
-    def test_chrome_alias_does_not_reconstruct_an_ambiguous_registered_version(self):
-        self.managed_chrome_fixture()
-        first = self.stage()['revision']
-        collision = first[:18] + ('f' * 8 if not first.endswith('f' * 8) else 'e' * 8)
-        (self.locations.releases / collision).mkdir()
-        version = release._chrome_worker_version(first)
-        self.assertEqual(release._retained_chrome_workers({version}, self.locations), set())
+        prefs = self.chrome_preferences(directory, 'Default', pin)
+        before = prefs.read_bytes()
+        report = release.doctor(self.manifest, self.source.parent, self.locations,
+                                runtime_reader=lambda _: {'build': {'revision': pin}})
+        entry = next(item for item in report['components'] if item['component'] == 'workspace-state/chrome')
+        self.assertEqual(entry['installed_revision'], pin)
+        self.assertFalse(entry['pending_activation'])
+        self.assertFalse(report['chrome_registration'][0]['registration_stale'])
+        self.assertEqual(prefs.read_bytes(), before)
+        result = release._chrome_registration(self.locations, current)[0]
+        self.assertTrue(result['registration_stale'])
+        self.assertIn('Reload', result['activation_action'])
 
     def test_roundtrip_stage_install_upgrade_rollback_preserves_custom_config(self):
         target = self.locations.prefix / 'bin/tool'
