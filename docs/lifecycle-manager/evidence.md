@@ -87,6 +87,27 @@ evidence and leaves uncertain effects partial. GPU/VRAM and I/O throughput
 attribution, arbitrary browser site contents, real agent conversations and
 full-workload latency remain unverified.
 
+During scoped Chrome restoration, the controller first tries a background-only
+profile launch. If no companion connects and a complete native inventory and
+process scan show that Chrome is absent, it may open one unique neutral blank
+window to start the selected profile. The launch receipt, Chrome window and tab
+IDs, GNOME window and process IDs, and compositor epoch bind the temporary
+window. Only after a distinct saved window's content and placement are verified
+does the companion remove the unchanged blank tab. The controller verifies its
+native disappearance before the workspace's final inventory comparison.
+
+A pre-launch refusal can be retried after correcting the companion connection.
+An ambiguous launch, lost connection, changed blank or unconfirmed cleanup after
+the visible launch leaves the operation failed. Inspect Chrome manually, close
+only unwanted temporary blank windows and complete or verify the saved window
+before reconciliation. If no exact saved-window claim or live match exists, a
+new boot may be necessary to resolve the interrupted attempt; it is unsafe to
+blindly retry a window creation in that session. The companion checks current
+tab identity and content immediately before removal, but Chrome's APIs have no
+atomic compare-and-close operation. Tests cover preconditions, changed identity,
+interrupted restoration, replacement verification and the final strict native
+inventory. Real cold Chrome startup with this fallback is still unverified.
+
 Profile-switch regression coverage includes all nine ordered pairs of
 individual states and all 25 ordered pairs of five compact profiles. The
 controller tests verify logical states, slot order, retained native identities

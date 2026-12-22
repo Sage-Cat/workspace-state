@@ -114,11 +114,25 @@ working with this CLI, which does not call them; reload it to drop them.
 Each staged release generates a self-contained worker named with the release
 revision, embeds the build identity in those same bytes, and changes the packaged
 manifest's worker URL and numeric version. The source manifest keeps its semantic
-version; packaged `version_name` includes it and the release revision. This forces
-Chrome to register fresh code on the next browser start, including migration from
-legacy workers which cannot perform the activation handshake. A manifest version
+version; packaged `version_name` includes it and the release revision. Chrome
+has a fresh worker entrypoint on the next browser start, including migration
+from legacy workers which cannot perform the activation handshake. A manifest version
 bump alone, or reloading unchanged URLs through per-file symlinks, can retain stale
 worker bytes; the distinct URL, version and inline identity are all required.
+
+Chrome can also retain its previous worker registration across a browser restart.
+The managed unpacked directory retains up to 64 historical worker URLs as links
+to the current sealed worker. Installation and rollback update these links along
+with the other managed bindings; the sealed release and its verified inventory
+remain unchanged. The most recently installed and registered worker URLs take
+priority. For an older missing URL, the installer can recover its alias when
+Chrome's registered version and cached manifest identify the same exact generated
+filename, or when the version matches one unique verified retained release. It
+reads profile registration metadata without editing it and preserves
+unowned files and links. A registration whose old URL cannot be recovered during
+migration (for example, its metadata contains only a truncated build version)
+may still require one manual reload. Doctor reports a stale registered version
+and the recovery action separately from the connected worker's runtime identity.
 
 Keep developer mode enabled for the unpacked companion. If doctor still reports
 old code or activation is deferred, use **Reload** in `chrome://extensions` only
