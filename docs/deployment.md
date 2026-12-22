@@ -111,28 +111,22 @@ longer has `repair_restored_tabs`, `inspect_original_window`,
 `recover_original_window` and `close_restored_window`. An older companion keeps
 working with this CLI, which does not call them; reload it to drop them.
 
-Each staged release generates a self-contained worker named with the release
-revision, embeds the build identity in those same bytes, and changes the packaged
-manifest's worker URL and numeric version. The source manifest keeps its semantic
-version; packaged `version_name` includes it and the release revision. Chrome
-has a fresh worker entrypoint on the next browser start, including migration
-from legacy workers which cannot perform the activation handshake. A manifest version
-bump alone, or reloading unchanged URLs through per-file symlinks, can retain stale
-worker bytes; the distinct URL, version and inline identity are all required.
+The packaged companion worker is named with a revision, carries that build
+identity in the same bytes, and has a numeric manifest version derived from it;
+`version_name` keeps the semantic version plus the revision. `chrome_worker` in
+`config/desktop-release.toml` pins this `revision` together with the `sha256` of
+the `chrome-extension/` sources. While they are unchanged, every release packages
+byte-identical extension files, so the registered worker URL, version and build
+stamps do not move and no extension reload is needed. Doctor compares the running
+companion and Chrome's registered version with the pinned revision, not with the
+release revision.
 
-Chrome can also retain its previous worker registration across a browser restart.
-The managed unpacked directory retains up to 64 historical worker URLs as links
-to the current sealed worker. Installation and rollback update these links along
-with the other managed bindings; the sealed release and its verified inventory
-remain unchanged. The most recently installed and registered worker URLs take
-priority. For an older missing URL, the installer can recover its alias when
-Chrome's registered version and cached manifest identify the same exact generated
-filename, or when the version matches one unique verified retained release. It
-reads profile registration metadata without editing it and preserves
-unowned files and links. A registration whose old URL cannot be recovered during
-migration (for example, its metadata contains only a truncated build version)
-may still require one manual reload. Doctor reports a stale registered version
-and the recovery action separately from the connected worker's runtime identity.
+A changed extension without a new pin fails `stage`. A new pin changes the worker
+URL, and Chrome can keep its previous registration across a browser restart.
+Design and verify that upgrade path before releasing it; releases keep no links
+for earlier worker URLs. Scheduling the previous release is safe when it uses the
+same worker URL. Rolling back to a release older than
+`r-bb061fc4c3fe92c661010641` breaks the companion until it is reloaded.
 
 Keep developer mode enabled for the unpacked companion. If doctor still reports
 old code or activation is deferred, use **Reload** in `chrome://extensions` only
