@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 
 from workspace_state import lifecycle_kitty as kitty, lifecycle_session as session, storage, workspace_switch as switch
 from workspace_state.capture import _ProcessIdentity
-from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderItemResult
+from workspace_state.provider_results import (EvidenceState, PhaseEvidence, ProviderEffectNotStarted,
+                                              ProviderItemResult)
 from workspace_state.util import CommandError
 from test_lifecycle_session import native, shell, FRAME, MONITOR
 
@@ -55,6 +56,7 @@ class CaptureTests(unittest.TestCase):
         (self.proc / "104/comm").write_text("tmux: client\n")
         self.enterContext(patch.object(kitty, "_binaries", return_value=(KITTY, DECK)))
         self.enterContext(patch.object(kitty, "_configuration", return_value={}))
+        self.sleep = self.enterContext(patch.object(kitty.time, "sleep"))
         self.tree = self.enterContext(patch.object(kitty, "_children_map", side_effect=lambda _: self.children))
         self.enterContext(patch.object(kitty, "_process_identity", side_effect=lambda pid, _: self.identities.get(pid)))
         self.enterContext(patch.object(kitty, "_same_image", side_effect=lambda pid, image, _: self.images.get(pid) == image))
@@ -89,10 +91,14 @@ class CaptureTests(unittest.TestCase):
     def test_process_changes_are_not_validated_as_a_complete_capture(self):
         self.state = window()
         self.state["geometry_relative"] = FRAME
-        self.tree.side_effect = [self.children, {**self.children, 101: [102, 105]}]
+        changed = [self.children, {**self.children, 101: [102, 105]}]
+        self.tree.side_effect = changed * 3
         record, errors = self.capture(self.state)
         self.assertEqual(record["windows"], [])
         self.assertIn("changed", errors[1])
+        # A short-lived helper passes on a later attempt.
+        self.tree.side_effect = [*changed, self.children, self.children]
+        self.assertEqual(self.capture(self.state), (dashboard_record(item()), {}))
 
     def test_background_dashboard_is_not_a_foreground_pane(self):
         self.identities[102] = _ProcessIdentity(101, 102, 102, 101, 1, 101, "/dev/pts/1")
@@ -152,6 +158,10 @@ class CaptureTests(unittest.TestCase):
         self.images[105] = Path("/usr/bin/zsh")
         with self.assertRaisesRegex(CommandError, "another pane"):
             kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.tree.side_effect = [dict(self.children), {**self.children, 100: [101, 103]},
+                                 {**self.children, 100: [101, 103]}]
+        kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
 
     def test_managed_no_confirmation_close_requires_dedicated_service_and_safe_tree(self):
         first = window()
@@ -225,8 +235,9 @@ class RestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, "already open"):
             kitty.restore(item(), self.state, before_effect=self.before)
         self.capture.return_value = (dashboard_record(), {2: "unknown"})
-        with self.assertRaisesRegex(CommandError, "rule out"):
+        with self.assertRaisesRegex(ProviderEffectNotStarted, r"rule out.*window 2: unknown"):
             kitty.restore(item(), self.state, before_effect=self.before)
+        self.before.assert_not_called()
         self.launch.assert_not_called()
 
     def test_launch_scope_is_rechecked_after_group_verification(self):

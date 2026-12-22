@@ -57,6 +57,7 @@ class ExternalLifecycleTests(TestCase):
             path = Path(temp) / "lifecycle.toml"
             prefix = 'version=1\n[workspaces.alpha]\nname="Alpha"\n'
             path.write_text(prefix + 'external_app_ids=["Fixture.Viewer", "fixture.quick-access"]\n')
+            path.chmod(0o600)
             self.assertEqual(load_config(path).workspaces["alpha"].external_app_ids, EXTERNAL)
             for value in ('["fixture.*"]', '["a", "A"]', '[""]', '[5]', '"viewer"'):
                 path.write_text(prefix + 'external_app_ids=' + value + '\n')
@@ -78,6 +79,7 @@ class ExternalLifecycleTests(TestCase):
             prefix = ('version=1\n[workspaces.alpha]\nname="Alpha"\nexternal_app_ids=["Fixture.Viewer"]\n'
                       '[workspaces.alpha.external_stop_argv]\n')
             path.write_text(prefix + '"FIXTURE.VIEWER"=["/usr/bin/true","--fixture"]\n')
+            path.chmod(0o600)
             self.assertEqual(load_config(path).workspaces["alpha"].external_stop_argv,
                              (("fixture.viewer", ("/usr/bin/true", "--fixture")),))
             for wrong in ('"wrong"=["/usr/bin/true"]', '"fixture.viewer"=["relative"]', '"fixture.viewer"=[]',
@@ -296,8 +298,11 @@ class ExternalLifecycleTests(TestCase):
     def test_external_capture_exclusion_is_local_and_cannot_override_known_provider(self):
         self.external["workspace"] = 1
         recipes, errors = lifecycle_session.capture_workspaces(["Alpha", "Beta"], external_apps={"Alpha": EXTERNAL})
-        self.assertEqual(set(recipes), {"Alpha"})
-        self.assertEqual(set(errors), {"Beta"})
+        # Beta does not exclude the viewer, so there it is merely unmanaged and unsaved.
+        self.assertEqual((set(recipes), errors), ({"Alpha", "Beta"}, {}))
+        self.assertEqual(workspace_switch._native_ids(recipes["Beta"]), [])
+        with self.assertRaisesRegex(CommandError, "recovery provider"):
+            lifecycle_session.capture_workspace("Beta")
         with self.assertRaisesRegex(CommandError, "overlaps a managed recovery provider"):
             lifecycle_session.capture_workspace("Alpha", external_app_ids=("nemo",))
 
