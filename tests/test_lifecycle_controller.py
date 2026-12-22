@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import threading
 
 from workspace_state import cli, lifecycle, lifecycle_session, lifecycle_store, login_status, storage, workspace_switch
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
@@ -1017,8 +1018,11 @@ class LoginBootTests(TestCase):
         outcomes = self.controller.login()
         self.assertEqual({key: row["state"] for key, row in outcomes.items()},
                          {"alpha": "verified", "beta": "verified"})
-        self.assertEqual(self.calls, [("file-manager", "Alpha"), ("browsers", "Alpha"),
-                                      ("file-manager", "Beta"), ("browsers", "Alpha")])
+        # Workspaces restore together: Beta's replayed window may block Alpha's
+        # Chrome before its first launch, so the bootstrap attempt is optional.
+        self.assertEqual(sorted(set(self.calls)), [("browsers", "Alpha"), ("file-manager", "Alpha"),
+                                                   ("file-manager", "Beta")])
+        self.assertIn(self.calls.count(("browsers", "Alpha")), (1, 2))
         self.assertEqual(sorted(w["id"] for w in self.state["windows"]), [21, 22, 41, 52])
         document = self.document()
         self.assertEqual((document["operation_state"], document["overall_state"]), ("completed", "ready"))
@@ -1029,19 +1033,21 @@ class LoginBootTests(TestCase):
         lifecycle.time.monotonic = Mock(side_effect=[0., 1., lifecycle.COMPANION_WAIT_SECONDS])
         outcomes = self.controller.login()
         self.assertEqual([row["state"] for row in outcomes.values()], ["failed", "failed"])
-        self.assertEqual(len(self.calls), 3)  # One Chrome call, no second pass.
-        self.assertEqual(self.receipt_states("alpha"), ["not_started", "verified"])
-        self.assertEqual(self.receipt_states("beta"), ["verified"])
+        self.assertEqual(len(self.calls), 3)  # One Chrome call; the retry keeps the blocked profile closed.
+        # Either concurrently restored workspace may make the single attempt.
+        self.assertEqual(sorted([self.receipt_states("alpha"), self.receipt_states("beta")]),
+                         [["not_started", "verified"], ["verified"]])
         self.assertIn(lifecycle.COMPANION_HINT, self.document()["overall_message"])
 
     def test_second_pass_never_repeats_a_failed_attempt(self):
         self.chrome_failure = ProviderRestoreError("tabs were not verified")
         outcomes = self.controller.login()
-        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
-                         {"alpha": "failed", "beta": "verified"})
+        # Either concurrently restored workspace may make the failing attempt.
+        self.assertEqual(sorted(row["state"] for row in outcomes.values()), ["failed", "verified"])
+        failed = next(key for key, row in outcomes.items() if row["state"] == "failed")
         self.assertEqual(self.connected, ["Default"])  # The second pass did run.
-        self.assertEqual(self.calls.count(("browsers", "Alpha")), 1)
-        self.assertEqual(self.receipt_states("alpha"), ["failed", "verified"])
+        self.assertEqual(self.calls.count(("browsers", failed.title())), 1)
+        self.assertEqual(self.receipt_states(failed), ["failed", "verified"])
 
     def test_ending_session_stops_between_workspaces_without_failing_them(self):
         login_workspace = self.controller._login_workspace
@@ -1051,10 +1057,40 @@ class LoginBootTests(TestCase):
             lifecycle._ending.return_value = "logging out"
 
         self.connected.append("Default")
-        with patch.object(self.controller, "_login_workspace", side_effect=end_after):
+        with patch.object(self.controller, "_login_workspace", side_effect=end_after), \
+                patch.object(self.controller, "_login_concurrently", side_effect=lambda workspaces, _: workspaces):
             self.assertEqual(list(self.controller.login()), ["alpha"])
         self.assertEqual(self.receipt_states("beta"), [])
         self.assertEqual([row["state"] for row in self.document()["stages"]], ["ready", "degraded"])
+
+    def test_workspaces_with_slots_restore_together(self):
+        started = {name: threading.Event() for name in ("Alpha", "Beta")}
+        restore = self.restore
+
+        def overlapping(scoped, args):
+            if args.category == "file-manager":
+                started[args.workspace].set()
+            else:
+                # Chrome waits in its own lane while the other workspace's Nemo
+                # window opens; serial workspaces would never get there.
+                self.assertTrue(started["Beta" if args.workspace == "Alpha" else "Alpha"].wait(5))
+            return restore(scoped, args)
+
+        cli._restore.side_effect = overlapping
+        self.connected.append("Default")
+        outcomes = self.controller.login()
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(sorted(self.calls), [("browsers", "Alpha"), ("browsers", "Beta"),
+                                              ("file-manager", "Alpha"), ("file-manager", "Beta")])
+
+    def test_active_workspace_restores_alone_before_the_others(self):
+        self.state["active_workspace"] = 1  # Every new window first appears on Beta.
+        self.connected.append("Default")
+        outcomes = self.controller.login()
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual([workspace for _, workspace in self.calls], ["Beta", "Beta", "Alpha", "Alpha"])
 
     def test_failed_parked_verification_is_shown_with_its_reason(self):
         beta = self.workspaces["beta"]
@@ -1091,9 +1127,12 @@ class LoginBootTests(TestCase):
 
         self.on_restore = abort
         self.assertEqual(self.controller.login(), {})
-        self.assertEqual(self.calls, [("file-manager", "Alpha")])
-        self.assertEqual(self.receipt_states("alpha"), ["verified"])
-        self.assertEqual(self.receipt_states("beta"), [])
+        # Both workspaces restore together; each stops before its next request.
+        self.assertIn(len(self.calls), (1, 2))
+        self.assertEqual({category for category, _ in self.calls}, {"file-manager"})
+        for key in ("alpha", "beta"):
+            self.assertEqual(self.receipt_states(key), ["verified"] if (
+                "file-manager", key.title()) in self.calls else [])
         document = self.document()
         self.assertEqual((document["operation_state"], [row["state"] for row in document["stages"]]),
                          ("cancelled", ["degraded"] * 2))

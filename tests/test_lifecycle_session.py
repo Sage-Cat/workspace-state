@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
+import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -857,6 +860,171 @@ class LifecycleSessionTests(unittest.TestCase):
                 launch.assert_not_called()
                 self.assertEqual(controller.set("alpha", "parked")["observed"], "parked")
                 self.assertEqual(store.read(alpha)["checkpoint"], parked["checkpoint"])
+
+    @contextlib.contextmanager
+    def other_effect(self):
+        """Another workspace's provider effect in flight while this workspace is active."""
+        entered, done = threading.Event(), threading.Event()
+
+        def run():
+            with session._effect():
+                entered.set()
+                done.wait(5)
+
+        self.state["active_workspace"] = 0
+        thread = threading.Thread(target=run)
+        thread.start()
+        entered.wait(5)
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(5)
+
+    def test_window_passing_through_is_awaited_before_any_receipt(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.window(31, uri="file:///example/elsewhere")  # Another workspace's new window, not yet moved.
+        pauses = []
+
+        def moved(seconds):
+            pauses.append(seconds)
+            if len(pauses) == 3:
+                self.state["windows"] = [window for window in self.state["windows"] if window["id"] != 31]
+
+        def effect(one, args):
+            self.assertEqual(self.receipts["window-1"]["state"], "requested")
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        with self.other_effect(), patch.object(cli, "_restore", side_effect=effect) as restore, \
+                patch.object(session.time, "sleep", side_effect=moved):
+            self.restore(snapshot)
+        restore.assert_called_once()
+        self.assertEqual(len(pauses), 3)
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_unaccounted_window_is_refused_after_one_look_without_transit(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.window(31, uri="file:///example/elsewhere")  # Nothing else is launching: the user's window.
+        with patch.object(cli, "_restore") as restore, patch.object(session.time, "sleep") as sleep:
+            with self.assertRaisesRegex(CommandError, "not accounted for"):
+                self.restore(snapshot)
+        restore.assert_not_called()
+        sleep.assert_called_once()
+        self.assertEqual(self.receipts, {})
+
+    def test_final_verification_waits_only_for_an_extra_window_to_leave(self):
+        snapshot = recipe((11, 0, "file:///example/11"))
+
+        def effect(one, args):
+            self.window(21, uri="file:///example/11")
+            self.window(31, uri="file:///example/elsewhere")
+            return {"file-manager": good_evidence(21)}
+
+        def moved(_seconds):
+            self.state["windows"] = [window for window in self.state["windows"] if window["id"] != 31]
+
+        with patch.object(cli, "_restore", side_effect=effect):
+            with self.assertRaisesRegex(CommandError, "unmatched or missing"):
+                self.restore(snapshot)  # Nothing else is launching: the extra window stays.
+        self.state["windows"] = []
+        self.receipts.clear()
+        with self.other_effect(), patch.object(cli, "_restore", side_effect=effect), \
+                patch.object(session.time, "sleep", side_effect=moved) as sleep:
+            self.restore(snapshot)
+        sleep.assert_called_once()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
+    def test_observation_failure_after_a_verified_effect_blocks_no_provider(self):
+        snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
+        failing = []
+
+        def capture(**kwargs):
+            if failing:
+                failing.clear()
+                raise switch.SwitchBlocked(["synthetic capture refusal"])
+            return self.capture_live(**kwargs)
+
+        def effect(one, args):
+            wid = switch._native_ids(one)[0] + 10
+            self.window(wid, uri=f"file:///example/{wid - 10}")
+            if wid == 21:
+                failing.append(True)
+            return {"file-manager": good_evidence(wid)}
+
+        self.capture.side_effect = capture
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaisesRegex(CommandError, "synthetic capture refusal"):
+                self.restore(snapshot)
+        self.assertEqual(restore.call_count, 2)
+        self.assertEqual({key: value["state"] for key, value in self.receipts.items()},
+                         {"window-1": "failed", "window-2": "verified"})
+
+    def test_concurrent_workspaces_restore_one_window_per_provider_lane(self):
+        lock, entered, second = threading.Lock(), threading.Event(), threading.Event()
+        active, peak, errors = [0], [0], []
+
+        def effect(one, args):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+                first = not entered.is_set()
+                entered.set()
+            if first:
+                second.wait(.5)  # Without a shared lane the other effect starts now.
+            else:
+                second.set()
+            wid = 21 if args.workspace == "Alpha" else 22
+            with lock:
+                self.window(wid, NAMES.index(args.workspace), uri=f"file:///example/{wid - 10}")
+                active[0] -= 1
+            return {"file-manager": good_evidence(wid)}
+
+        def run(name, wid, index):
+            try:
+                session.restore_workspace(name, recipe((wid, index, f"file:///example/{wid}")), "token",
+                                          before_effect=self.before, record=self.record)
+            except Exception as error:  # noqa: BLE001 - reported by the assertion below.
+                errors.append(error)
+
+        jobs = [threading.Thread(target=run, args=job) for job in (("Alpha", 11, 0), ("Beta", 12, 1))]
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            for job in jobs:
+                job.start()
+            for job in jobs:
+                job.join(10)
+        self.assertEqual((errors, restore.call_count, peak[0]), ([], 2, 1))
+
+    def test_chrome_capture_waits_for_another_workspace_chrome_restoration(self):
+        self.window(41, app="google-chrome")
+        events, inside, release = [], threading.Event(), threading.Event()
+
+        def restoring():
+            with session._chrome:
+                with session._chrome:  # The restoring thread observes its own workspace.
+                    events.append("own observation")
+                inside.set()
+                release.wait(5)
+                events.append("restored")
+
+        with patch.object(session, "_observe_shell", side_effect=lambda *args: events.append("observation")):
+            writer = threading.Thread(target=restoring)
+            writer.start()
+            inside.wait(5)
+            reader = threading.Thread(target=session._observe, args=("Alpha", self.before))
+            reader.start()
+            reader.join(.2)
+            self.assertTrue(reader.is_alive())
+            release.set()
+            for thread in (writer, reader):
+                thread.join(5)
+            self.assertEqual(events, ["own observation", "restored", "observation"])
+            self.state["windows"].clear()  # Without a Chrome window it never waits.
+            with session._chrome:
+                waiting = threading.Thread(target=session._observe, args=("Alpha", self.before))
+                waiting.start()
+                waiting.join(5)
+                self.assertFalse(waiting.is_alive())
 
     def test_unresolved_restore_requires_positive_evidence_of_a_different_boot(self):
         snapshot = recipe((11, 0, "file:///example/11"))
