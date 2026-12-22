@@ -10,7 +10,8 @@ import os
 
 from workspace_state import cli, lifecycle, lifecycle_session, lifecycle_store, login_status, storage, workspace_switch
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
-from workspace_state.provider_results import ProviderCount, ProviderEffectNotStarted, ProviderItemResult
+from workspace_state.provider_results import (ProviderCount, ProviderEffectNotStarted, ProviderItemResult,
+                                             ProviderRestoreError)
 from workspace_state.util import atomic_json
 from test_lifecycle_session import FRAME, MONITOR, good_evidence, shell, recipe, native
 from test_social_apps import records, placement
@@ -913,6 +914,7 @@ class LoginBootTests(TestCase):
         self.store = Store(root / "lifecycle")
         self.controller = lifecycle.Controller(config, self.store)
         self.state, self.files, self.tabs, self.calls, self.connected = shell(), {}, {}, [], []
+        self.chrome_failure = ProviderEffectNotStarted("companion did not connect")
         self.on_restore = lambda: None
         for index, (key, workspace) in enumerate(self.workspaces.items()):
             snapshot = recipe((11 + index, index, f"file:///example/{key}"))
@@ -971,7 +973,7 @@ class LoginBootTests(TestCase):
             return {"file-manager": good_evidence(wid)}
         if not self.connected:  # The visible bootstrap leaves its blank window behind.
             self.window(40, index, "about:blank#wsctl-bootstrap-" + "a" * 32, app="google-chrome")
-            raise ProviderEffectNotStarted("companion did not connect")
+            raise self.chrome_failure
         self.window(wid, index, f"https://example.test/{args.workspace.lower()}", app="google-chrome")
         verified = good_evidence(wid).results[0]
         return {"browsers": ProviderCount(1, [ProviderItemResult(
@@ -1015,6 +1017,41 @@ class LoginBootTests(TestCase):
         self.assertEqual(self.receipt_states("alpha"), ["not_started", "verified"])
         self.assertEqual(self.receipt_states("beta"), ["verified"])
         self.assertIn(lifecycle.COMPANION_HINT, self.document()["overall_message"])
+
+    def test_second_pass_never_repeats_a_failed_attempt(self):
+        self.chrome_failure = ProviderRestoreError("tabs were not verified")
+        outcomes = self.controller.login()
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "failed", "beta": "verified"})
+        self.assertEqual(self.connected, ["Default"])  # The second pass did run.
+        self.assertEqual(self.calls.count(("browsers", "Alpha")), 1)
+        self.assertEqual(self.receipt_states("alpha"), ["failed", "verified"])
+
+    def test_ending_session_stops_between_workspaces_without_failing_them(self):
+        login_workspace = self.controller._login_workspace
+
+        def end_after(workspace, outcomes):
+            login_workspace(workspace, outcomes)
+            lifecycle._ending.return_value = "logging out"
+
+        self.connected.append("Default")
+        with patch.object(self.controller, "_login_workspace", side_effect=end_after):
+            self.assertEqual(list(self.controller.login()), ["alpha"])
+        self.assertEqual(self.receipt_states("beta"), [])
+        self.assertEqual([row["state"] for row in self.document()["stages"]], ["ready", "degraded"])
+
+    def test_failed_parked_verification_is_shown_with_its_reason(self):
+        beta = self.workspaces["beta"]
+        state = self.store.read(beta)
+        state.update(desired="parked", observed="parked")
+        self.store.write(beta, state)
+        self.connected.append("Default")
+        with patch.object(self.controller, "_finish_park", side_effect=StateError("unexpected windows")):
+            self.assertEqual(self.controller.login()["beta"]["state"], "failed")
+        document = self.document()
+        self.assertEqual(document["overall_state"], "failed")
+        self.assertEqual([(row["id"], row["state"], row["message"]) for row in document["stages"]][-1],
+                         ("beta", "failed", "unexpected windows"))
 
     def test_abort_stops_before_the_next_request_without_failing_workspaces(self):
         def abort():
