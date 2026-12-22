@@ -90,8 +90,20 @@ across retries, including a failed slot insertion.
 
 ## Login restore
 
-`lifecycle login` restores one workspace and one item at a time, with Chrome
-windows last in each workspace. A failed item does not stop the others. A
+`lifecycle login` restores the unparked workspaces whose GNOME slot exists
+first. A new window appears on the active workspace until GNOME moves it, so
+that workspace restores alone; the others then restore at the same time. Slot
+insertion, parking and recovery follow one at a time, because they renumber
+slots. Each workspace restores one item at a time, with Chrome windows last.
+Provider lanes keep the old category workers' rule: one window at a time per
+Chrome profile, desktop app or other provider. Exact Chrome capture marks every
+companion window, so Chrome restorations and Chrome captures take turns. If the
+user moves to a restoring workspace, its observation looks again for up to 8
+seconds while another workspace's window may pass through; after an effect it
+only re-observes and never relaunches, and such an observation failure blocks
+no provider.
+
+A failed item does not stop the others. A
 failed launch, or a Chrome refusal while that profile's companion is not
 connected, blocks further launches of its provider group (one Chrome profile,
 one desktop app, otherwise the provider) for the rest of the login; other
@@ -99,14 +111,19 @@ refusals without an effect block nothing, and
 existing windows can still be adopted. A lifecycle configuration or compositor
 change still stops at once. While no Chrome companion is connected, restore
 observation leaves native Chrome windows out and launches no Chrome item in a
-workspace that has one. The provider's own empty bootstrap window is not treated
-as foreign, is disposed of after the first verified window of that profile and
-is never saved in a checkpoint.
+workspace that has one. A cold Chrome without a background app quits after its
+windowless start, so the visible bootstrap follows as soon as no Chrome process
+remains. The bootstrap is a data page whose title carries the launch token,
+because Chrome opens a command-line `about:blank#fragment` as a New Tab page.
+It is not treated as foreign, GNOME closes it after the first verified window
+of that profile once the token titles exactly one native window, and it is
+never saved in a checkpoint.
 
-After the first pass, a blocked Chrome profile is waited for up to 90 seconds.
-Once its companion connects, failed workspaces are applied once more. Requested
-and failed receipts stay fenced, so this launches only what was never attempted.
-Otherwise the status names the manual step: reload the companion, then restart
+After the first pass, failed workspaces are applied once more, after waiting up
+to 90 seconds for a blocked Chrome profile's companion. Requested and failed
+receipts stay fenced, so this launches only what was never attempted or not
+started. A profile whose companion never connected stays blocked, and the
+status names the manual step: reload the companion, then restart
 `wsctl-lifecycle-restore.service`.
 
 The coordinator holding the operation lock publishes a startup status with one
