@@ -164,6 +164,22 @@ def _require_owner(config: Configuration) -> None:
         raise StateError("restoration ownership is not exclusive: " + ", ".join(conflicts))
 
 
+OWNER_PROBE_SECONDS = 20
+
+
+def _require_owner_at_login(config: Configuration) -> None:
+    """At login the Shell can place windows seconds before it lists its extensions."""
+    deadline = time.monotonic() + OWNER_PROBE_SECONDS
+    while True:
+        try:
+            return _require_owner(config)
+        except StateError as error:
+            # Only an unanswered probe is waited for; a competing owner refuses at once.
+            if not config.enabled or "could not be checked" not in str(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(1)
+
+
 def _known_boot_id(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
@@ -1894,7 +1910,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
                 # can still be loading when the graphical target starts.
                 from .cli import _wait_for_shell
                 _wait_for_shell(60, set(desktop.DESKTOP_REQUIRED_CAPABILITIES))
-            _require_owner(config)
+            _require_owner_at_login(config)
     except (OSError, ValueError, RuntimeError) as error:
         if command == "login":  # A refusal before the operation lock must still be visible.
             lifecycle_hud.LoginReport([]).fail(_message(error))
