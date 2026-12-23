@@ -346,6 +346,7 @@ class Controller:
         self._profile_workspace = None
         self._profile_started = 0.0
         self._login = None  # (report, blocked provider groups, abort check) during login.
+        self._saved_singletons: dict[tuple[str, str], tuple[str, frozenset[str]]] = {}
 
     def _report_phase(self, phase: str, *, current: int | None = None, count: int | None = None,
                       required: bool = False) -> None:
@@ -383,24 +384,89 @@ class Controller:
         if self.external_app_ids and state_store.external_window_ids(shell, self._slot(workspace, shell), self.external_app_ids):
             raise StateError("external application windows remain in this workspace; move or close them manually before parking")
 
-    def _check_singleton_recipe(self, workspace: Workspace, snapshot: dict) -> None:
-        """A shared singleton has one restore owner, even across old recipes."""
-        for app, owner in self.config.singleton_owners.items():
-            if owner != workspace.id and (snapshot.get("social_apps") or {}).get(app, {}).get("windows"):
-                raise StateError(f"{app}: checkpoint belongs to {workspace.name}, but its configured singleton owner is "
-                                 f"{self.config.workspace(owner).name}; migrate the saved placement before restoring")
+    def _singleton_location(self, windows: list[dict], shell: dict) -> str | None:
+        """The configured workspace that holds every window of a shared singleton."""
+        names = {slot["index"]: slot["name"] for slot in workspace_switch._slots(shell).values()}
+        ids = {workspace.name: workspace.id for workspace in self.config.workspaces.values()}
+        places = {None if window.get("sticky") else ids.get(names.get(window.get("workspace"))) for window in windows}
+        return next(iter(places)) if len(places) == 1 else None
+
+    def _singleton_windows(self, app: str, shell: dict) -> list[dict]:
+        from .social_apps import APP_BY_ID, matching_windows
+        return matching_windows(APP_BY_ID[app], {"windows": list(_complete_native_inventory(shell).values())})
+
+    def _saved_singleton_owner(self, app: str) -> str:
+        """The workspace whose newest current recipe saved the singleton's window."""
+        newest = None
+        for workspace in self.config.workspaces.values():
+            try:
+                state = self.store.read(workspace)
+                if not state["checkpoint"]:
+                    continue
+                key = workspace.id, state["checkpoint"]
+                if key not in self._saved_singletons:
+                    recipe = self.store.recipe(workspace, state)
+                    apps = recipe.get("social_apps") or {}
+                    self._saved_singletons[key] = (str(recipe.get("created_at", "")), frozenset(
+                        name for name in self.config.singleton_owners if apps.get(name, {}).get("windows")))
+                created, saved = self._saved_singletons[key]
+            except (OSError, ValueError, RuntimeError):
+                continue  # An unreadable recipe stays fenced by its own operations.
+            if app in saved and (newest is None or created > newest[0]):
+                newest = created, workspace.id
+        return newest[1] if newest is not None else self.config.singleton_owners[app]
+
+    def _singleton_owner(self, app: str, shell: dict | None = None) -> str:
+        """Like any window, a shared singleton belongs to the workspace it is on.
+
+        Without its window there, the newest current recipe that saved it owns
+        it, and before any recipe did, its configured first owner.
+        """
+        if shell is not None and (location := self._singleton_location(self._singleton_windows(app, shell), shell)):
+            return location
+        return self._saved_singleton_owner(app)
+
+    def _singleton_holders(self, shell: dict) -> set[str]:
+        """Workspaces that hold a shared singleton's window now."""
+        try:
+            return {self._singleton_location(self._singleton_windows(app, shell), shell)
+                    for app in self.config.singleton_owners} - {None}
+        except (OSError, ValueError, RuntimeError):
+            return set()  # Each workspace's own check reports the inventory.
+
+    def _owned_recipe(self, workspace: Workspace, snapshot: dict, shell: dict | None = None) -> dict:
+        """The recipe without the shared singletons that another workspace owns now."""
+        apps = snapshot.get("social_apps") or {}
+        foreign = [app for app in self.config.singleton_owners
+                   if apps.get(app, {}).get("windows") and self._singleton_owner(app, shell) != workspace.id]
+        if not foreign:
+            return snapshot
+        return {**snapshot, "social_apps": {**apps, **{app: {"running": False, "mode": "stopped", "windows": []}
+                                                        for app in foreign}}}
+
+    def _missing(self, workspace: Workspace, state: dict, previous: dict, new: dict, shell: dict) -> int:
+        """Saved windows now absent. A singleton that another workspace has saved since only moved."""
+        owned = self._owned_recipe(workspace, previous)
+        witnesses = state.get("checkpoint_windows")
+        if owned is not previous and isinstance(witnesses, dict):
+            kept = {str(item.get("_native_id")) for item, _, _ in _records(owned)}
+            state = {**state, "checkpoint_windows": {key: value for key, value in witnesses.items() if key in kept}}
+        return _missing_windows(owned, new, state=state, shell=shell)
 
     def _check_singleton_windows(self, workspace: Workspace, shell: dict) -> None:
         if not self.config.singleton_owners:
             return
-        from .social_apps import APP_BY_ID, matching_windows
-        native = {"windows": list(_complete_native_inventory(shell).values())}
+        from .social_apps import APP_BY_ID
         slots = {slot["name"]: slot["index"] for slot in workspace_switch._slots(shell).values()}
         local = slots.get(workspace.name)
-        for app, owner in self.config.singleton_owners.items():
+        for app in self.config.singleton_owners:
+            windows = self._singleton_windows(app, shell)
+            if not windows or self._singleton_location(windows, shell) is not None:
+                continue  # Its owner follows the window, as for any other window.
+            owner = self._saved_singleton_owner(app)
             owner_name = self.config.workspace(owner).name
             owner_slot = slots.get(owner_name)
-            for window in matching_windows(APP_BY_ID[app], native):
+            for window in windows:
                 position = window.get("workspace")
                 if position == owner_slot and owner_slot is not None and not window.get("sticky"):
                     continue
@@ -515,10 +581,8 @@ class Controller:
 
     def _verify_retained(self, workspace: Workspace, state: dict, shell: dict, slot: dict | None) -> None:
         """Verify a retained workspace without capturing, restoring or changing its priority."""
-        recipe = self.store.recipe(workspace, state)
+        self.store.recipe(workspace, state)
         self._check_singleton_windows(workspace, shell)
-        if state["desired"] != "parked":
-            self._check_singleton_recipe(workspace, recipe)
         if state["desired"] == "parked":
             self._check_external_stop_receipts(workspace, state, shell)
         if state["desired"] == "parked" and slot is not None:
@@ -696,9 +760,7 @@ class Controller:
                         observed = "partial"
                 if state["checkpoint"]:
                     try:
-                        recipe = self.store.recipe(workspace, state)
-                        if state["desired"] != "parked":
-                            self._check_singleton_recipe(workspace, recipe)
+                        recipe = self._owned_recipe(workspace, self.store.recipe(workspace, state), shell)
                         if (state["phase"] == "idle" and state["desired"] != "parked"
                                 and len(_records(recipe)) != managed_count):
                             detail.append("live windows differ from the saved checkpoint")
@@ -922,7 +984,10 @@ class Controller:
                 raise StateError(reason)
         else:
             _check_effects()
-        for identifier, state in states.items():
+        # A workspace that now holds a shared singleton saves it first, so the
+        # workspace it left can drop it in the same pass.
+        holders = self._singleton_holders(current)
+        for identifier, state in sorted(states.items(), key=lambda row: row[0] not in holders):
             workspace = self.config.workspace(identifier)
             if workspace.name in foreign_fences:
                 results[identifier] = {"state": "skipped", "detail": foreign_fences[workspace.name]}
@@ -943,11 +1008,10 @@ class Controller:
                 unmanaged = _unmanaged(workspace, current)
                 _check_captured_inventory(recipe, workspace, current, unmanaged)
                 self._check_singleton_windows(workspace, current)
-                self._check_singleton_recipe(workspace, recipe)
                 recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
                 if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
-                    if missing := _missing_windows(previous, recipe, state=state, shell=current):
+                    if missing := self._missing(workspace, state, previous, recipe, current):
                         if not accept_closed:
                             raise StateError(
                                 f"{missing} saved window(s) are missing; last-good recipe retained. If closed on "
@@ -1166,9 +1230,8 @@ class Controller:
             self._check_parking_opening(workspace, state, shell)
             if snapshot is not None:
                 _check_captured_inventory(snapshot, workspace, shell)
-                self._check_singleton_recipe(workspace, snapshot)
-            if snapshot is not None and state["checkpoint"] and _missing_windows(
-                    self.store.recipe(workspace, state), snapshot, state=state, shell=shell):
+            if snapshot is not None and state["checkpoint"] and self._missing(
+                    workspace, state, self.store.recipe(workspace, state), snapshot, shell):
                 if not (accept_live_departure and _same_observation(state, shell)
                         and state.get("checkpoint_observation") == _observed(shell)
                         and entry["epoch"] == shell["enable_epoch"] and entry["boot_id"] == _current_boot_id()):
@@ -1281,9 +1344,11 @@ class Controller:
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         current_boot = _current_boot_id()
         snapshot = self.store.recipe(workspace, state)
-        self._check_singleton_recipe(workspace, snapshot)
         if self.config.singleton_owners:
-            self._check_singleton_windows(workspace, desktop.capture_shell())
+            shell = desktop.capture_shell()
+            self._check_singleton_windows(workspace, shell)
+            # A shared singleton that another workspace owns now is not reopened here.
+            snapshot = self._owned_recipe(workspace, snapshot, shell)
         if state["phase"] == "parking" and (state.get("transition") or {}).get("forced"):
             self._report_phase("recovering")
             transition = state["transition"]
@@ -1483,12 +1548,10 @@ class Controller:
                 and _same_observation(state, shell)
                 and ((state["phase"] == "idle" and state["observed"] in {"active", "background"}
                       and state["desired"] != desired) or state["phase"] == "prioritizing")):
-            if self.config.singleton_owners:
-                self._check_singleton_recipe(workspace, self.store.recipe(workspace, state))
             return self._priority_transition(workspace, state, desired)
         if (slot is not None and not state.get("migration_blocked") and state["desired"] == desired == state["observed"]
                 and state["phase"] == "idle" and _same_observation(state, shell)):
-            self._check_singleton_recipe(workspace, self.store.recipe(workspace, state))
+            self.store.recipe(workspace, state)
             if state["runtime"]:
                 return self._priority_transition(workspace, state, desired)
             return state  # A repeated profile must not replay deliberately closed windows.
@@ -1516,7 +1579,7 @@ class Controller:
                 state = self.store.read(workspace)
                 if state["desired"] == "parked":
                     continue
-                snapshot = self.store.recipe(workspace, state)
+                snapshot = self._owned_recipe(workspace, self.store.recipe(workspace, state))
                 total = len(_records(snapshot))
                 app_ids |= _restored_app_ids(snapshot)
             except (OSError, ValueError, RuntimeError):
@@ -1909,7 +1972,6 @@ class Controller:
             raise StateError("compositor epoch changed during capture")
         _check_captured_inventory(result, workspace, current)
         self._check_singleton_windows(workspace, current)
-        self._check_singleton_recipe(workspace, result)
         state.update(desired="active", observed="active", observation=_observed(current),
                      migration_blocked=False, attention=[], checkpoint_attention=[], recovery_attention=[], receipts={}, transition=None,
                      checkpoint_observation=_observed(current), checkpoint_windows=_checkpoint_witnesses(result, current))
