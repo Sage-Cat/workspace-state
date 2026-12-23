@@ -53,3 +53,19 @@ class ActivityOwnerTests(TestCase):
             with self.assertRaisesRegex(StateError, "owner unresolved"):
                 lifecycle.cmd_lifecycle(Namespace(lifecycle_command="login"))
         self.assertEqual(calls, ["ready", "owner"])
+
+    def test_login_waits_only_for_an_unanswered_owner_probe(self):
+        config = Configuration({"main": Workspace("main", "Main")}, {}, {}, True, True)
+        unanswered = StateError("restoration ownership is not exclusive: "
+                                "restoration owner could not be checked: /usr/bin/gnome-extensions")
+        for replies, expected in (([unanswered, unanswered, StateError("owner unresolved")], 3),
+                                  ([unanswered] * 100, lifecycle.OWNER_PROBE_SECONDS)):
+            with self.subTest(expected=expected):
+                owner, clock = Mock(side_effect=replies), iter(range(100))  # One second per probe.
+                with patch.object(lifecycle.state_store, "load_config", return_value=config), \
+                        patch.object(lifecycle, "Store"), patch("workspace_state.cli._wait_for_shell"), \
+                        patch.object(lifecycle, "_require_owner", owner), \
+                        patch.object(lifecycle, "time", Mock(monotonic=lambda: next(clock), sleep=Mock())):
+                    with self.assertRaises(StateError):
+                        lifecycle.cmd_lifecycle(Namespace(lifecycle_command="login"))
+                self.assertEqual(owner.call_count, expected)

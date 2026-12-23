@@ -1730,6 +1730,17 @@ class LifecycleSessionTests(unittest.TestCase):
         self.restore(recipes["Alpha"])
         self.assertEqual(self.receipts["window-1"]["state"], "verified")
 
+    def test_idle_ordinary_kitty_window_is_unmanaged(self):
+        self.window(11)
+        self.window(12, app="kitty")
+        with patch.object(session.lifecycle_kitty, "ordinary_terminals",
+                          side_effect=lambda shell, windows: frozenset(wid for wid in windows if wid == 12)):
+            recipes, errors = session.capture_workspaces(["Alpha"])
+            self.assertEqual((errors, switch._native_ids(recipes["Alpha"])), ({}, [11]))
+            self.assertEqual(session.unmanaged_window_ids(self.state, "Alpha", ()), frozenset({12}))
+            self.restore(recipes["Alpha"])
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+
     def test_verified_first_item_survives_failure_and_retry_of_second(self):
         snapshot = recipe((11, 0, "file:///example/11"), (12, 0, "file:///example/12"))
 

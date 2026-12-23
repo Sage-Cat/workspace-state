@@ -75,6 +75,24 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result["windows"], [item()])
         self.scope.assert_called_once_with(102, DECK, self.proc)
 
+    def test_idle_shell_window_is_an_ordinary_terminal_but_a_busy_one_is_not(self):
+        self.children[200] = [201, 203]
+        self.identities[200] = _ProcessIdentity(1, 200, 200, 200, 0, -1, "/dev/null")
+        self.identities[201] = _ProcessIdentity(200, 201, 201, 201, 3, 201, "/dev/pts/3")
+        self.identities[203] = _ProcessIdentity(200, 203, 200, 200, 0, -1, "pipe")
+        self.images.update({200: KITTY, 201: Path("/usr/bin/zsh"), 203: KITTY.with_name("kitten")})
+        terminal = window(2, pid=200)
+        state = desktop(terminal)
+        record, errors = kitty.capture(state, {2: terminal}, proc_root=self.proc)
+        self.assertEqual((record["windows"], errors), ([], {}))
+        self.assertEqual(kitty.ordinary_terminals(state, {2: terminal}, proc_root=self.proc), frozenset({2}))
+        self.children[201] = [202]  # The shell runs a program, perhaps a dashboard through tmux.
+        self.identities[202] = _ProcessIdentity(201, 202, 202, 201, 3, 202, "/dev/pts/3")
+        self.images[202] = Path("/usr/bin/tmux")
+        record, errors = kitty.capture(state, {2: terminal}, proc_root=self.proc)
+        self.assertEqual((record["windows"], list(errors)), ([], [2]))
+        self.assertEqual(kitty.ordinary_terminals(state, {2: terminal}, proc_root=self.proc), frozenset())
+
     def test_shared_pid_or_unknown_pane_is_not_captured(self):
         first, second = window(), window(2, pid=100, space=1)
         first["geometry_relative"] = second["geometry_relative"] = FRAME
