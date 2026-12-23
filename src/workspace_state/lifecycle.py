@@ -240,6 +240,14 @@ def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict,
         raise StateError("Workspace windows changed after capture; previous checkpoint retained")
 
 
+def _settled_opening(state: dict) -> bool:
+    """An opening of this boot that stopped partial, with no launch still in flight."""
+    return (state["phase"] == "opening" and not state["runtime"]
+            and all(receipt.get("state") in {"verified", "failed", "not_started"}
+                    and receipt.get("boot_id") == _current_boot_id()
+                    for receipt in state["receipts"].values()))
+
+
 def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict) -> int:
     """A missing recipe is not evidence the user deliberately closed it.
 
@@ -860,7 +868,9 @@ class Controller:
                     state = self.store.read(workspace)
                 if prepare and not state["checkpoint"]:
                     raise StateError("initialize the workspace before preparing its migration checkpoint")
-                if state["desired"] == "parked" or state["phase"] != "idle" or state.get("migration_blocked"):
+                settling = accept_closed and workspace_id is not None and not prepare and _settled_opening(state)
+                if (state["desired"] == "parked" or (state["phase"] != "idle" and not settling)
+                        or state.get("migration_blocked")):
                     results[workspace.id] = {"state": "skipped", "detail": "workspace is parked, transitioning or migration-fenced"}
                     continue
                 if workspace.name in foreign_fences:
@@ -930,7 +940,9 @@ class Controller:
                             pins.append(state["checkpoint"])
                         recovery_attention = list(dict.fromkeys([*recovery_attention,
                             "Earlier migration checkpoint retained because previous windows are missing"]))
-                next_state = dict(state, observation=_observed(current), observed="partial" if stopped else state["desired"],
+                # The reviewed live inventory replaces the recipe an opening could not finish.
+                settled = {"phase": "idle", "transition": None, "receipts": {}} if state["phase"] == "opening" else {}
+                next_state = dict(state, **settled, observation=_observed(current), observed="partial" if stopped else state["desired"],
                                   attention=[*(f"managed application {name} stopped; explicit reconciliation is needed"
                                                for name in stopped), *_not_saved(current, unmanaged)],
                                   checkpoint_attention=recovery_attention, recovery_attention=recovery_attention,
