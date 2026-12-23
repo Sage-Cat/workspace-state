@@ -203,15 +203,41 @@ class FinalSaveTests(unittest.TestCase):
         self.assertEqual(len(self.spawned), 1)
         self.assertTrue(any("rc=3" in line for line in self.lines()))
 
-    def test_end_session_without_prepare_starts_the_save(self):
+    def test_query_end_session_answers_at_once_and_saves_while_applications_remain(self):
         self.client.handle_signal("QueryEndSession")
-        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.responses(), [(True, "")])
+        self.assertEqual(len(self.spawned), 1)
+        self.assertIn("wsctl: final save started; trigger=query-end-session; budget=20.0s", self.lines())
+        self.client.handle_prepare_for_shutdown(True)
         self.client.handle_signal("EndSession")
         self.assertEqual(len(self.spawned), 1)
-        self.assertIn("wsctl: final save started; trigger=end-session; budget=20.0s", self.lines())
         self.assertEqual(self.responses(), [(True, "")])
         self.finish(0)
         self.assertEqual(self.responses(), [(True, ""), (True, "")])
+        self.assertFalse(self.inhibitor.active)
+
+    def test_end_session_after_a_save_from_the_query_answers_at_once(self):
+        self.client.handle_signal("QueryEndSession")
+        self.finish(0)
+        self.client.handle_signal("EndSession")
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.responses(), [(True, ""), (True, "")])
+
+    def test_cancelled_logout_dialog_rearms_the_agent_after_the_save_from_the_query(self):
+        self.client.handle_signal("QueryEndSession")
+        self.client.handle_signal("CancelEndSession")
+        self.finish(0)
+        self.assertTrue(self.inhibitor.active)
+        self.client.handle_signal("QueryEndSession")
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_end_session_without_query_or_prepare_starts_the_save(self):
+        self.client.handle_signal("EndSession")
+        self.assertEqual(len(self.spawned), 1)
+        self.assertIn("wsctl: final save started; trigger=end-session; budget=20.0s", self.lines())
+        self.assertEqual(self.responses(), [])
+        self.finish(0)
+        self.assertEqual(self.responses(), [(True, "")])
         self.client.handle_prepare_for_shutdown(True)
         self.assertEqual(len(self.spawned), 1)
 

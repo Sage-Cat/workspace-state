@@ -35,7 +35,7 @@ import run_vm_scale as f
 ROOT = f.ROOT / 'poweroff'
 AGENT_UNIT = 'wsctl-gnome-session.service'
 # Journal lines written by the session agent (stdout of AGENT_UNIT).
-FINAL_STARTED = re.compile(r'^wsctl: final save started; trigger=(prepare-for-shutdown|end-session); '
+FINAL_STARTED = re.compile(r'^wsctl: final save started; trigger=(query-end-session|prepare-for-shutdown|end-session); '
                            r'budget=(\d+(?:\.\d+)?)s')
 FINAL_FINISHED = re.compile(r'^wsctl: final save finished; rc=(-?\d+); elapsed=(\d+(?:\.\d+)?)s')
 FINAL_DEADLINE = re.compile(r'^wsctl: final save stopped at deadline; elapsed=(\d+(?:\.\d+)?)s')

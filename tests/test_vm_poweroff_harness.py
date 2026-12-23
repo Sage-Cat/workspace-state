@@ -749,6 +749,17 @@ class FinalSaveEvidenceTests(unittest.TestCase):
                              gnome=self.agent('wsctl: GNOME EndSession', 9.9))
         self.assertTrue(self.judge(records, method='gnome-menu')['verified'])
 
+    def test_query_end_session_trigger_is_accepted_for_the_gnome_menu(self):
+        records = self.clean(query=self.agent('wsctl: GNOME QueryEndSession', 9.9),
+                             start=self.agent('wsctl: final save started; trigger=query-end-session; budget=17.0s', 10),
+                             gnome=self.agent('wsctl: GNOME EndSession', 12.0))
+        result = self.judge(records, method='gnome-menu')
+        self.assertEqual(result['failures'], [])
+        self.assertEqual(result['trigger'], 'query-end-session')
+        late = self.clean(start=self.agent('wsctl: final save started; trigger=query-end-session; budget=17.0s', 10))
+        self.assertTrue(any('prepare-for-shutdown' in failure
+                            for failure in self.judge(late, method='systemctl-poweroff')['failures']))
+
     def test_method_must_match_the_observed_trigger(self):
         self.assertIn('The GNOME menu method logged no GNOME EndSession',
                       self.judge(self.clean(), method='gnome-menu')['failures'])
