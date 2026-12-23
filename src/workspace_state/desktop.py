@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import sys
 import threading
 import time
+import uuid
 from functools import wraps
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterable, Iterator
 
 from .util import CommandError, run
 
@@ -88,6 +92,59 @@ def workspace_names(*, shell: dict[str, Any] | None = None) -> list[str]:
         return [str(item) for item in ast.literal_eval(raw)]
     except (CommandError, FileNotFoundError, SyntaxError, ValueError):
         return []
+
+
+QUIET_LEASE_SECONDS = 60
+QUIET_RENEW_SECONDS = 20
+
+
+@contextmanager
+def quiet_restore(app_ids: Iterable[str], *, label: str = "restore") -> Iterator[None]:
+    """Keep restored windows out of the user's way while the block opens them.
+
+    GNOME veils the listed applications' new windows until they are placed and
+    keeps the user's focus and workspace. This is best effort: without the
+    capability, or when a call fails, restoration proceeds as before. The lease
+    lapses by itself within a minute if this process dies.
+    """
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if address.startswith("unix:path=") and not Path(address.removeprefix("unix:path=").split(",")[0]).exists():
+        yield  # No session bus, so no Shell to ask.
+        return
+    token = f"{label}-{uuid.uuid4().hex[:12]}"
+    arguments = [argument for app_id in sorted({str(item) for item in app_ids if item})
+                 for argument in ("--app-id", app_id)]
+
+    def lease(seconds: int) -> None:
+        _winctl(["quiet", "--token", token, "--seconds", str(seconds), *arguments], timeout=5)
+
+    try:
+        # An older Shell or CLI refuses the call; restoration then proceeds as before.
+        lease(QUIET_LEASE_SECONDS)
+    except (CommandError, FileNotFoundError) as error:
+        print(f"wsctl: quiet restoration is unavailable: {error}", file=sys.stderr, flush=True)
+        yield
+        return
+    stop = threading.Event()
+
+    def renew() -> None:
+        while not stop.wait(QUIET_RENEW_SECONDS):
+            try:
+                lease(QUIET_LEASE_SECONDS)
+            except (CommandError, FileNotFoundError) as error:
+                print(f"wsctl: quiet restoration lease was not renewed: {error}", file=sys.stderr, flush=True)
+
+    renewal = threading.Thread(target=renew, name=f"quiet-{label}", daemon=True)
+    renewal.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        renewal.join(timeout=10)
+        try:
+            lease(0)
+        except (CommandError, FileNotFoundError) as error:
+            print(f"wsctl: quiet restoration lease will lapse by itself: {error}", file=sys.stderr, flush=True)
 
 
 def capture_shell(*, timeout: float | None = None) -> dict[str, Any]:

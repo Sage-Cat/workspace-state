@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from collections import Counter
 from functools import partial
 from pathlib import Path
@@ -208,6 +208,26 @@ def _legacy_checkpoint_drift(state: dict, shell: dict) -> bool:
 
 def _records(snapshot: dict) -> list:
     return list(workspace_switch._window_recipes(snapshot))
+
+
+def _restored_app_ids(snapshot: dict) -> set[str]:
+    """Application IDs whose new windows a restore of this snapshot opens."""
+    from . import file_manager, lifecycle_kitty, social_apps, vscode
+    providers = {"kitty-dashboard": lifecycle_kitty.ALIASES, "nemo": file_manager.ALIASES,
+                 "vscode": vscode.ALIASES, "terminal": {"alacritty"}}
+    ids: set[str] = set()
+    try:
+        apps = {app.id: app for app in social_apps.configured_apps()}
+        for item, key, _ in _records(snapshot):
+            if key[0] == "chrome":
+                ids.add(str(item.get("app_id") or "google-chrome"))
+            elif key[0] == "desktop app" and key[1] in apps:
+                ids.update((*apps[key[1]].aliases, *apps[key[1]].desktop_ids))
+            else:
+                ids.update(providers.get(key[0], ()))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        pass  # Staged placements are still veiled; only new windows stay visible.
+    return ids
 
 
 def _checkpoint_witnesses(snapshot: dict, shell: dict) -> dict:
@@ -1332,15 +1352,17 @@ class Controller:
                     lifecycle_slots.insert(shell, workspace.name,
                                            [item.name for item in self.config.workspaces.values()])
             restore_progress("restoring-applications")
-            self._session().restore_workspace(workspace.name, snapshot, previous["token"],
-                                              originals=previous.get("originals"), epoch=previous.get("epoch"),
-                                              original_boot_id=previous.get("boot_id"),
-                                              receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
-                                              before_effect=before, record=record,
-                                              **({"progress": restore_progress} if self._profile_plan is not None else {}),
-                                              **({"blocked": self._login[1], "abort_check": self._login[2]}
-                                                 if self._login is not None else {}),
-                                              **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
+            quiet = desktop.quiet_restore(_restored_app_ids(snapshot), label=workspace.id) if self._login is None else nullcontext()
+            with quiet:
+                self._session().restore_workspace(workspace.name, snapshot, previous["token"],
+                                                  originals=previous.get("originals"), epoch=previous.get("epoch"),
+                                                  original_boot_id=previous.get("boot_id"),
+                                                  receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
+                                                  before_effect=before, record=record,
+                                                  **({"progress": restore_progress} if self._profile_plan is not None else {}),
+                                                  **({"blocked": self._login[1], "abort_check": self._login[2]}
+                                                     if self._login is not None else {}),
+                                                  **({"external_app_ids": workspace.external_app_ids} if workspace.external_app_ids else {}))
             # Only explicitly opted-in stateless applications previously launched
             # by the manager can be recreated. No saved arbitrary command replay.
             for app, receipt in self._runtime_rows(workspace, state):
@@ -1487,13 +1509,16 @@ class Controller:
                     return False  # the normal loop will report the invalid state
             workspaces.sort(key=parked)
         stages = []
+        app_ids: set[str] = set()
         for workspace in workspaces:
             total = 0
             try:
                 state = self.store.read(workspace)
                 if state["desired"] == "parked":
                     continue
-                total = len(_records(self.store.recipe(workspace, state)))
+                snapshot = self.store.recipe(workspace, state)
+                total = len(_records(snapshot))
+                app_ids |= _restored_app_ids(snapshot)
             except (OSError, ValueError, RuntimeError):
                 pass  # The restore loop reports the invalid state.
             stages.append((workspace.id, workspace.name, total))
@@ -1507,11 +1532,14 @@ class Controller:
         self._login = report, {}, abort_check
         hint = None
         try:
-            abort_check()
-            for workspace in self._login_concurrently(workspaces, outcomes):
+            # One lease spans every workspace, so windows opened for a later
+            # workspace stay out of sight between the workspace restores.
+            with desktop.quiet_restore(app_ids, label="login"):
                 abort_check()
-                self._login_workspace(workspace, outcomes)
-            hint = self._retry_failed(workspaces, outcomes)
+                for workspace in self._login_concurrently(workspaces, outcomes):
+                    abort_check()
+                    self._login_workspace(workspace, outcomes)
+                hint = self._retry_failed(workspaces, outcomes)
         except RestoreAbort:
             pass  # Unfinished workspaces are reported as stopped, not failed.
         finally:
