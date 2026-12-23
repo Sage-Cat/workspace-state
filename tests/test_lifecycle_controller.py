@@ -352,6 +352,33 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(outcomes["beta"]["state"], "verified")
         self.assertEqual(self.session.restore_workspace.call_args.args[0], "Beta")
 
+    @staticmethod
+    def _quiet_leases(leases):
+        @contextlib.contextmanager
+        def lease(app_ids, *, label):
+            leases.append(label)
+            yield
+        return lease
+
+    def test_login_holds_one_quiet_lease_across_every_workspace(self):
+        beta = self.store.read(self.beta)
+        beta["observation"]["boot_id"] = "old-boot"
+        self.store.write(self.beta, beta)
+        leases = []
+        with patch.object(lifecycle.desktop, "quiet_restore", self._quiet_leases(leases)):
+            outcomes = self.controller.login()
+        self.assertEqual(outcomes["beta"]["state"], "verified")
+        self.session.restore_workspace.assert_called()
+        self.assertEqual(leases, ["login"])
+
+    def test_opening_a_workspace_holds_its_own_quiet_lease(self):
+        self.controller.set("alpha", "parked")
+        leases = []
+        with patch.object(lifecycle.desktop, "quiet_restore", self._quiet_leases(leases)):
+            self.controller.set("alpha", "active")
+        self.session.restore_workspace.assert_called()
+        self.assertEqual(leases, ["alpha"])
+
     def test_profile_continues_independently_after_park_failure(self):
         self.session.prepare_park.side_effect = StateError("dirty document")
         before = self.store.read(self.beta)
