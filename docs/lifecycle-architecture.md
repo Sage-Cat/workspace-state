@@ -44,8 +44,10 @@ Shutdown is not an operation and has no owner, receipt, HUD mode or rollback.
 Nothing in wsctl cancels or blocks a power-off. The floor is the periodic
 checkpoint (`wsctl-checkpoint.timer`, at most five minutes old). On top of it the
 session agent (the coordinator) holds one logind `delay` inhibitor and, on
-`PrepareForShutdown(true)` or GNOME `EndSession`, runs one bounded
-`wsctl save --auto --final` in its own process group. The budget is
+GNOME `QueryEndSession`, `PrepareForShutdown(true)` or GNOME `EndSession`,
+whichever comes first, runs one bounded `wsctl save --auto --final` in its own
+process group. `QueryEndSession` comes before GNOME's logout or power-off
+dialog, while applications are still open. The budget is
 `min(20 s, InhibitDelayMaxSec - 3 s)`, at least 1 s; at the deadline the group
 gets `SIGTERM`, a second later `SIGKILL`. `EndSession` is answered after the save
 ended or timed out, always with `True`; `QueryEndSession` is answered at once;

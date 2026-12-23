@@ -107,11 +107,13 @@ delay window, and a plain `sudo shutdown now` is treated like the menu.
 
 - The floor is the periodic checkpoint (`wsctl-checkpoint.timer`, at most five
   minutes old).
-- On logind `PrepareForShutdown(true)` or GNOME `EndSession`, whichever comes
-  first, the coordinator starts one bounded `wsctl save --auto --final` in its
-  own process group. GNOME's `QueryEndSession` is answered at once, and
-  `EndSession` is answered after the save ended or timed out, always with
-  `True`. `CancelEndSession` and `PrepareForShutdown(false)` re-arm the agent
+- On GNOME `QueryEndSession`, logind `PrepareForShutdown(true)` or GNOME
+  `EndSession`, whichever comes first, the coordinator starts one bounded
+  `wsctl save --auto --final` in its own process group. GNOME sends
+  `QueryEndSession` before its logout or power-off dialog, while applications
+  are still open. It is answered at once, and `EndSession` is answered after
+  the save ended or timed out, always with `True`. `CancelEndSession` and
+  `PrepareForShutdown(false)` re-arm the agent
   and take the inhibitor again and remove the session-ending marker. `Stop` and
   `SIGTERM` defer the agent's exit until a running final save ends.
 - The agent's first end signal writes `$XDG_RUNTIME_DIR/workspace-state/session-ending.json`
@@ -134,7 +136,7 @@ delay window, and a plain `sudo shutdown now` is treated like the menu.
   that is missing from this capture stays pending until the next login, because
   applications close while the final save runs.
 - The session agent writes these lines to its journal (`wsctl-gnome-session.service`):
-  `wsctl: final save started; trigger=<prepare-for-shutdown|end-session>; budget=<N.N>s`,
+  `wsctl: final save started; trigger=<query-end-session|prepare-for-shutdown|end-session>; budget=<N.N>s`,
   `wsctl: final save finished; rc=<n>; elapsed=<N.N>s`,
   `wsctl: final save stopped at deadline; elapsed=<N.N>s`,
   `wsctl: logind delay lock released` and `wsctl: GNOME <signal>`.

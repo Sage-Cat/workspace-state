@@ -329,15 +329,17 @@ reached their patched global sleep.
   never blocks or cancels a power-off, so the menu, `systemctl poweroff`,
   `sudo shutdown now` and a logout all keep at least the last checkpoint.
 - **The first end signal starts the final save.** Whichever comes first,
-  `PrepareForShutdown(true)` or GNOME `EndSession`, starts it once per
-  shutdown attempt. `QueryEndSession` is answered at once, so the agent never
-  delays the logout dialog. `EndSession` is answered after the save, and
+  GNOME `QueryEndSession`, `PrepareForShutdown(true)` or GNOME `EndSession`,
+  starts it once per shutdown attempt. `QueryEndSession` comes before the
+  logout dialog, while applications are still open. It is answered at once, so
+  the agent never delays the dialog. `EndSession` is answered after the save, and
   always with `True`. A cancelled shutdown re-arms the agent and takes the lock
   again.
 - **The final save never removes an item.** VS Code and other Electron
-  applications hold their own delay lock and quit on the same signal, and
-  GNOME session clients quit on `EndSession`, so applications close while the
-  save captures. Whatever is missing from that capture stays pending in its
+  applications hold their own delay lock and quit on `PrepareForShutdown`, and
+  GNOME session clients quit on `EndSession`, so without the dialog
+  applications close while the save captures. Whatever is missing from that
+  capture stays pending in its
   category. The cost: an item closed after the last checkpoint returns at the
   next login, where `wsctl forget` removes it.
 - **The final save always publishes while the session is active,** even an

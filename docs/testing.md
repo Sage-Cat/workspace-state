@@ -407,8 +407,9 @@ scale run. This harness does not power off or reboot the host.
 
 Shutdown is a bounded best-effort save, not a transaction. The session agent
 (`wsctl-gnome-session.service`) holds a logind delay lock and never cancels a
-shutdown. On `PrepareForShutdown(true)` (GNOME menu, `systemctl poweroff`,
-`sudo shutdown now`) or GNOME `EndSession` it runs one `wsctl save --auto --final`
+shutdown. On GNOME `QueryEndSession` (the menu's dialog), `PrepareForShutdown(true)`
+(`systemctl poweroff`, `sudo shutdown now`) or GNOME `EndSession`, whichever comes
+first, it runs one `wsctl save --auto --final`
 within `min(20 s, InhibitDelayMaxSec - 3 s)`, at least one second, kills the
 process group at the deadline, and then releases the lock. A forced power-off
 runs nothing; the next login restores from the last periodic snapshot, written
@@ -508,7 +509,7 @@ powered off, cold booted and verified separately:
 
 | Cycle | `--method` | How the guest is powered off | Expected |
 | --- | --- | --- | --- |
-| 1 | `gnome-menu` | GNOME menu Power Off, or its equivalent through gnome-session (`gnome-session-quit --power-off --no-prompt`) | A `wsctl: GNOME EndSession` line and one final save |
+| 1 | `gnome-menu` | GNOME menu Power Off, or its equivalent through gnome-session (`gnome-session-quit --power-off --no-prompt`) | A `wsctl: GNOME EndSession` line and one final save, normally `trigger=query-end-session` |
 | 2 | `systemctl-poweroff` | Unprivileged `systemctl poweroff` | One final save, `trigger=prepare-for-shutdown` |
 | 3 | `sudo-shutdown` | `sudo shutdown now` | One final save, `trigger=prepare-for-shutdown` |
 | 4 | `abrupt` | `systemctl poweroff --force`, or host QMP `quit`. Wait more than five minutes after preparation so a periodic checkpoint runs | No final save; restore from the last periodic or manual snapshot |
