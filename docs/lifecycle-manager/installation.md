@@ -23,7 +23,7 @@ route.
 | Previous wsctl | Disable the old GNOME restore, checkpoint timer, login finalizer, tmux shutdown and any separately configured shutdown-save service. Preserve legacy snapshots and archives. |
 | Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. Scoped cold launches use the companion and a no-startup-window launch. |
 | VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` for a verified scoped cold launch. Preserve native Hot Exit data. Save unsaved work before parking. |
-| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Parking attempts native closure; verified exclusive scopes can escalate if necessary. Uncapturable windows retain the previous recovery recipe. |
+| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Parking attempts native closure; verified exclusive scopes can escalate if necessary. Uncapturable windows retain the previous recovery recipe. A Kitty window that runs only idle shells, such as one reopened from a logout snapshot, is an ordinary terminal: it is never saved, restored or closed and blocks no dashboard. |
 | tmux | Disable automatic Resurrect/Continuum restore and save hooks that own the same structure. Preserve their snapshots and existing server/panes. One provider owns structural restoration, with arbitrary command replay disabled. |
 | Agent Deck | Retain the registry and conversation identities. Existing native conversations can be resumed manually by exact identity, without startup replay or a new agent turn. |
 | Other launchers | Disable any application or desktop autostart that would recreate parked windows. Services and applications outside lifecycle ownership remain independent. |
@@ -35,7 +35,9 @@ settings and companion. Credentials, native application backups and profile
 data stay in their original locations.
 
 The controller checks specifically known competing wsctl and Kitty units and
-AWSM routes before making lifecycle changes. This check cannot discover every
+AWSM routes before making lifecycle changes. At login it waits up to 20 seconds
+for a check that the Shell cannot answer yet, such as its extension list; a
+competing owner still refuses at once. This check cannot discover every
 third-party autostart, custom launcher or forced application policy. Inspect
 user and system XDG autostart directories and local shell/tmux configuration,
 including profile-specific startup scripts. Activate only after the full
