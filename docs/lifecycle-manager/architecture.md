@@ -103,6 +103,17 @@ seconds while another workspace's window may pass through; after an effect it
 only re-observes and never relaunches, and such an observation failure blocks
 no provider.
 
+Restoration holds a gnome-winctl quiet-restore lease, so it does not disturb
+the user. Login holds one lease for every workspace it restores. Opening a
+workspace outside login holds its own lease. The lease names the
+applications the recipes open: Chrome, Kitty, Nemo, VS Code or VSCodium,
+Alacritty and the configured desktop apps. GNOME veils their new windows and
+staged windows until placement settles. Restored windows cannot take focus or
+switch the user's workspace. A background thread renews the lease every 20
+seconds, and the lease ends when the restore finishes. If wsctl dies, the
+lease lapses within a minute. Restoration proceeds as before when the Shell
+lacks the capability or refuses the lease.
+
 A failed item does not stop the others. A
 failed launch, or a Chrome refusal while that profile's companion is not
 connected, blocks further launches of its provider group (one Chrome profile,
