@@ -112,8 +112,9 @@ def _classified(shell: dict, name: str, external_app_ids: tuple[str, ...],
         raise CommandError("External application identity overlaps a managed recovery provider")
     known, unknown, problems = switch._classify(cli, shell, slot, lifecycle=True,
                                                 excluded_windows=frozenset(external) | hidden)
+    ordinary = lifecycle_kitty.ordinary_terminals(shell, known)
     for wid, window in known.items():
-        if not switch._known_identity(cli, apps, window, lifecycle=True):
+        if wid in ordinary or not switch._known_identity(cli, apps, window, lifecycle=True):
             unknown[wid] = window
     return slot, known, unknown, problems
 

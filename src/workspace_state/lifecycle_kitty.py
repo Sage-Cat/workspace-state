@@ -278,6 +278,46 @@ def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/p
         time.sleep(RETRY_SECONDS)
 
 
+SHELLS = ("bash", "zsh", "fish", "sh", "dash")
+
+
+def _idle_terminal(shell: dict, window: dict, kitty: Path, children: dict[int, list[int]], proc_root: Path) -> bool:
+    """Only idle shells run in this native Kitty window: an ordinary terminal.
+
+    A busy pane could show a dashboard through tmux, so it stays unidentified.
+    """
+    pid = window.get("pid")
+    if (type(pid) is not int or window.get("client_type") != "wayland" or window.get("sticky") is not False
+            or not isinstance(shell.get("other_windows"), list)
+            or sum(row.get("pid") == pid for row in [*shell["windows"], *shell["other_windows"]]) != 1
+            or not _same_image(pid, kitty, proc_root)):
+        return False
+    own, _ = _owned_descendants(shell, pid, kitty, children, proc_root)
+    shells = 0
+    for child in own:
+        identity = _process_identity(child, proc_root)
+        if identity is None or identity.parent != pid or children.get(child):
+            return False
+        if any(_same_image(child, Path("/usr/bin") / name, proc_root) for name in SHELLS):
+            shells += 1
+        elif not (identity.tty_number == 0 and _same_image(child, kitty.with_name("kitten"), proc_root)):
+            return False  # Kitty's own helpers have no terminal.
+    return shells > 0
+
+
+def ordinary_terminals(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> frozenset[int]:
+    """Kitty windows that are ordinary idle terminals: never saved, restored or closed."""
+    targets = [window for window in windows.values() if matches(window)]
+    if not targets:
+        return frozenset()
+    try:
+        kitty = _binaries(_configuration())[0]
+        children = _children_map(proc_root)
+    except (OSError, RuntimeError, ValueError):
+        return frozenset()  # They stay unidentified, as before.
+    return frozenset(window["id"] for window in targets if _idle_terminal(shell, window, kitty, children, proc_root))
+
+
 def _capture_once(shell: dict, windows: dict[int, dict], proc_root: Path) -> tuple[dict, dict[int, str]]:
     targets = [window for window in windows.values() if matches(window)]
     record = {"provider": "kitty-dashboard", "version": 1, "windows": []}
@@ -291,6 +331,8 @@ def _capture_once(shell: dict, windows: dict[int, dict], proc_root: Path) -> tup
         return record, {window["id"]: str(error) for window in targets}
     observed = []
     for window in targets:
+        if _idle_terminal(shell, window, binaries[0], children, proc_root):
+            continue  # An ordinary terminal is neither a dashboard nor ambiguous.
         try:
             item, identities, boundaries = _observe_window(shell, window, binaries, children, proc_root)
             validate({**record, "windows": [item]})
