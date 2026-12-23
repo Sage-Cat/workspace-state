@@ -756,12 +756,32 @@ def _redirect_match(saved: dict, key: tuple, live: dict, observed_key: tuple, pr
 
 
 def _candidate(saved: dict, key: tuple, items: list, claimed: set[int], preferred: int | None,
-               redirect_proof: tuple | None = None) -> list:
+               redirect_proof: tuple | None = None, *, edited: bool = False) -> list:
     return [item for item, observed_key, _ in items
             if item["_native_id"] not in claimed and (preferred is None or item["_native_id"] == preferred)
             and (_matches(saved, key, item, observed_key)
+                 or (edited and observed_key[0] == key[0])
                  or (preferred is not None and redirect_proof is not None
                      and _redirect_match(saved, key, item, observed_key, redirect_proof)))]
+
+
+def _edited_windows(targets: list, receipts: dict, shell: dict, slot: dict) -> dict[int, str]:
+    """Windows this restoration verified in this compositor epoch, by provider.
+
+    Native identity proves such a window is still its saved item after the
+    user edits it, so its changed content is neither foreign nor ambiguous.
+    """
+    result = {}
+    for saved, key, _ in targets:
+        receipt = receipts.get(saved["_lifecycle_id"], {})
+        if receipt.get("action") == "restore" and receipt.get("state") == "verified":
+            try:
+                window = _native_receipt_window(receipt, shell, slot)
+            except CommandError:
+                continue  # A changed identity is refused where its own item is restored.
+            if window is not None:
+                result[window] = key[0]
+    return result
 
 
 def _redirect_receipt(item: dict, receipt: dict) -> tuple | None:
@@ -941,6 +961,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     targets.sort(key=lambda target: target[1][0] == "chrome")  # The slowest and most fragile provider goes last.
     claimed: set[int] = set()
     assignments = {}
+    edited_items: set[str] = set()
     redirect_proofs = {}
     trusted_sessions = {name: [identity] for name, identity in (trusted_tmux or {}).items()
                         if identity.get("boot_id") == operations.boot_id()}
@@ -974,6 +995,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         original = originals.get(str(item["_native_id"]))
         close_proof = _original_close(receipt, epoch, original_boot_id) if original is not None else {}
         preferred = _native_receipt_window(receipt, shell, slot) if receipt.get("action") == "restore" else None
+        edited = preferred is not None and receipt.get("state") == "verified"
         redirect_proof = (_redirect_receipt(item, receipt)
                           if key[0] == "chrome" and preferred is not None and receipt.get("state") == "verified" else None)
         if preferred is None and epoch == shell["enable_epoch"] and original is not None:
@@ -995,7 +1017,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 and not _other_boot(receipt.get("boot_id"))):
             provider = "VS Code" if key[0] == "vscode" else "Chrome"
             raise CommandError(f"Previous {provider} restore attempt is unresolved in an unverified compositor session")
-        matches = [] if editor_resume else _candidate(item, key, items, claimed, preferred, redirect_proof)
+        matches = [] if editor_resume else _candidate(item, key, items, claimed, preferred, redirect_proof,
+                                                      edited=edited)
         chrome_resume_id = None
         claim = f"{token}:{key[1]}:{item.get('id')}" if chrome_resume else None
         if chrome_resume and len(matches) == 1:
@@ -1053,6 +1076,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
             if group in blocked:
                 raise CommandError(f"Not started after an earlier refusal: {blocked[group]}")
             # Do not mutate a workspace that contains unaccounted windows.
+            edited_windows = _edited_windows(targets, receipts, shell, slot)
             owned_editor = None
             marker = None
             previous_handoff = None
@@ -1068,6 +1092,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                    and not (editor_resume and observed_key[:2] == key[:2]
                             and (owned_editor == (row["_native_id"], row.get("_vscode_instance"))
                                  or row.get("_vscode_resume_marker") == marker))
+                   and edited_windows.get(row["_native_id"]) != observed_key[0]
                    for row, observed_key, _ in items
                    if row["_native_id"] not in claimed and not _bootstrap_row(row, observed_key)):
                 raise _Unsettled("Workspace contains a window not accounted for by its recipe")
@@ -1181,6 +1206,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         claimed.add(wid)
         witness = _window_witness(_by_id(shell, wid))
         assignments[item_id] = witness
+        if edited:
+            edited_items.add(item_id)
         if redirect_proof is not None:
             redirect_proofs[item_id] = redirect_proof
         verified = _receipt("restore", "verified", shell["enable_epoch"], witness=witness, **close_proof)
@@ -1278,7 +1305,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         time.sleep(SETTLE_PAUSE)
     for item, key, target in _targets(snapshot, name, shell):
         witness = assignments[item["_lifecycle_id"]]
-        matches = _candidate(item, key, items, set(), witness["id"], redirect_proofs.get(item["_lifecycle_id"]))
+        matches = _candidate(item, key, items, set(), witness["id"], redirect_proofs.get(item["_lifecycle_id"]),
+                             edited=item["_lifecycle_id"] in edited_items)
         if len(matches) != 1:
             raise CommandError("A previously verified window no longer matches its recipe")
         current = matches[0]
