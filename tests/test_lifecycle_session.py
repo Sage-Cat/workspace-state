@@ -287,6 +287,61 @@ class LifecycleSessionTests(unittest.TestCase):
                          ["file:///example/reviewed"])
         self.close.assert_not_called()
 
+    def test_explicit_accept_closed_checkpoint_settles_a_partial_opening(self):
+        from workspace_state import lifecycle, lifecycle_store
+
+        self.window(11)
+        alpha = lifecycle_store.Workspace("alpha", "Alpha")
+        config = lifecycle_store.Configuration({"alpha": alpha}, {}, {}, enabled=True)
+        store = lifecycle_store.Store(Path(self.enterContext(TemporaryDirectory())) / "lifecycle")
+        controller = lifecycle.Controller(config, store)
+        self.enterContext(patch.object(lifecycle, "_ending", return_value=None))
+        self.enterContext(patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"))
+        self.enterContext(patch.object(lifecycle_store, "load_config", return_value=config))
+        controller.checkpoint(initialize=True)
+        self.content[11] = "file:///example/reviewed"
+
+        def opening(state):
+            current = store.read(alpha)
+            store.write(alpha, dict(current, phase="opening", observed="partial", transition={"token": "fixture"},
+                                    receipts={"window-1": {"action": "restore", "state": state,
+                                                           "boot_id": "fixture-boot", "epoch": "current"}}))
+
+        for state, kwargs in (("failed", {}), ("failed", {"accept_closed": True}),
+                              ("requested", {"accept_closed": True, "workspace_id": "alpha"})):
+            with self.subTest(state=state, **kwargs):
+                opening(state)
+                self.assertEqual(controller.checkpoint(**kwargs)["alpha"]["state"], "skipped")
+                self.assertEqual(store.read(alpha)["phase"], "opening")
+        opening("failed")
+        self.assertEqual(controller.checkpoint(accept_closed=True, workspace_id="alpha")["alpha"]["state"], "verified")
+        current = store.read(alpha)
+        self.assertEqual((current["phase"], current["observed"], current["transition"], current["receipts"]),
+                         ("idle", "active", None, {}))
+        self.assertEqual(store.recipe(alpha, current)["file_manager"]["windows"][0]["locations"],
+                         ["file:///example/reviewed"])
+        self.close.assert_not_called()
+
+    def test_window_verified_this_epoch_stays_its_item_after_edits(self):
+        # The missing first item is launched while the edited second one is still unclaimed.
+        snapshot = recipe((12, 0, "file:///example/12"), (11, 0, "file:///example/11"))
+        self.window(21, uri="file:///example/edited")
+        verified = {"action": "restore", "state": "verified", "epoch": "current",
+                    "witness": {"id": 21, "pid": 2100, "workspace": 0}}
+
+        def effect(one, args):
+            self.window(22, uri="file:///example/12")
+            return {"file-manager": good_evidence(22)}
+
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaisesRegex(CommandError, "not accounted"):
+                self.restore(snapshot)
+            restore.assert_not_called()
+            self.restore(snapshot, receipts={"window-2": verified})
+            restore.assert_called_once()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+        self.assertEqual(self.receipts["window-2"]["witness"]["id"], 21)
+
     def test_close_preserves_slots_and_unrelated_window_of_same_process(self):
         self.window(11)
         self.window(22, 1, pid=1100)
