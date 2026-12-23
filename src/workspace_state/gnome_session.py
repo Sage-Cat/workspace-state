@@ -970,6 +970,9 @@ class GnomeSessionClient:
         print(f"wsctl: GNOME {signal_name}", flush=True)
         if signal_name == "QueryEndSession":
             self._respond(True)
+            # Applications quit at EndSession, so save while their windows remain.
+            # A cancelled end of the session re-arms the agent.
+            self._start_final_save("query-end-session")
         elif signal_name == "EndSession":
             # Covers a logout and any order of the GNOME and logind signals.
             self._start_final_save("end-session")
