@@ -652,6 +652,148 @@ class LifecycleControllerTests(TestCase):
         self.session.capture_workspaces.assert_not_called()
         self.session.restore_workspace.assert_not_called()
 
+    def _move_windows(self, alpha, beta):
+        """The user moved windows: each workspace now captures the ones it holds."""
+        self.desktop.return_value = shell(*(native(wid, 0) for wid, _, _ in alpha),
+                                          *(native(wid, 1) for wid, _, _ in beta))
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: recipe(*(alpha if name == self.alpha.name else beta)) for name in names}, {})
+
+    def _saved_ids(self, workspace):
+        return workspace_switch._native_ids(self.store.recipe(workspace, self.store.read(workspace)))
+
+    def test_window_moved_to_another_workspace_is_saved_there_in_one_pass(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        self._publish_window_checkpoint(self.alpha, first, second)
+        self._publish_window_checkpoint(self.beta)
+        self._move_windows([first], [(12, 1, "file:///example/12")])
+        self.assertEqual({key: value["state"] for key, value in self.controller.checkpoint().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+        self.assertEqual(self._saved_ids(self.beta), [12])
+
+    def test_window_moved_after_a_restore_is_saved_there_in_one_pass(self):
+        # A restore witnesses the new windows, whose IDs differ from the recipe's.
+        state = self.store.read(self.alpha)
+        state.update(checkpoint_observation=state["observation"],
+                     checkpoint_windows={"11": {"pid": 1100, "workspace": 0}, "12": {"pid": 1200, "workspace": 0}})
+        self.store.publish(self.alpha, state, recipe((5, 0, "file:///example/11"), (6, 0, "file:///example/12")))
+        self._publish_window_checkpoint(self.beta)
+        self._move_windows([(11, 0, "file:///example/11")], [(12, 1, "file:///example/12")])
+        self.assertEqual({key: value["state"] for key, value in self.controller.checkpoint().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+        self.assertEqual(self._saved_ids(self.beta), [12])
+
+    def test_window_moved_from_a_partly_restored_workspace_is_not_missing(self):
+        # The restore witnessed two windows; the user reopened the third by hand.
+        state = self.store.read(self.alpha)
+        state.update(checkpoint_observation=state["observation"],
+                     checkpoint_windows={"11": {"pid": 1100, "workspace": 0}, "12": {"pid": 1200, "workspace": 0}})
+        self.store.publish(self.alpha, state, recipe(
+            (5, 0, "file:///example/11"), (6, 0, "file:///example/12"), (7, 0, "file:///example/13")))
+        self._publish_window_checkpoint(self.beta)
+        self._move_windows([(11, 0, "file:///example/11"), (13, 0, "file:///example/13")], [(12, 1, "file:///example/12")])
+        self.assertEqual({key: value["state"] for key, value in self.controller.checkpoint().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual((self._saved_ids(self.alpha), self._saved_ids(self.beta)), ([11, 13], [12]))
+
+    def test_window_moved_where_it_is_not_saved_yet_stays_saved_where_it_was(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        self._publish_window_checkpoint(self.alpha, first, second)
+        self._publish_window_checkpoint(self.beta)
+        self._move_windows([first], [(12, 1, "file:///example/12")])
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: recipe(first) for name in names if name != self.beta.name}, {self.beta.name: "capture refused"})
+        outcomes = self.controller.checkpoint()
+        self.assertEqual(outcomes["beta"], {"state": "failed", "detail": "capture refused"})
+        self.assertIn("1 saved window(s) are missing", outcomes["alpha"]["detail"])
+        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
+
+    def test_window_closed_after_it_moved_is_missing_where_it_was_saved(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        self._publish_window_checkpoint(self.alpha, first, second)
+        self._publish_window_checkpoint(self.beta, (12, 1, "file:///example/12"))
+        self._move_windows([first], [])
+        outcomes = self.controller.checkpoint()
+        self.assertIn("1 saved window(s) are missing", outcomes["alpha"]["detail"])
+        self.assertIn("1 saved window(s) are missing", outcomes["beta"]["detail"])
+        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
+        self.assertEqual(self._saved_ids(self.beta), [12])
+
+    def test_windows_that_swapped_workspaces_stay_saved_until_one_side_is_accepted(self):
+        self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        self._publish_window_checkpoint(self.beta, (12, 1, "file:///example/12"))
+        self._move_windows([(12, 0, "file:///example/12")], [(11, 1, "file:///example/11")])
+        outcomes = self.controller.checkpoint()
+        self.assertTrue(all("1 saved window(s) are missing" in row["detail"] for row in outcomes.values()))
+        self.assertEqual((self._saved_ids(self.alpha), self._saved_ids(self.beta)), ([11], [12]))
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha", accept_closed=True)["alpha"]["state"], "verified")
+        self.assertEqual(self.controller.checkpoint()["beta"]["state"], "verified")
+        self.assertEqual((self._saved_ids(self.alpha), self._saved_ids(self.beta)), ([12], [11]))
+
+    def test_window_that_another_workspace_only_restored_is_not_saved_there_yet(self):
+        first = (11, 0, "file:///example/11")
+        self._publish_window_checkpoint(self.alpha, first, (12, 0, "file:///example/12"))
+        # Beta's witness names the window it restored, not a record of its own recipe.
+        state = self.store.read(self.beta)
+        state.update(checkpoint_observation=state["observation"], checkpoint_windows={"12": {"pid": 1200, "workspace": 1}})
+        self.store.publish(self.beta, state, recipe((7, 1, "file:///example/12")))
+        self._move_windows([first], [(12, 1, "file:///example/12")])
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: recipe(first) for name in names if name != self.beta.name}, {self.beta.name: "capture refused"})
+        self.assertIn("1 saved window(s) are missing", self.controller.checkpoint()["alpha"]["detail"])
+        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
+
+    def test_window_saved_elsewhere_in_an_earlier_session_has_not_moved_there(self):
+        first = (11, 0, "file:///example/11")
+        self._publish_window_checkpoint(self.alpha, first, (12, 0, "file:///example/12"))
+        # Native IDs and PIDs repeat across desktop sessions.
+        state = self.store.read(self.beta)
+        state.update(checkpoint_observation={"boot_id": "fixture-boot", "epoch": "earlier"},
+                     checkpoint_windows={"12": {"pid": 1200, "workspace": 1}})
+        self.store.publish(self.beta, state, recipe((12, 1, "file:///example/12")))
+        self._move_windows([first], [(12, 1, "file:///example/12")])
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: recipe(first) for name in names if name != self.beta.name}, {self.beta.name: "capture refused"})
+        self.assertIn("1 saved window(s) are missing", self.controller.checkpoint()["alpha"]["detail"])
+        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
+
+    def test_restored_windows_stay_checkpointable_after_a_singleton_moved_away(self):
+        self.config.singleton_owners["discord"] = "alpha"
+        saved = dict(self._singleton_recipe(self.alpha, 41, 0), created_at="2026-01-01T00:00:00+00:00")
+        saved["file_manager"] = recipe((11, 0, "file:///example/11"))["file_manager"]
+        # The restore reopened only the file manager, under a new ID.
+        state = self.store.read(self.alpha)
+        state.update(checkpoint_observation=state["observation"], checkpoint_windows={"21": {"pid": 2100, "workspace": 0}})
+        self.store.publish(self.alpha, state, saved)
+        self._saved(self.beta, 42, 1, "2026-01-01T00:05:00+00:00")
+        self.desktop.return_value = shell(native(21, 0), native(42, 1, app="discord"))
+        # Edited content is checkpointed by native identity within one session.
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: recipe((21, 0, "file:///example/edited")) for name in names}, {})
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], "verified")
+        self.assertEqual(self._saved_ids(self.alpha), [21])
+
+    def test_parking_leaves_a_window_that_moved_to_a_workspace_which_saved_it(self):
+        first = (11, 0, "file:///example/11")
+        self._publish_window_checkpoint(self.alpha, first, (12, 0, "file:///example/12"))
+        self._publish_window_checkpoint(self.beta, (12, 1, "file:///example/12"))
+        self.desktop.return_value = shell(native(11, 0), native(12, 1))
+        self.session.prepare_park.side_effect = lambda name, token, **kwargs: {
+            "name": name, "token": token, "epoch": "current", "boot_id": "fixture-boot",
+            "originals": {"11": {"pid": 1100, "workspace": 0}}, "snapshot": recipe(first), "close_safe_apps": []}
+
+        def close(_entry, *, before_effect, **kwargs):
+            before_effect()
+            self.desktop.return_value = shell(native(12, 1))
+
+        self.session.close_workspace.side_effect = close
+        self.assertEqual(self.controller.set("alpha", "parked")["observed"], "parked")
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+        self.assertEqual(self.store.read(self.alpha)["recovery_attention"], [])
+        self.assertEqual(self.desktop()["windows"], [native(12, 1)])
+
     def test_disabled_migration_prepare_preserves_previous_recipe_until_explicit_acceptance(self):
         disabled = Configuration(self.config.workspaces, self.config.profiles, {}, False)
         self.controller.config = disabled
