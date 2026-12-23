@@ -268,13 +268,17 @@ def _settled_opening(state: dict) -> bool:
                     for receipt in state["receipts"].values()))
 
 
-def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict) -> int:
+def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
+                     moved: dict[str, str] | None = None) -> int:
     """A missing recipe is not evidence the user deliberately closed it.
 
     Within one compositor epoch exact native IDs allow edited content to be
     checkpointed. After restart match the full provider content identity. A
     missing item preserves the previous generation until explicit acceptance.
+    `moved` maps witnessed windows that left for another workspace, which has
+    saved them since, to their provider keys. They are not missing.
     """
+    moved = moved or {}
     old_rows, new_rows = _records(previous), _records(new)
     witnesses = state.get("checkpoint_windows")
     if (state.get("checkpoint_observation") == _observed(shell) and isinstance(witnesses, dict)
@@ -284,11 +288,15 @@ def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict) -> 
         # renumbers its slots when an earlier empty workspace is removed.
         slot = workspace_switch._slot(shell, state["name"])
         return sum(now.get(identifier) != {"pid": witness["pid"], "workspace": slot["index"]}
-                   for identifier, witness in witnesses.items())
+                   for identifier, witness in witnesses.items() if identifier not in moved)
     # Provider keys are tuples. Using repr makes a nested list/hashable value
     # comparison explicit without storing private application state in logs.
     return sum((Counter(repr(key) for _, key, _ in old_rows)
-                - Counter(repr(key) for _, key, _ in new_rows)).values())
+                - Counter(repr(key) for _, key, _ in new_rows) - Counter(moved.values())).values())
+
+
+def _record_ids(snapshot: dict) -> set[str]:
+    return {str(item.get("_native_id")) for item, _, _ in _records(snapshot)}
 
 
 def _message(error: Exception) -> str:
@@ -445,13 +453,82 @@ class Controller:
                                                         for app in foreign}}}
 
     def _missing(self, workspace: Workspace, state: dict, previous: dict, new: dict, shell: dict) -> int:
-        """Saved windows now absent. A singleton that another workspace has saved since only moved."""
+        """Saved windows now absent. A window that another workspace has saved since only moved there."""
         owned = self._owned_recipe(workspace, previous)
         witnesses = state.get("checkpoint_windows")
-        if owned is not previous and isinstance(witnesses, dict):
-            kept = {str(item.get("_native_id")) for item, _, _ in _records(owned)}
+        if owned is not previous and isinstance(witnesses, dict) and set(witnesses) == _record_ids(previous):
+            # This recipe's own witnesses also name the shared singleton that
+            # another workspace owns now. Restored windows have new IDs, and a
+            # singleton that another workspace owned was not restored here.
+            kept = _record_ids(owned)
             state = {**state, "checkpoint_windows": {key: value for key, value in witnesses.items() if key in kept}}
-        return _missing_windows(owned, new, state=state, shell=shell)
+        return _missing_windows(owned, new, state=state, shell=shell, moved=self._moved_away(workspace, state, shell))
+
+    def _moved_away(self, workspace: Workspace, state: dict, shell: dict) -> dict[str, str]:
+        """Witnessed windows that another workspace holds now and has saved since, with their provider keys.
+
+        A native ID names a window only within one desktop session, so both
+        workspaces' witnesses must be from the current one. The other
+        workspace's witnesses must be its own recipe's, so a window it has not
+        saved yet stays missing here.
+        """
+        observed = _observed(shell)
+        witnesses = state.get("checkpoint_windows")
+        if state.get("checkpoint_observation") != observed or not isinstance(witnesses, dict):
+            return {}
+        live = {str(window.get("id")): window for window in shell.get("windows") or []}
+        slots = {slot["name"]: slot["index"] for slot in workspace_switch._slots(shell).values()}
+        moved: dict[str, str] = {}
+        for other in self.config.workspaces.values():
+            index = slots.get(other.name)
+            if other.id == workspace.id or index is None:
+                continue
+            here = {key for key, witness in witnesses.items()
+                    if (window := live.get(key)) is not None and window.get("workspace") == index
+                    and not window.get("sticky") and window.get("pid") == witness.get("pid")}
+            if not here:
+                continue
+            try:
+                theirs = self.store.read(other)
+                saved = theirs.get("checkpoint_windows")
+                if (not theirs["checkpoint"] or theirs.get("checkpoint_observation") != observed
+                        or not isinstance(saved, dict)):
+                    continue
+                keys = {str(item.get("_native_id")): repr(key) for item, key, _ in _records(self.store.recipe(other, theirs))}
+            except (OSError, ValueError, RuntimeError):
+                continue  # Its own operations report an unreadable workspace.
+            if set(saved) == set(keys):  # A restore's witnesses have new IDs; its next checkpoint saves them.
+                moved.update({key: keys[key] for key in here if saved.get(key, {}).get("pid") == witnesses[key]["pid"]})
+        return moved
+
+    def _checkpoint_order(self, states: dict, shell: dict) -> list[str]:
+        """A workspace that a window moved into saves before the one it left, so the move completes in one pass.
+
+        A shared singleton's holder saves first. Workspaces that swapped
+        windows save in configuration order.
+        """
+        observed = _observed(shell)
+        names = {slot["index"]: slot["name"] for slot in workspace_switch._slots(shell).values()}
+        ids = {self.config.workspace(identifier).name: identifier for identifier in states}
+        waits: dict[str, set[str]] = {identifier: set() for identifier in states}
+        for window in shell.get("windows") or []:
+            holder = ids.get(names.get(window.get("workspace")))
+            if holder is None or window.get("sticky"):
+                continue
+            for identifier, state in states.items():
+                witnesses = state.get("checkpoint_windows")
+                witness = witnesses.get(str(window.get("id"))) if isinstance(witnesses, dict) else None
+                if (identifier != holder and state.get("checkpoint_observation") == observed
+                        and isinstance(witness, dict) and witness.get("pid") == window.get("pid")):
+                    waits[identifier].add(holder)
+        holders = self._singleton_holders(shell)
+        pending = sorted(states, key=lambda identifier: identifier not in holders)
+        order: list[str] = []
+        while pending:
+            ready = next((identifier for identifier in pending if waits[identifier] <= set(order)), pending[0])
+            order.append(ready)
+            pending.remove(ready)
+        return order
 
     def _check_singleton_windows(self, workspace: Workspace, shell: dict) -> None:
         if not self.config.singleton_owners:
@@ -984,10 +1061,8 @@ class Controller:
                 raise StateError(reason)
         else:
             _check_effects()
-        # A workspace that now holds a shared singleton saves it first, so the
-        # workspace it left can drop it in the same pass.
-        holders = self._singleton_holders(current)
-        for identifier, state in sorted(states.items(), key=lambda row: row[0] not in holders):
+        for identifier in self._checkpoint_order(states, current):
+            state = states[identifier]
             workspace = self.config.workspace(identifier)
             if workspace.name in foreign_fences:
                 results[identifier] = {"state": "skipped", "detail": foreign_fences[workspace.name]}
