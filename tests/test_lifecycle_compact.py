@@ -618,14 +618,76 @@ class CompactLifecycleTests(TestCase):
         with self.assertRaisesRegex(CommandError, "opening interrupted"):
             self.controller.set("beta", "active")
         before = self.store.read(self.workspaces["beta"])
+
+        def still_failing(name, snapshot, token, **kwargs):
+            raise CommandError("editor did not answer")
+
+        self.session.restore_workspace.side_effect = still_failing
+        self.session.close_workspace.reset_mock()
         with patch.object(lifecycle.lifecycle_force_park, "close") as force_close:
-            with self.assertRaisesRegex(StateError, "interrupted opening still has windows"):
+            with self.assertRaisesRegex(StateError, "interrupted opening still has windows and could not be "
+                                        "finished.*reconcile beta.*--accept-closed.*Not restored: Files 20.*editor"):
                 self.controller.set("beta", "parked")
             force_close.assert_not_called()
-        self.assertEqual(self.store.read(self.workspaces["beta"]), before)
-        self.assertEqual(before["checkpoint"], parked["checkpoint"])
+        self.session.close_workspace.assert_not_called()
+        after = self.store.read(self.workspaces["beta"])
+        self.assertEqual((after["phase"], after["receipts"]), ("opening", before["receipts"]))
+        self.assertEqual(after["checkpoint"], parked["checkpoint"])
         self.assertEqual([window["id"] for window in self.windows("Beta")], [40])
         self.assertEqual([window["id"] for window in self.windows("Gamma")], [30])
+
+    def partial_beta(self, state="failed", **receipt):
+        beta = self.store.read(self.workspaces["beta"])
+        beta.update(phase="opening", observed="partial", transition={"token": "opening"},
+                    receipts={"window-1": {"action": "restore", "state": state, "boot_id": "fixture-boot",
+                                            "epoch": "current", **receipt}})
+        return self.store.write(self.workspaces["beta"], beta)
+
+    def test_parking_finishes_a_partial_opening_then_saves_and_closes(self):
+        self.partial_beta()
+
+        def finish(name, snapshot, token, *, record, **kwargs):
+            self.assertEqual((name, token), ("Beta", "opening"))
+            window = next(window for window in self.topology["windows"] if window["id"] == 20)
+            record("window-1", {"action": "restore", "state": "verified", "epoch": "current",
+                                 "boot_id": "fixture-boot",
+                                 "witness": {key: window[key] for key in ("id", "pid", "workspace")}})
+
+        self.session.restore_workspace.side_effect = finish
+        parked = self.controller.set("beta", "parked")
+        self.assertEqual((parked["observed"], parked["phase"]), ("parked", "idle"))
+        self.session.restore_workspace.assert_called_once()
+        self.session.close_workspace.assert_called_once()
+        self.assertNotIn("Beta", self.names())
+
+    def test_parking_names_unrestored_items_and_never_retries_an_uncertain_launch(self):
+        self.partial_beta()
+        self.session.restore_workspace.side_effect = CommandError("launcher refused")
+        with self.assertRaisesRegex(StateError, "Not restored: Files 20"):
+            self.controller.set("beta", "parked")
+        self.partial_beta("requested")
+        self.session.restore_workspace.reset_mock()
+        with self.assertRaisesRegex(StateError, "reconcile beta"):
+            self.controller.set("beta", "parked")
+        self.session.restore_workspace.assert_not_called()
+        self.session.close_workspace.assert_not_called()
+
+    def test_unresolved_launch_fences_only_windows_it_could_own(self):
+        self.partial_beta("requested")
+        alpha = self.workspaces["alpha"]
+        self.topology["windows"].append(native(41, 0, app="slack"))
+        self.controller._check_parking_opening(alpha, self.store.read(alpha), self.capture_shell())
+        for app in ("nemo", "fixture-splash"):
+            with self.subTest(app=app):
+                self.topology["windows"][-1] = native(42, 0, app=app)
+                with self.assertRaisesRegex(StateError, "Unresolved restoration of Beta.*"
+                                            "reconcile beta.*unaccounted native window"):
+                    self.controller._check_parking_opening(alpha, self.store.read(alpha), self.capture_shell())
+
+    def test_refused_restoration_owns_no_window(self):
+        for state in ("refused", "not_started"):
+            self.partial_beta(state)
+            self.assertEqual(self.controller._foreign_opening_fences(self.capture_shell()), ({}, {}, {}))
 
     def test_empty_opening_with_uncertain_restore_cannot_clear_claims(self):
         self.controller.set("beta", "parked")

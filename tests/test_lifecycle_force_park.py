@@ -54,6 +54,37 @@ class ForcedParkingTests(unittest.TestCase):
     def record(self, key, receipt):
         self.receipts[key] = receipt
 
+    def test_shared_scope_window_that_will_not_close_has_its_own_tree_killed(self):
+        self.shell["windows"] = [{"id": 11, "pid": 1100, "workspace": 0, "sticky": False, "close_blocker": None,
+                                  "app_id": "fixture"}]
+        self.close_native.side_effect = None
+        proof = self.proof(1100)
+
+        def kill(window, found, **kwargs):
+            self.assertEqual((window["pid"], found, kwargs["closing"]()), (1100, proof, {11}))
+            self.assertEqual(self.receipts["forced-window-11"]["state"], "requested")
+            self.remove(11)
+
+        with patch.object(park.lifecycle_force, "prepare_process", return_value=proof), \
+                patch.object(park.lifecycle_force, "kill_process", side_effect=kill) as killed:
+            self.park()
+        killed.assert_called_once()
+        self.force.assert_not_called()
+        receipt = self.receipts["forced-window-11"]
+        self.assertEqual((receipt["state"], receipt["method"], receipt["force_process"]),
+                         ("verified", "process-kill", proof))
+
+    def test_unproven_process_tree_leaves_the_window_open(self):
+        self.shell["windows"] = [{"id": 11, "pid": 1100, "workspace": 0, "sticky": False, "close_blocker": None,
+                                  "app_id": "fixture"}]
+        self.close_native.side_effect = None
+        with patch.object(park.lifecycle_force, "prepare_process", side_effect=CommandError("main process")), \
+                patch.object(park.lifecycle_force, "kill_process") as killed:
+            with self.assertRaisesRegex(CommandError, "no exclusive pre-close scope.*main process"):
+                self.park()
+        killed.assert_not_called()
+        self.assertEqual(self.receipts["forced-window-11"]["state"], "failed")
+
     def park(self, entry=None):
         park.close(entry or park.prepare("Alpha", "fixture-token"), before_effect=self.before,
                    record=self.record, receipts=self.receipts)
