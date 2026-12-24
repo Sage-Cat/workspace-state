@@ -42,6 +42,7 @@ SNAP_REFRESH_WAIT = 15
 SNAP_LAUNCH_GRACE = 2
 SNAP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 SNAP_DESKTOP_ROOT = Path("/var/lib/snapd/desktop")
+STEAM_UPDATE_UI = b"-child-update-ui"
 
 
 APPS = (
@@ -170,6 +171,8 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
                   [window for window in windows if window["id"] in native_window_ids])
         if native_window_ids is not None and any(_discord_updater(app, window) for window in scoped):
             raise CommandError("Discord Updater is present; cannot verify the scoped main window")
+        if native_window_ids is not None and app.id == "steam" and any(map(_steam_updater, scoped)):
+            raise CommandError("Steam is installing an update; cannot verify the scoped main window")
         displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
         for window in displayed:
@@ -409,10 +412,28 @@ def _is_saved_steam_window(window: dict[str, Any], target: dict[str, Any]) -> bo
     return not (isinstance(title, str) and title) or window.get("title") == title
 
 
+def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> bool:
+    """Whether Steam's update process, not the client, draws this window.
+
+    Steam installs a pending update in a window of its own, also titled Steam,
+    then closes it and starts the client, which draws the main window.
+    """
+    pid = window.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    process = proc_root / str(pid)
+    try:
+        if process.stat().st_uid != os.getuid():
+            return False
+        return STEAM_UPDATE_UI in (process / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
 def _matches_steam_frame(window: dict[str, Any], target: dict[str, Any]) -> bool:
     # Older checkpoints store placement alone. Width and height can identify
     # Steam's normal windows before they reach the saved workspace or display.
-    if not _is_saved_steam_window(window, target):
+    if not _is_saved_steam_window(window, target) or _steam_updater(window):
         return False
     if target.get("steam_main") is True:
         return window.get("title") == "Steam"
