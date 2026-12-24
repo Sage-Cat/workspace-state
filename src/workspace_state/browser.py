@@ -30,8 +30,7 @@ from .desktop import (
     workspace_names,
     wait_for_scoped_handoff,
 )
-from .util import (CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home,
-                   workspace_launch_matches)
+from .util import CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderRestoreError, ADVISORY_PREFIX, placement_accepted,
                               native_handoff_token, placement_frame_matches)
 
@@ -558,6 +557,33 @@ def is_bootstrap_url(url: object) -> bool:
     return _bootstrap_token(url) is not None
 
 
+def _bootstrap_titled(window: dict, token: str) -> bool:
+    """Whether a native window shows the random title of this bootstrap page.
+
+    Chrome rewrites its process title over the environment block, so the
+    launch token cannot be read back from the browser process.
+    """
+    return f"wsctl-bootstrap-{token}" in str(window.get("title") or "")
+
+
+def _bootstrap_mismatch(windows: list[dict], visible: list[dict], url: str, token: str,
+                        inventory: dict, current: dict) -> str | None:
+    """Return why the launched bootstrap is not yet one exact owned window."""
+    if len(windows) != 1:
+        return f"Chrome bootstrap companion reports {len(windows)} windows instead of one"
+    if len(visible) != 1:
+        return f"Chrome bootstrap sees {len(visible)} native Chrome windows instead of one"
+    native_window = visible[0]
+    if _bootstrap_tab_id(windows[0], url) is None:
+        return "Chrome bootstrap window does not hold only its neutral tab"
+    if not _bootstrap_titled(native_window, token):
+        return "Chrome bootstrap native window does not show its launch title"
+    if (type(native_window.get("workspace")) is not int or native_window["id"] in inventory
+            or not any(window["id"] == native_window["id"] for window in current["windows"])):
+        return "Chrome bootstrap native window is not a new window on a workspace"
+    return None
+
+
 def _close_bootstrap(profile: str, blank: dict, authority_guard: Callable[[], None] | None,
                      *, epoch: str | None = None) -> None:
     """Close one unchanged bootstrap window.
@@ -656,21 +682,16 @@ def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
                     current, native = _bootstrap_inventory()
                     if current["enable_epoch"] != shell["enable_epoch"]:
                         raise BrowserUnavailable("GNOME window epoch changed")
-                    visible = [window for window in native.values() if _looks_like_chrome(window)
-                               or workspace_launch_matches(window.get("pid"), token)]
+                    visible = [window for window in native.values()
+                               if _looks_like_chrome(window) or _bootstrap_titled(window, token)]
                     windows = _bootstrap_windows(profile, directory)
-                    if len(windows) == 1 and len(visible) == 1:
+                    detail = _bootstrap_mismatch(windows, visible, url, token, inventory, current)
+                    if detail is None:
                         browser_window, native_window = windows[0], visible[0]
-                        tab_id = _bootstrap_tab_id(browser_window, url)
-                        pid = native_window.get("pid")
-                        if (tab_id is not None and type(native_window.get("workspace")) is int
-                                and workspace_launch_matches(pid, token)
-                                and native_window["id"] not in inventory
-                                and any(window["id"] == native_window["id"] for window in current["windows"])):
-                            return BrowserBootstrap(profile, directory, token, url, browser_window["runtime_window_id"],
-                                                    tab_id, native_window["id"], pid, native_window["workspace"],
-                                                    current["enable_epoch"])
-                    detail = "Chrome bootstrap window is missing, changed or ambiguous"
+                        return BrowserBootstrap(profile, directory, token, url, browser_window["runtime_window_id"],
+                                                _bootstrap_tab_id(browser_window, url), native_window["id"],
+                                                native_window.get("pid"), native_window["workspace"],
+                                                current["enable_epoch"])
                 except BrowserUnavailable as error:
                     detail = str(error)
             time.sleep(min(.1, max(0, deadline - time.monotonic())))
@@ -696,7 +717,7 @@ def dispose_browser_bootstrap(bootstrap: BrowserBootstrap, window: dict, restore
         return  # The user already closed the disposable window.
     if (browser_window is None or native_window is None or _bootstrap_tab_id(browser_window, bootstrap.url) != bootstrap.tab_id
             or native_window.get("pid") != bootstrap.pid or native_window.get("workspace") != bootstrap.workspace
-            or not workspace_launch_matches(bootstrap.pid, bootstrap.token)):
+            or not _bootstrap_titled(native_window, bootstrap.token)):
         raise BrowserUnavailable("Chrome bootstrap window changed; inspect and close it manually if appropriate")
     replacement = workspace_resume_status(bootstrap.profile, window, restore_token, expected_window_id=status["window_id"])
     if replacement.get("workspace_placed") is not True:
