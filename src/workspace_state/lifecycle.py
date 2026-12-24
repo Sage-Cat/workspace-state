@@ -1776,7 +1776,8 @@ class Controller:
         return [workspace for workspace in workspaces if workspace not in together]
 
     def _retry_failed(self, workspaces: list[Workspace], outcomes: dict) -> str | None:
-        """Retry failed workspaces once, after a blocked Chrome profile's companion connects.
+        """Retry failed workspaces once, after a blocked Chrome profile's companion connects
+        and every VS Code companion answers.
 
         Receipts fence every unresolved launch, so only refused and not-started
         items run again. Return the manual step when a companion never connected.
@@ -1801,6 +1802,20 @@ class Controller:
                 time.sleep(2)
             for profile in connected:
                 del blocked["chrome", profile]
+        if ("vscode",) in blocked:
+            # A VS Code refusal is often one extension host that was busy at
+            # login. Retry its refused windows once every companion answers;
+            # receipts still fence a launch whose window was never verified.
+            from . import vscode
+            report.note("Waiting for VS Code to respond")
+            deadline = time.monotonic() + COMPANION_WAIT_SECONDS
+            while True:
+                abort_check()
+                if vscode.companions_ready(min(5, max(0, deadline - time.monotonic()))):
+                    del blocked["vscode",]
+                    break
+                if time.monotonic() >= deadline:
+                    break
         report.note("Restoring workspaces again")
         for workspace in failed:
             abort_check()

@@ -436,6 +436,22 @@ def _states(deadline: float, *, busy: list[CompanionBusy] | None = None) -> list
     return results
 
 
+def companions_ready(timeout: float) -> bool:
+    """Whether every open VS Code companion answers before the timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            _states(deadline)
+            return True
+        except CompanionBusy:
+            pass
+        except CommandError:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(.5, max(0, deadline - time.monotonic())))
+
+
 BLOCKER_KINDS = {"unsaved", "untitled", "terminal"}
 
 
@@ -634,8 +650,16 @@ class _LiveWindows:
         self.epoch: str | None = None
         self.pairs: dict[str, tuple[int, int, int]] = {}
 
-    def get(self, deadline: float, *, strict: bool = True,
+    def get(self, deadline: float, *, strict: bool = True, skip_busy: bool = False,
             native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
+        """Read the live windows.
+
+        With `skip_busy`, a non-strict read omits windows whose companion is
+        busy. Only the wait for a just launched window uses it: an unrelated
+        busy extension host must not hide the new window until the deadline.
+        """
+        if skip_busy and (strict or native_window_ids is not None):
+            raise ValueError("Only a non-strict global read can skip busy VS Code companions")
         shell = capture_shell()
         if not shell.get("available"):
             raise CommandError("GNOME window state is unavailable for VS Code")
@@ -649,9 +673,10 @@ class _LiveWindows:
         if epoch:
             self.pairs.update(_read_native_pairs(epoch))
         windows = matching_windows(shell)
-        # Only an explicit native-window capture can tolerate an unrelated
-        # busy companion. Global discovery and restoration still fail closed.
-        busy = [] if native_window_ids is not None else None
+        # Only an explicit native-window capture, or the wait for a launched
+        # window, can tolerate an unrelated busy companion. Global discovery
+        # and restoration still fail closed.
+        busy = [] if native_window_ids is not None or skip_busy else None
         states = _states(deadline, busy=busy) if busy is not None else _states(deadline)
         result = []
         identified_ids = set()
@@ -677,7 +702,7 @@ class _LiveWindows:
                         raise
                     continue
                 except CommandError as error:
-                    if strict or (busy is not None and not isinstance(error, CompanionNotReady)):
+                    if strict or (native_window_ids is not None and not isinstance(error, CompanionNotReady)):
                         raise
                     continue
                 if epoch:
@@ -1621,7 +1646,7 @@ def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool
                 launch_graphical_service(argv, "vscode-project")
                 while time.monotonic() < deadline:
                     try:
-                        current = live.get(deadline, strict=False)
+                        current = live.get(deadline, strict=False, skip_busy=True)
                     except CompanionNotReady:
                         time.sleep(min(.2, max(0, deadline - time.monotonic())))
                         continue
