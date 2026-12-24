@@ -37,7 +37,7 @@ class NativeFolderSwitchTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, records, True)
         state = {"launched": False}
 
-        def get(deadline, *, strict=True):
+        def get(deadline, *, strict=True, skip_busy=False):
             return after if state["launched"] else before
 
         def launch(argv, purpose):
@@ -214,7 +214,7 @@ class Harness:
              patch.object(vscode, "capture_shell", side_effect=shell), \
              patch.object(vscode, "matching_windows", side_effect=lambda s: list(s.get("windows", []))), \
              patch.object(vscode, "launch_graphical_service", launch):
-            lw.return_value.get.side_effect = lambda deadline, strict=True: windows()
+            lw.return_value.get.side_effect = lambda deadline, strict=True, skip_busy=False: windows()
             try:
                 count, error = vscode.restore_vscode(record(item), no_place=False, workspace_switch=True,
                                                      switch_token="scoped", timeout=timeout, **options), None

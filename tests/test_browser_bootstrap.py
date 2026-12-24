@@ -14,7 +14,10 @@ TOKEN = "a" * 32
 URL = f"about:blank#wsctl-bootstrap-{TOKEN}"  # A legacy bootstrap that only the companion disposes.
 DATA_URL = browser.bootstrap_url(TOKEN)
 PROFILE = {"profile": "Default", "profile_directory": "Default", "app_id": "google-chrome"}
-NATIVE = {"id": 11, "pid": 100, "workspace": 0, "app_id": "google-chrome"}
+# Chrome rewrites its process title over the environment, so only the page
+# title carries the launch token back to the native window.
+NATIVE = {"id": 11, "pid": 100, "workspace": 0, "app_id": "google-chrome",
+          "title": f"wsctl-bootstrap-{TOKEN} - Google Chrome"}
 WINDOW = {"runtime_window_id": 31, "type": "normal", "incognito": False, "groups": [],
           "tabs": [{"url": URL, "active": True, "pinned": False, "group": None}],
           "runtime_identity": {"tabs": [[51, -1]], "groups": []}}
@@ -47,7 +50,6 @@ class BrowserBootstrapTests(TestCase):
         self.process = self.enterContext(patch.object(browser, "_chrome_process_present", return_value=False))
         self.connected = self.enterContext(patch.object(browser, "connected_profiles", return_value=[]))
         self.shell = self.enterContext(patch.object(browser, "capture_shell", return_value=shell()))
-        self.owned = self.enterContext(patch.object(browser, "workspace_launch_matches", side_effect=lambda pid, _: pid == 100))
         self.request = self.enterContext(patch.object(browser, "request_browser"))
 
     def test_cold_start_creates_exactly_one_owned_neutral_window(self):
@@ -69,10 +71,11 @@ class BrowserBootstrapTests(TestCase):
 
     def test_data_bootstrap_closes_only_its_owned_titled_native_window(self):
         bootstrap = browser.BrowserBootstrap("Default", "Default", TOKEN, DATA_URL, 31, 51, 11, 100, 0, "epoch")
-        titled = {**NATIVE, "title": f"wsctl-bootstrap-{TOKEN} - Google Chrome"}
+        titled = NATIVE
         target = {**WINDOW, "runtime_window_id": 32}
-        listed = shell(titled, {**NATIVE, "id": 12}, workspaces=[{"index": 0, "name": "Main"}])
-        self.shell.side_effect = [listed, listed, shell({**NATIVE, "id": 12})]
+        other = {**NATIVE, "id": 12, "title": "Example - Google Chrome"}
+        listed = shell(titled, other, workspaces=[{"index": 0, "name": "Main"}])
+        self.shell.side_effect = [listed, listed, shell(other)]
         self.request.return_value = capture(data_window(), target)
         guard = Mock()
         with (patch.object(browser, "workspace_resume_status", return_value={"window_id": 32, "workspace_placed": True}),
@@ -128,11 +131,18 @@ class BrowserBootstrapTests(TestCase):
         self.launch.assert_called_once()
 
     def test_visible_launch_with_unowned_native_window_remains_unresolved(self):
-        self.connected.side_effect = [[], ["Default"], ["Default"], ["Default"]]
-        self.shell.side_effect = [shell(), shell({**NATIVE, "pid": 101}), shell({**NATIVE, "pid": 101})]
-        self.request.return_value = capture(WINDOW)
-        with self.assertRaisesRegex(ProviderRestoreError, "ambiguous"):
-            browser.bootstrap_browser_profile(CHROME, timeout=3)
+        untitled = {**NATIVE, "title": "New Tab - Google Chrome"}
+        cases = ((capture(data_window()), [untitled], "launch title"),
+                 (capture(WINDOW), [NATIVE], "neutral tab"),
+                 (capture(data_window(), {**data_window(), "runtime_window_id": 32}), [NATIVE], "2 windows"),
+                 (capture(data_window()), [NATIVE, {**untitled, "id": 12}], "2 native"))
+        for content, natives, reason in cases:
+            with self.subTest(reason=reason):
+                self.connected.side_effect = [[], ["Default"], ["Default"], ["Default"]]
+                self.shell.side_effect = [shell(), shell(*natives), shell(*natives)]
+                self.request.return_value = content
+                with self.assertRaisesRegex(ProviderRestoreError, reason):
+                    browser.bootstrap_browser_profile(CHROME, timeout=3)
 
     def test_disposal_waits_for_verified_target_and_exact_bootstrap_identity(self):
         target = {**WINDOW, "runtime_window_id": 32}
@@ -150,7 +160,8 @@ class BrowserBootstrapTests(TestCase):
         changed = deepcopy(WINDOW)
         changed["tabs"][0]["url"] = "https://example.test/new"
         for native, content in ((NATIVE, changed), ({**NATIVE, "pid": 101}, WINDOW),
-                                ({**NATIVE, "workspace": 1}, WINDOW)):
+                                ({**NATIVE, "workspace": 1}, WINDOW),
+                                ({**NATIVE, "title": "Example - Google Chrome"}, WINDOW)):
             with self.subTest(native=native, content=content):
                 self.shell.return_value = shell(native)
                 self.request.return_value = capture(content)

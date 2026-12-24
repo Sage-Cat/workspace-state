@@ -22,8 +22,9 @@ class _Live:
         self.outcomes = list(outcomes)
         self.calls = []
 
-    def get(self, deadline, *, strict=True):
+    def get(self, deadline, *, strict=True, skip_busy=False):
         self.calls.append((deadline, strict))
+        self.skip_busy = skip_busy
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -181,6 +182,7 @@ class VscodeReadinessTests(unittest.TestCase):
             self.assertEqual(vscode.restore_vscode(record, no_place=True), 1)
         launch.assert_called_once()
         self.assertEqual(launch.call_args.args[1], "vscode-project")
+        self.assertTrue(live.skip_busy)  # The wait for the new window skips unrelated busy hosts.
 
     def test_native_window_created_during_discovery_is_not_treated_as_ready(self):
         item = self._record()["windows"][0]

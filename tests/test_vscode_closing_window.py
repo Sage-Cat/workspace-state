@@ -157,6 +157,28 @@ class VscodeClosingWindowTests(unittest.TestCase):
         with self.assertRaises(vscode.CompanionBusy):
             vscode._LiveWindows().get(time.monotonic() + 2, strict=False)
 
+    def test_launch_wait_skips_an_unrelated_busy_companion(self):
+        # One extension host pegged by another extension must not hide the
+        # newly launched window until the restore deadline.
+        self.companion(STAYS, "answers")
+        busy = self.companion(CLOSES, "silent")
+        with patch.object(vscode._LiveWindows, "_identify", lambda live, state, deadline: self.shell["windows"][0]):
+            windows = vscode._LiveWindows().get(time.monotonic() + 2, strict=False, skip_busy=True)
+        self.assertEqual([window["instance"] for window in windows], [STAYS])
+        self.assertEqual(busy.requests, 1)
+        for options in ({"strict": True}, {"strict": False, "native_window_ids": frozenset({1})}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                vscode._LiveWindows().get(time.monotonic() + 2, skip_busy=True, **options)
+
+    def test_companions_ready_needs_every_companion_to_answer(self):
+        self.companion(STAYS, "answers")
+        self.assertTrue(vscode.companions_ready(1))
+        busy = self.companion(CLOSES, "silent")
+        started = time.monotonic()
+        self.assertFalse(vscode.companions_ready(1.2))
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertGreater(busy.requests, 1)
+
     def test_scoped_capture_does_not_ignore_unsafe_endpoint(self):
         self.companion(STAYS, "answers")
         unsafe = self.companion(CLOSES, "answers")

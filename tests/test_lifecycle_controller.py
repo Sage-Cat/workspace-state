@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from itertools import count
 import copy
 import contextlib
 import io
@@ -9,7 +10,8 @@ import json
 import os
 import threading
 
-from workspace_state import cli, lifecycle, lifecycle_session, lifecycle_store, login_status, storage, workspace_switch
+from workspace_state import (cli, lifecycle, lifecycle_session, lifecycle_store, login_status, storage, vscode,
+                             workspace_switch)
 from workspace_state.lifecycle_store import Application, Workspace, Configuration, StateError, Store, initial_state
 from workspace_state.provider_results import (ProviderCount, ProviderEffectNotStarted, ProviderItemResult,
                                              ProviderRestoreError)
@@ -1270,6 +1272,23 @@ class LoginBootTests(TestCase):
         self.assertEqual(self.connected, ["Default"])  # The second pass did run.
         self.assertEqual(self.calls.count(("browsers", failed.title())), 1)
         self.assertEqual(self.receipt_states(failed), ["failed", "verified"])
+
+    def test_second_pass_retries_vscode_once_every_companion_answers(self):
+        report = Mock()
+        workspaces = [self.workspaces["alpha"], self.workspaces["beta"]]
+        for ready, kept in ((True, False), (False, True)):
+            with self.subTest(ready=ready):
+                blocked = {("vscode",): "VS Code did not acknowledge"}
+                seen = []
+                self.controller._login = report, blocked, Mock()
+                lifecycle.time.monotonic = Mock(side_effect=count(0., 50.).__next__)
+                with patch.object(vscode, "companions_ready", return_value=ready) as probe, \
+                        patch.object(self.controller, "_login_workspace",
+                                     side_effect=lambda workspace, _: seen.append(("vscode",) in blocked)):
+                    self.controller._retry_failed(workspaces, {"alpha": {"state": "failed"},
+                                                               "beta": {"state": "verified"}})
+                probe.assert_called()
+                self.assertEqual(seen, [kept])  # Only the failed workspace runs again.
 
     def test_ending_session_stops_between_workspaces_without_failing_them(self):
         login_workspace = self.controller._login_workspace
