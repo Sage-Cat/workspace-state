@@ -927,6 +927,62 @@ class SocialAppTests(unittest.TestCase):
         self.assertEqual([(item.get("steam_main"), item["steam_title"]) for item in saved["steam"]["windows"]],
                          [(True, "Steam"), (None, "Alice")])
 
+    def test_steam_update_window_is_told_by_its_exact_process_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pid, arguments in ((7, ["/x/steamrt64/steam", "-child-update-ui", "-child-update-ui-socket", "8"]),
+                                   (8, ["/x/steamrt64/steamwebhelper", "-lang=en_US"]),
+                                   (9, ["/x/steamrt64/steam", "-child-update-ui-socket", "8"])):
+                (root / str(pid)).mkdir()
+                (root / str(pid) / "cmdline").write_bytes("\0".join(arguments).encode() + b"\0")
+            self.assertTrue(social._steam_updater({"pid": 7}, root))
+            self.assertFalse(social._steam_updater({"pid": 8}, root))
+            self.assertFalse(social._steam_updater({"pid": 9}, root))
+            for pid in (10, None, "7", True, 0):
+                self.assertFalse(social._steam_updater({"pid": pid}, root))
+
+    def test_steam_update_window_never_stands_in_for_the_main_window(self):
+        steam = social.App("steam", "Steam", ("steam",), ("steam",), ("steam",))
+        saved = records()
+        saved["steam"] = {"running": True, "mode": "windowed",
+                          "windows": [dict(placement(), steam_main=True, steam_title="Steam")]}
+        updater = dict(visible("steam", 166), workspace=4, title="Steam")
+        main = dict(visible("steam", 170), workspace=4, title="Steam")
+        self.desktop.return_value = "steam"
+        self.launch.side_effect = lambda *_args: self.shell["windows"].append(updater)
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            if self.clock >= 9 and updater in self.shell["windows"]:
+                self.shell["windows"] = [main]  # The update is installed; the client opens its window.
+
+        def move(window_id, target):
+            next(item for item in self.shell["windows"] if item["id"] == window_id).update(target)
+            return {"status": "verified", "handoff_owned": True}
+
+        with patch.object(social, "configured_apps", return_value=(*social.APPS, steam)), patch.object(
+            social, "_steam_updater", side_effect=lambda window: window["id"] == 166
+        ), patch.object(social.time, "sleep", side_effect=sleep), patch.object(
+            social, "move_window_result", side_effect=move
+        ) as moved:
+            outcome = social.restore_social_apps(saved, timeout=20)
+        self.assertEqual(outcome, 1)
+        self.assertEqual([item.native_window_id for item in outcome.results], [170])
+        self.assertEqual([call.args[0] for call in moved.call_args_list], [170])
+        self.assertEqual(updater["workspace"], 4)
+
+    def test_scoped_capture_refuses_while_steam_installs_an_update(self):
+        steam = social.App("steam", "Steam", ("steam",), ("steam",), ("steam",))
+        self.shell["windows"] = [dict(visible("steam", 19), title="Steam")]
+        with patch.object(social, "configured_apps", return_value=(*social.APPS, steam)), patch.object(
+                social, "_steam_updater", side_effect=lambda window: window["id"] == 19):
+            with self.assertRaisesRegex(CommandError, "Steam is installing an update"):
+                social.capture_social_apps(self.shell, include_native_ids=True, native_window_ids=frozenset({19}))
+            self.shell["windows"][0]["id"] = 20
+            saved = social.capture_social_apps(self.shell, include_native_ids=True,
+                                               native_window_ids=frozenset({20}))["steam"]
+        self.assertEqual([(item["_native_id"], item.get("steam_main")) for item in saved["windows"]], [(20, True)])
+
     def test_wrong_workspace_submits_only_saved_destination(self):
         saved = records()
         saved["slack"] = {"running": True, "mode": "windowed", "windows": [placement()]}
