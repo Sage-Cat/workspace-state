@@ -86,7 +86,7 @@ class RestoredAppIdTests(unittest.TestCase):
                     *file_manager.ALIASES, *vscode.ALIASES, *telegram.aliases, *telegram.desktop_ids}
         self.assertEqual(ids, expected)
 
-    def test_an_unreadable_recipe_veils_nothing_new(self):
+    def test_an_unreadable_recipe_silences_nothing_new(self):
         with patch.object(lifecycle, "_records", side_effect=KeyError("windows")):
             self.assertEqual(lifecycle._restored_app_ids({}), set())
 

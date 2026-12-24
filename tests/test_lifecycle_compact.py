@@ -6,6 +6,7 @@ configuration, parking journal, checkpoint store and slot orchestration are real
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 from unittest import TestCase
 from unittest.mock import Mock, patch
 import uuid
@@ -993,6 +994,99 @@ class CompactLifecycleTests(TestCase):
         self.assertEqual(outcomes["gamma"]["state"], "failed")
         self.assertEqual(outcomes["beta"]["state"], "verified")
         self.assertEqual(self.names(), ["Alpha", "Gamma"])
+
+    def parked_focus_targets(self, *, failing=()):
+        """Park both incoming workspaces, then record slot edits and restorations."""
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+        events, lock, together = [], threading.Lock(), threading.Barrier(2)
+
+        def insert(index, name, epoch):
+            events.append(("insert", name))
+            return self.insert_slot(index, name, epoch)
+
+        def remove(index, name, epoch):
+            events.append(("remove", name))
+            return self.remove_slot(index, name, epoch)
+
+        def restore(name, *args, **kwargs):
+            events.append(("start", name))
+            together.wait(5)  # Serial workspaces would never both arrive here.
+            events.append(("end", name))
+            if name in failing:
+                raise CommandError("incoming restore failed")
+            with lock:
+                return self.restore_workspace(name, *args, **kwargs)
+
+        self.insert.side_effect = insert
+        self.remove.side_effect = remove
+        self.session.restore_workspace.side_effect = restore
+        return events
+
+    def test_profile_restores_together_after_serial_slot_changes(self):
+        events = self.parked_focus_targets()
+        published = []
+        write = self.store.write_profile
+
+        def publish(value):
+            published.append(deepcopy(value))
+            write(value)
+
+        with patch.object(self.store, "write_profile", side_effect=publish):
+            outcomes = self.controller.profile("focus", request_id=uuid.UUID(int=1).hex)
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         dict.fromkeys(("alpha", "beta", "gamma"), "verified"))
+        self.assertEqual(events[:2], [("insert", "Alpha"), ("insert", "Gamma")])
+        self.assertEqual([kind for kind, _ in events[2:]], ["start", "start", "end", "end", "remove"])
+        progress = [value["progress"] for value in published if "progress" in value]
+        self.assertTrue(all(value["progress"]["completed"] == len(value["outcomes"])
+                            for value in published if "progress" in value))
+        completed = [row["completed"] for row in progress]
+        self.assertEqual((completed, completed[-1]), (sorted(completed), 3))
+        self.assertEqual({row["workspace"] for row in progress if row["phase"] == "restoring-applications"},
+                         {"alpha", "gamma"})
+        self.assertNotIn("progress", published[-1])
+
+    def test_failed_concurrent_restore_does_not_stop_the_other_workspace(self):
+        self.parked_focus_targets(failing={"Gamma"})
+        outcomes = self.controller.profile("focus")
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "verified", "beta": "verified", "gamma": "failed"})
+        self.assertIn("incoming restore failed", outcomes["gamma"]["detail"])
+
+    def test_failed_slot_insertion_does_not_stop_the_other_workspace(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+
+        def insert(index, name, epoch):
+            if name == "Alpha":
+                raise CommandError("synthetic insertion refusal")
+            return self.insert_slot(index, name, epoch)
+
+        self.insert.side_effect = insert
+        outcomes = self.controller.profile("focus")
+        self.assertEqual({key: row["state"] for key, row in outcomes.items()},
+                         {"alpha": "failed", "beta": "verified", "gamma": "verified"})
+        self.assertEqual(self.names(), ["Gamma"])
+
+    def test_profile_restores_the_active_target_alone_first(self):
+        self.controller.set("alpha", "parked")
+        self.controller.set("gamma", "parked")
+        # Once the slots exist, the user is looking at Gamma.
+        self.insert.side_effect = lambda index, name, epoch: (
+            self.insert_slot(index, name, epoch),
+            name == "Gamma" and self.topology.update(active_workspace=self.names().index("Gamma")))[0]
+        events = []
+
+        def restore(name, *args, **kwargs):
+            events.append(("start", name))
+            self.restore_workspace(name, *args, **kwargs)
+            events.append(("end", name))
+
+        self.session.restore_workspace.side_effect = restore
+        outcomes = self.controller.profile("focus")
+        self.assertTrue(all(row["state"] == "verified" for row in outcomes.values()), outcomes)
+        self.assertEqual(events, [("start", "Gamma"), ("end", "Gamma"), ("start", "Alpha"), ("end", "Alpha")])
 
     def test_failed_window_close_keeps_the_native_slot_and_does_not_remove_it(self):
         self.session.close_workspace.side_effect = CommandError("synthetic unsaved document")

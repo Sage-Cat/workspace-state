@@ -1210,7 +1210,7 @@ class LoginBootTests(TestCase):
         index = ["Alpha", "Beta"].index(args.workspace)
         wid = workspace_switch._native_ids(scoped)[0] + 10
         if args.category == "file-manager":
-            self.window(wid, index, f"file:///example/{args.workspace.lower()}")
+            self.window(wid, index, scoped["file_manager"]["windows"][0]["locations"][0])
             return {"file-manager": good_evidence(wid)}
         if not self.connected:  # The visible bootstrap leaves its blank window behind.
             self.window(40, index, "about:blank#wsctl-bootstrap-" + "a" * 32, app="google-chrome")
@@ -1367,6 +1367,11 @@ class LoginBootTests(TestCase):
                 "operation_id": context["operation_id"], "operation_context": context})
 
         self.on_restore = abort
+        # Two windows of one provider lane: the second one is the next request.
+        for index, (key, workspace) in enumerate(self.workspaces.items()):
+            state = self.store.read(workspace)
+            self.store.publish(workspace, state, recipe((11 + index, index, f"file:///example/{key}"),
+                                                        (13 + index, index, f"file:///example/{key}-second")))
         self.assertEqual(self.controller.login(), {})
         # Both workspaces restore together; each stops before its next request.
         self.assertIn(len(self.calls), (1, 2))

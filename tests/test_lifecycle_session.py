@@ -1079,6 +1079,127 @@ class LifecycleSessionTests(unittest.TestCase):
                 job.join(10)
         self.assertEqual((errors, restore.call_count, peak[0]), ([], 2, 1))
 
+    def lanes_fixture(self, *, files=(11, 12)):
+        """Two Files windows share one lane; Slack and Discord have their own."""
+        apps = social_apps.APPS
+        self.apps.return_value = list(apps)
+        for name, options in (("configured_apps", {"return_value": apps}), ("running_apps", {"return_value": set()}),
+                              ("desktop_id", {"return_value": "example.desktop"})):
+            self.enterContext(patch.object(social_apps, name, **options))
+        self.state["other_windows"] = []
+        snapshot = recipe(*[(wid, 0, f"file:///example/{wid}") for wid in files])
+        snapshot["social_apps"] = {app.id: {"running": False, "mode": "stopped", "windows": []} for app in apps}
+        for wid, app in ((13, "slack"), (14, "discord")):
+            snapshot["social_apps"][app] = {"running": True, "mode": "windowed", "windows": [
+                {"_native_id": wid, "workspace": 0, "workspace_name": "Alpha", "monitor": 0,
+                 "monitor_identity": MONITOR["identity"], "state": "normal",
+                 "geometry": FRAME, "geometry_relative": FRAME}]}
+        self.captured = []
+
+        def capture(**kwargs):
+            self.captured.append({window["app_id"] for window in self.state["windows"]
+                                  if window["id"] in kwargs["native_window_ids"]})
+            result = self.capture_live(**kwargs)
+            result["social_apps"] = social_apps.capture_social_apps(
+                self.state, include_native_ids=True, native_window_ids=kwargs["native_window_ids"])
+            return result
+
+        self.capture.side_effect = capture
+        return snapshot
+
+    def lane_effect(self, one, args):
+        """Open the one requested window as its provider would."""
+        wid = switch._native_ids(one)[0] + 10
+        if args.category == "file-manager":
+            self.window(wid, uri=f"file:///example/{wid - 10}")
+            return {"file-manager": good_evidence(wid)}
+        app = "slack" if wid == 23 else "discord"
+        self.window(wid, app=app)
+        self.state["windows"][-1].update(geometry_relative=FRAME)
+        verified = PhaseEvidence(EvidenceState.VERIFIED)
+        return {"social-apps": ProviderCount(1, [ProviderItemResult(
+            "desktop app", app, verified, verified, verified, native_window_id=wid)])}
+
+    def test_provider_groups_of_one_workspace_overlap_and_one_lane_stays_serial(self):
+        snapshot = self.lanes_fixture()
+        lock, together = threading.Lock(), threading.Barrier(3)
+        running, started, overlaps = [], [], []
+
+        def effect(one, args):
+            wid = switch._native_ids(one)[0]
+            lane = args.category if args.category == "file-manager" else wid
+            with lock:
+                overlaps.append(lane in running)
+                running.append(lane)
+                started.append(wid)
+            try:
+                if wid != 12:
+                    together.wait(5)  # One window of every lane is open at once.
+                with lock:
+                    return self.lane_effect(one, args)
+            finally:
+                with lock:
+                    running.remove(lane)
+
+        with patch.object(cli, "_restore", side_effect=effect):
+            self.restore(snapshot)
+        self.assertEqual((overlaps, sorted(started[:3]), started[3]), ([False] * 4, [11, 13, 14], 12))
+        self.assertEqual({row["state"] for row in self.receipts.values()}, {"verified"})
+        self.assertEqual(len(self.receipts), 4)
+        # Only the first and last captures see every lane's windows.
+        self.assertTrue(all(len(apps) <= 1 for apps in self.captured[:-1]), self.captured)
+        self.assertEqual(self.captured[-1], {"nemo", "slack", "discord"})
+
+    def test_failed_group_does_not_stop_the_other_groups(self):
+        snapshot = self.lanes_fixture()
+
+        def effect(one, args):
+            if switch._native_ids(one) == [14]:
+                raise RuntimeError("synthetic Discord failure")
+            return self.lane_effect(one, args)
+
+        with patch.object(cli, "_restore", side_effect=effect):
+            with self.assertRaisesRegex(RuntimeError, "synthetic Discord failure"):
+                self.restore(snapshot)
+        self.assertEqual(sorted(row["state"] for row in self.receipts.values()),
+                         ["failed", "verified", "verified", "verified"])
+
+    def test_abort_stops_every_group_before_its_next_item(self):
+        snapshot = self.lanes_fixture()
+        stopped = threading.Event()
+
+        def effect(one, args):
+            stopped.set()
+            return self.lane_effect(one, args)
+
+        def abort_check():
+            if stopped.is_set():
+                raise session.RestoreAbort("stopped")
+
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            with self.assertRaises(session.RestoreAbort):
+                self.restore(snapshot, abort_check=abort_check)
+        self.assertNotIn([12], [switch._native_ids(call.args[0]) for call in restore.call_args_list])
+
+    def test_group_waits_for_a_sibling_groups_blocking_splash(self):
+        snapshot = self.lanes_fixture(files=(11,))
+        splash = threading.Event()
+
+        def effect(one, args):
+            wid = switch._native_ids(one)[0]
+            if wid == 14:
+                self.state["workspaces"][0]["blocking_windows"] = 1
+                splash.set()
+                time.sleep(3 * session.SETTLE_PAUSE)
+                self.state["workspaces"][0]["blocking_windows"] = 0
+            else:
+                self.assertTrue(splash.wait(5))
+            return self.lane_effect(one, args)
+
+        with patch.object(cli, "_restore", side_effect=effect):
+            self.restore(snapshot)
+        self.assertEqual([row["state"] for row in self.receipts.values()], ["verified"] * 3)
+
     def test_chrome_capture_waits_for_another_workspace_chrome_restoration(self):
         self.window(41, app="google-chrome")
         events, inside, release = [], threading.Event(), threading.Event()
