@@ -10,12 +10,15 @@ import argparse
 import ast
 import copy
 from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextvars import ContextVar
 from collections import Counter
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 import json
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -227,7 +230,7 @@ def _restored_app_ids(snapshot: dict) -> set[str]:
             else:
                 ids.update(providers.get(key[0], ()))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-        pass  # Staged placements are still veiled; only new windows stay visible.
+        pass  # Only some restored windows may then show notifications.
     return ids
 
 
@@ -402,14 +405,28 @@ class Controller:
         self.external_app_ids = tuple(sorted({alias for workspace in config.workspaces.values()
                                               for alias in workspace.external_app_ids}))
         self._profile_plan = None
-        self._profile_workspace = None
+        # Concurrently restored workspaces each name themselves in progress.
+        self._workspace_context: ContextVar[str | None] = ContextVar("wsctl-profile-workspace", default=None)
+        self._progress_lock = threading.RLock()
         self._profile_started = 0.0
         self._login = None  # (report, blocked provider groups, abort check) during login.
         self._saved_singletons: dict[tuple[str, str], tuple[str, frozenset[str]]] = {}
 
+    @property
+    def _profile_workspace(self) -> str | None:
+        return self._workspace_context.get()
+
+    @_profile_workspace.setter
+    def _profile_workspace(self, identifier: str | None) -> None:
+        self._workspace_context.set(identifier)
+
     def _report_phase(self, phase: str, *, current: int | None = None, count: int | None = None,
                       required: bool = False) -> None:
         """Publish observation-only progress without changing transition authority."""
+        with self._progress_lock:
+            self._publish_phase(phase, current=current, count=count, required=required)
+
+    def _publish_phase(self, phase: str, *, current: int | None, count: int | None, required: bool) -> None:
         plan = self._profile_plan
         if plan is None:
             return
@@ -1514,7 +1531,7 @@ class Controller:
             raise
 
     def _activate(self, workspace: Workspace, state: dict, desired: str, *,
-                  missing_slot_witnesses: frozenset[int] | None = None) -> dict:
+                  missing_slot_witnesses: frozenset[int] | None = None, slot_only: bool = False) -> dict:
         if state.get("migration_blocked"):
             raise StateError("migration has unresolved data for this workspace; inspect the private migration manifest")
         current_boot = _current_boot_id()
@@ -1592,6 +1609,8 @@ class Controller:
                     before()
                     lifecycle_slots.insert(shell, workspace.name,
                                            [item.name for item in self.config.workspaces.values()])
+            if slot_only:
+                return state  # The durable opening continues once every slot exists.
             restore_progress("restoring-applications")
             quiet = desktop.quiet_restore(_restored_app_ids(snapshot), label=workspace.id) if self._login is None else nullcontext()
             with quiet:
@@ -1676,7 +1695,8 @@ class Controller:
             self._retry_error(workspace, state, error)
             raise
 
-    def set(self, workspace_id: str, desired: str, *, profile_switch: bool = False) -> dict:
+    def set(self, workspace_id: str, desired: str, *, profile_switch: bool = False,
+            slot_only: bool = False) -> dict:
         if desired not in STATES:
             raise StateError("invalid workspace state")
         workspace = self.config.workspace(workspace_id)
@@ -1731,7 +1751,7 @@ class Controller:
             if state["runtime"]:
                 return self._priority_transition(workspace, state, desired)
             return state  # A repeated profile must not replay deliberately closed windows.
-        return self._activate(workspace, state, desired)
+        return self._activate(workspace, state, desired, **({"slot_only": True} if slot_only else {}))
 
     def login(self) -> dict:
         """Reconcile allowed workspaces without repeating interrupted close effects."""
@@ -1771,8 +1791,8 @@ class Controller:
         self._login = report, {}, abort_check
         hint = None
         try:
-            # One lease spans every workspace, so windows opened for a later
-            # workspace stay out of sight between the workspace restores.
+            # One lease spans every workspace, so notifications stay silenced
+            # across and between the workspace restores.
             with desktop.quiet_restore(app_ids, label="login"):
                 abort_check()
                 for workspace in self._login_concurrently(workspaces, outcomes):
@@ -1826,13 +1846,19 @@ class Controller:
                          outcome.get("detail") or "; ".join(["Restored", *unsaved]))
 
     def _login_concurrently(self, workspaces: list[Workspace], outcomes: dict) -> list[Workspace]:
+        """Restore the unparked workspaces together; return the rest."""
+        return self._restore_together(workspaces, lambda workspace: self._login_workspace(workspace, outcomes),
+                                      lambda state: state["desired"] != "parked")
+
+    def _restore_together(self, workspaces: list[Workspace], restore: Callable[[Workspace], None],
+                          wanted: Callable[[dict], bool]) -> list[Workspace]:
         """Restore the workspaces that only reopen their own slots together; return the rest.
 
         Inserting or removing a GNOME slot renumbers the others, so a missing
-        slot, parking and recovery run alone afterwards. New windows appear on
-        the active workspace until GNOME moves them, so that workspace restores
-        alone first. The session's provider lanes keep same-provider launches
-        one at a time.
+        slot, parking and recovery are left to the caller, which runs them
+        alone. New windows appear on the active workspace until GNOME moves
+        them, so that workspace restores alone first. The session's provider
+        lanes keep same-provider launches one at a time.
         """
         from .lifecycle_session import RestoreAbort
 
@@ -1842,7 +1868,12 @@ class Controller:
             except (OSError, ValueError, RuntimeError):
                 return None
 
-        together = []
+        together, done = [], set()
+
+        def run(workspace: Workspace) -> None:
+            done.add(workspace.id)
+            restore(workspace)
+
         try:
             shell = desktop.capture_shell()
             for workspace in workspaces:
@@ -1850,7 +1881,7 @@ class Controller:
                     state = self.store.read(workspace)
                 except (OSError, ValueError, RuntimeError):
                     continue  # The serial loop reports it.
-                if (state["desired"] != "parked" and state["phase"] in {"idle", "opening"}
+                if (wanted(state) and state["phase"] in {"idle", "opening"}
                         and not state.get("migration_blocked") and slot_index(workspace, shell) is not None):
                     together.append(workspace)
             if len(together) < 2:
@@ -1862,15 +1893,15 @@ class Controller:
                               if slot_index(workspace, shell) == shell.get("active_workspace")), None)
                 if first is None:
                     break
-                self._login_workspace(first, outcomes)
+                run(first)
                 rest.remove(first)
         except (OSError, ValueError, RuntimeError) as error:
             if isinstance(error, RestoreAbort):
                 raise
             # Without a desktop observation the rest restore one at a time.
-            return [workspace for workspace in workspaces if workspace.id not in outcomes]
+            return [workspace for workspace in workspaces if workspace.id not in done]
         failures = [error for _, _, error in completed_jobs(
-            {workspace.id: partial(self._login_workspace, workspace, outcomes) for workspace in rest},
+            {workspace.id: partial(run, workspace) for workspace in rest},
             workers=len(rest)) if error is not None]
         if failures:  # Each workspace reports its own failure; only a stop or a defect reaches here.
             raise next((error for error in failures if isinstance(error, RestoreAbort)), failures[0])
@@ -2026,8 +2057,21 @@ class Controller:
                         unfinished.add(key)
                 except (OSError, ValueError, RuntimeError):
                     pass  # set() reports the invalid state.
-            for key, state in sorted(targets.items(), key=lambda item: (
-                    (item[1] == "parked") != park_first, item[0] not in unfinished)):
+            order = [key for key, _ in sorted(targets.items(), key=lambda item: (
+                (item[1] == "parked") != park_first, item[0] not in unfinished))]
+
+            def publish(key: str, outcome: dict) -> None:
+                # Publish each outcome atomically, including the matching count.
+                with self._progress_lock:
+                    plan["outcomes"][key] = outcome
+                    if request_id is not None:
+                        self._profile_workspace = None
+                        self._report_phase("planning", required=len(plan["outcomes"]) < len(targets))
+                    elif len(plan["outcomes"]) < len(targets):
+                        self.store.write_profile(plan)
+
+            def apply(key: str) -> None:
+                state = targets[key]
                 self._profile_workspace = key
                 self._report_phase("preparing-workspace")
                 try:
@@ -2042,17 +2086,44 @@ class Controller:
                         shell = desktop.capture_shell()
                         if not _same_observation(observed, shell) or self._slot(self.config.workspace(key), shell) is None:
                             raise StateError("incoming profile workspace is no longer verified and visible")
-                    plan["outcomes"][key] = {"state": "verified", "desired": state}
+                    outcome = {"state": "verified", "desired": state}
                 except lifecycle_external.ExternalStopBlocked as error:
-                    plan["outcomes"][key] = {"state": "blocked", "desired": state, "detail": _message(error)}
+                    outcome = {"state": "blocked", "desired": state, "detail": _message(error)}
                 except (OSError, ValueError, RuntimeError) as error:
-                    plan["outcomes"][key] = {"state": "failed", "desired": state, "detail": _message(error)}
-                # Publish each outcome atomically, including the matching count.
-                if request_id is not None:
-                    self._profile_workspace = None
-                    self._report_phase("planning", required=len(plan["outcomes"]) < len(targets))
-                elif len(plan["outcomes"]) < len(targets):
-                    self.store.write_profile(plan)
+                    outcome = {"state": "failed", "desired": state, "detail": _message(error)}
+                publish(key, outcome)
+
+            def open_together(keys: list[str]) -> None:
+                # Every missing slot is inserted before any window opens,
+                # because an insertion renumbers the other slots.
+                pending = []
+                for key in keys:
+                    try:
+                        workspace = self.config.workspace(key)
+                        if (self.config.compact_workspaces
+                                and self._slot(workspace, desktop.capture_shell()) is None):
+                            self._profile_workspace = key
+                            self._report_phase("preparing-workspace")
+                            self.set(key, targets[key], profile_switch=True, slot_only=True)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        publish(key, {"state": "failed", "desired": targets[key], "detail": _message(error)})
+                        continue
+                    pending.append(workspace)
+                for workspace in self._restore_together(pending, lambda workspace: apply(workspace.id),
+                                                        lambda _: True):
+                    apply(workspace.id)
+
+            parking = [key for key in order if targets[key] == "parked"]
+            opening = [key for key in order if targets[key] != "parked"]
+            if park_first:
+                for key in parking:
+                    apply(key)
+                open_together(opening)
+            else:
+                open_together(opening)
+                for key in parking:
+                    apply(key)
+            self._profile_workspace = None
             self._verify_profile_targets(targets, plan["outcomes"])
             plan.pop("progress", None)
             self.store.write_profile(plan)

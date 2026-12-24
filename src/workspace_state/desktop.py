@@ -100,10 +100,10 @@ QUIET_RENEW_SECONDS = 20
 
 @contextmanager
 def quiet_restore(app_ids: Iterable[str], *, label: str = "restore") -> Iterator[None]:
-    """Keep restored windows out of the user's way while the block opens them.
+    """Keep restored windows from asking for attention while the block opens them.
 
-    GNOME veils the listed applications' new windows until they are placed and
-    keeps the user's focus and workspace. This is best effort: without the
+    GNOME silences the "is ready" notifications of windows that the listed
+    applications open during the lease. This is best effort: without the
     capability, or when a call fails, restoration proceeds as before. The lease
     lapses by itself within a minute if this process dies.
     """

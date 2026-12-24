@@ -12,18 +12,19 @@ _context = threading.local()
 
 
 def completed_jobs(jobs: dict[str, Callable[[], T]], *, workers: int = MAX_WORKERS,
-                   serial: bool = False) -> Iterator[tuple[str, T | None, Exception | None]]:
+                   serial: bool = False, nested: bool = False) -> Iterator[tuple[str, T | None, Exception | None]]:
     """Yield completions, not submission order; never abandon running workers.
 
     Jobs return independent values; callers merge/persist on the coordinator.
     One job's failure does not cancel unrelated restoration jobs. Dry runs can
     use the serial path to keep output deterministic and avoid worker threads.
     A caller may raise `workers` above the default for jobs that mostly wait.
+    `nested` lets such waiting jobs of a worker overlap in their own pool.
     """
     # A social-app category can use this helper too. Nested pools would multiply
     # the limit (or deadlock if sharing one executor); let its existing worker
     # run those subjobs while the other category workers continue concurrently.
-    if serial or len(jobs) < 2 or getattr(_context, "worker", False):
+    if serial or len(jobs) < 2 or (not nested and getattr(_context, "worker", False)):
         for name, job in jobs.items():
             try:
                 result = job()
