@@ -30,7 +30,8 @@ from .desktop import (capture_shell, serialized_identification, resolve_placemen
                       wait_for_scoped_handoff)
 from . import host_config
 from .file_manager import PLACEMENT_KEYS, _marker_directory
-from .util import CommandError, launch_graphical_service, runtime_home
+from .util import CommandError, atomic_json, launch_graphical_service, runtime_home
+from .operations import coordinator_lock
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
                                ProviderEffectNotStarted, ProviderRestoreError, placement_accepted, PlacementPending)
 from .provider_results import NATIVE_HANDOFF_PREFIX, waiting_only, native_handoff_token, placement_frame_matches
@@ -53,6 +54,8 @@ def lifecycle_restore_observation(token: str, claims: dict):
 CLOSING_SECONDS = 6
 MAX_WINDOWS = 32
 MAX_MESSAGE = 1024 * 1024
+NATIVE_PAIR_FILE = "native-pairs.json"
+NATIVE_PAIR_LIMIT = 128
 PRODUCT_ALIASES = {
     "code": {"code", "code.desktop", "visual-studio-code", "com.visualstudio.code", "com.microsoft.vscode"},
     "codium": {"codium", "codium.desktop", "vscodium", "com.visualstudio.codeoss", "com.vscodium.codium"},
@@ -298,6 +301,45 @@ def _check_private(path: Path, *, directory: bool = False) -> None:
     expected = stat.S_ISDIR(entry.st_mode) if directory else stat.S_ISSOCK(entry.st_mode)
     if not expected or entry.st_uid != os.getuid() or stat.S_IMODE(entry.st_mode) & 0o077:
         raise CommandError("Unsafe VS Code companion endpoint permissions")
+
+
+def _read_native_pairs(epoch: str) -> dict[str, tuple[int, int, int]]:
+    """Remember only marker-proven (host PID, native ID, native PID) pairs."""
+    try:
+        root = runtime_root()
+        _check_private(root.parent, directory=True)
+        _check_private(root, directory=True)
+        fd = os.open(root / NATIVE_PAIR_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > MAX_MESSAGE):
+                return {}
+            document = json.load(stream)
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    if (not isinstance(document, dict) or document.get("epoch") != epoch
+            or not isinstance(document.get("pairs"), dict)):
+        return {}
+    return {instance: tuple(pair) for instance, pair in document["pairs"].items()
+            if re.fullmatch(r"[a-f0-9]{32}", instance) and isinstance(pair, list)
+            and len(pair) == 3 and all(type(value) is int and value > 0 for value in pair)}
+
+
+def _remember_native_pair(epoch: str, instance: str, pair: tuple[int, int, int]) -> None:
+    """Bound the session-local cache and merge concurrent discoveries atomically."""
+    try:
+        root = runtime_root()
+        _check_private(root.parent, directory=True)
+        _check_private(root, directory=True)
+        with coordinator_lock(root / (NATIVE_PAIR_FILE + ".lock")):
+            pairs = _read_native_pairs(epoch)
+            # The same native window may acquire a new companion after reload.
+            pairs = {key: value for key, value in pairs.items() if key != instance and value[1] != pair[1]}
+            pairs[instance] = pair
+            atomic_json(root / NATIVE_PAIR_FILE, {"epoch": epoch, "pairs": dict(list(pairs.items())[-NATIVE_PAIR_LIMIT:])})
+    except (OSError, ValueError, RuntimeError):
+        pass  # Identification remains available if the optional cache cannot be written.
 
 
 def _request(endpoint: Path, method: str, token: str | None = None, *, timeout: float = 1.0, payload: dict | None = None) -> dict:
@@ -589,6 +631,8 @@ def _verify_scoped_cold_start(scope: str, *, strict: bool = False) -> None:
 class _LiveWindows:
     def __init__(self):
         self.ids: dict[str, int] = {}
+        self.epoch: str | None = None
+        self.pairs: dict[str, tuple[int, int, int]] = {}
 
     def get(self, deadline: float, *, strict: bool = True,
             native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
@@ -597,6 +641,13 @@ class _LiveWindows:
             raise CommandError("GNOME window state is unavailable for VS Code")
         if expected_epoch is not None and shell.get("enable_epoch") != expected_epoch:
             raise CommandError("VS Code native window identity changed while capturing; checkpoint not replaced")
+        epoch = shell.get("enable_epoch")
+        if epoch != self.epoch:
+            self.ids.clear()
+            self.pairs.clear()
+            self.epoch = epoch
+        if epoch:
+            self.pairs.update(_read_native_pairs(epoch))
         windows = matching_windows(shell)
         # Only an explicit native-window capture can tolerate an unrelated
         # busy companion. Global discovery and restoration still fail closed.
@@ -606,8 +657,13 @@ class _LiveWindows:
         identified_ids = set()
         for state in states:
             instance = state["instance"]
-            wid = self.ids.get(instance)
-            native = next((window for window in windows if window["id"] == wid), None)
+            if epoch:
+                pair = self.pairs.get(instance)
+                native = next((window for window in windows
+                               if pair == (state.get("pid"), window["id"], window.get("pid"))), None)
+            else:
+                wid = self.ids.get(instance)
+                native = next((window for window in windows if window["id"] == wid), None)
             if native is None:
                 try:
                     native = self._identify(state, deadline)
@@ -624,7 +680,13 @@ class _LiveWindows:
                     if strict or (busy is not None and not isinstance(error, CompanionNotReady)):
                         raise
                     continue
-                self.ids[instance] = native["id"]
+                if epoch:
+                    pair = (state.get("pid"), native["id"], native.get("pid"))
+                    if all(type(value) is int and value > 0 for value in pair):
+                        self.pairs[instance] = pair
+                        _remember_native_pair(epoch, instance, pair)
+                else:
+                    self.ids[instance] = native["id"]
             if native_window_ids is not None:
                 if native["id"] in identified_ids:
                     raise CommandError("Several VS Code companions identified the same native window")
@@ -665,7 +727,10 @@ class _LiveWindows:
             latest = capture_shell()
             if not latest.get("available"):
                 raise CommandError("GNOME window state is unavailable for VS Code")
-            if {item["shell"]["id"] for item in result} != {window["id"] for window in matching_windows(latest)}:
+            if latest.get("enable_epoch") != epoch:
+                raise CommandError("VS Code native window identity changed while capturing")
+            if {item["shell"]["id"]: item["shell"].get("pid") for item in result} != {
+                    window["id"]: window.get("pid") for window in matching_windows(latest)}:
                 raise CompanionNotReady("VS Code companion is not ready for every open window; if this persists, install/enable it in each profile")
         return result
 
@@ -680,7 +745,10 @@ class _LiveWindows:
             end = min(deadline, time.monotonic() + 2)
             last_id, samples = None, 0
             while time.monotonic() < end:
-                windows = [window for window in matching_windows(capture_shell()) if f"wsctl-identify-{token}" in str(window.get("title", ""))]
+                shell = capture_shell()
+                if self.epoch is not None and shell.get("enable_epoch") != self.epoch:
+                    raise CommandError("VS Code native window identity changed while identifying")
+                windows = [window for window in matching_windows(shell) if f"wsctl-identify-{token}" in str(window.get("title", ""))]
                 if len(windows) == 1:
                     wid = windows[0]["id"]
                     samples = samples + 1 if wid == last_id else 1
