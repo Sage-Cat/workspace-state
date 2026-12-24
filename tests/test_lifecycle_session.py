@@ -1807,13 +1807,14 @@ class LifecycleSessionTests(unittest.TestCase):
         blocked = {}
         with self.assertRaisesRegex(CommandError, "companion did not connect; Not started"):
             self.restore(snapshot, blocked=blocked)
-        self.assertEqual(calls, ["file-manager", "browsers"])
+        # The provider groups restore at the same time, in either order.
+        self.assertEqual(sorted(calls), ["browsers", "file-manager"])
         self.assertEqual(list(blocked), [("chrome", "Default")])
         self.assertEqual({key: value["state"] for key, value in self.receipts.items()},
                          {"window-1": "not_started", "window-3": "verified"})  # No receipt for the second window.
         with self.assertRaisesRegex(CommandError, "Not started"):
             self.restore(snapshot, blocked=blocked, receipts=copy.deepcopy(self.receipts))
-        self.assertEqual(calls, ["file-manager", "browsers"])
+        self.assertEqual(sorted(calls), ["browsers", "file-manager"])
 
     def test_native_chrome_window_without_companion_stops_only_chrome_items(self):
         snapshot, calls, connected = self.chrome_and_nemo()
