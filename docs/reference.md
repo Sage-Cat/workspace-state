@@ -678,10 +678,13 @@ Saved windows that stay unpaired, every window of a profile where nothing
 pairs, and every window of a profile whose companion is not connected or is
 outdated fail only their own items; the others are placed. Native windows
 without a pair are left as they are. The HUD reports the verified count and
-keeps each failure. `wsctl` temporarily activates a private marker tab in the
-Chrome window, focuses it through `chrome.windows`, and observes the one active
-marker-titled native window to obtain its exact stable `gnome-winctl` ID. That
-existing window is moved and verified against the saved destination.
+keeps each failure. To obtain the exact stable `gnome-winctl` ID of a normal
+window, `wsctl` first matches its active tab title, when no other window of the
+profile shows that title and exactly one native window does. Only otherwise it
+temporarily activates a private marker tab in the Chrome window and observes the
+marker-titled native window: a marker tab makes Chrome activate its window,
+which can switch the workspace. Popups are focused and matched by title, never
+marked. The existing window is moved and verified against the saved destination.
 
 `wsctl browser reopen [--profile NAME] [--window ID ...] [--dry-run]` is the
 only way to rebuild a missing window, and only a user starts it. It reads the

@@ -94,7 +94,9 @@ and that original token through replay; only observed completion is `verified`.
 Only a request for the final saved placement may be reported as waiting. A
 temporary staging move cannot prove completion of a final move that was never
 submitted; a staging timeout instead reports a retryable failure.
-Chrome removes its temporary identification tab before moving the window and
+Chrome identification first matches the window's unique active tab title and
+only falls back to a marker tab, because marker tabs make Chrome activate the
+window. It removes such a temporary tab before moving the window and
 requires a stable frame for 400 ms before handing it to an inactive workspace.
 The read-only observer checks at most four pending tokens per one-second budget.
 The coordinator invokes a finite child no more often than every two seconds.

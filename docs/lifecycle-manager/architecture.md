@@ -96,8 +96,8 @@ that workspace restores alone; the others then restore at the same time. Slot
 insertion, parking and recovery follow one at a time, because they renumber
 slots. Each workspace restores one item at a time, with Chrome windows last.
 Provider lanes keep the old category workers' rule: one window at a time per
-Chrome profile, desktop app or other provider. Exact Chrome capture marks every
-companion window, so Chrome restorations and Chrome captures take turns. If the
+Chrome profile, desktop app or other provider. Exact Chrome capture can mark
+companion windows, so Chrome restorations and Chrome captures take turns. If the
 user moves to a restoring workspace, its observation looks again for up to 8
 seconds while another workspace's window may pass through; after an effect it
 only re-observes and never relaunches, and such an observation failure blocks
