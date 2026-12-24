@@ -107,6 +107,7 @@ BROWSER_REQUIRED_CAPABILITIES = {
 }
 BROWSER_SETTLE_SECONDS = 2.0
 NATIVE_WINDOW_TIMEOUT = 5.0
+ACTIVE_TITLE_TIMEOUT = 1.5
 
 
 def runtime_dir() -> Path:
@@ -832,6 +833,8 @@ def _shell_browser_windows(shell: dict[str, Any], app_id: str) -> list[dict[str,
 
 
 def _release_window_identification(profile: str, identification: dict[str, Any]) -> None:
+    if identification.get("strategy") == "active_title":
+        return  # The title match created nothing in Chrome.
     result = request_browser(
         "release_window_identification",
         {**identification, "focus": False},
@@ -844,6 +847,63 @@ def _release_window_identification(profile: str, identification: dict[str, Any])
             "Chrome window identification cleanup was not confirmed"
             + (f": {reason}" if reason else "")
         )
+
+
+def _unique_active_title(profile: str, chrome_window_id: int, timeout: float) -> str | None:
+    """Return the window's active title if no other window of its profile shows it."""
+    try:
+        summaries = request_browser("list_windows", profile=profile, timeout=min(2.0, timeout))
+        titles = [(item.get("id"), str(item.get("active_title") or "").strip()) for item in summaries]
+    except Exception:
+        return None
+    title = next((value for window_id, value in titles if window_id == chrome_window_id), "")
+    if not title or any(window_id != chrome_window_id and value.casefold() == title.casefold()
+                        for window_id, value in titles):
+        return None
+    return title
+
+
+def _match_active_title(
+    *,
+    profile: str,
+    chrome_window_id: int,
+    app_id: str,
+    timeout: float,
+    authority_guard: Callable[[], None] | None,
+) -> int | None:
+    """Find a normal window by its title alone; None means only a marker can tell.
+
+    A marker tab makes Chrome activate its window, which can switch the workspace.
+    Only authority_guard exceptions propagate.
+    """
+    deadline = time.monotonic() + min(ACTIVE_TITLE_TIMEOUT, timeout)
+    title = _unique_active_title(profile, chrome_window_id, timeout)
+    if authority_guard:
+        authority_guard()
+    if title is None:
+        return None
+    consecutive_id: int | None = None
+    while time.monotonic() < deadline:
+        try:
+            titled = [
+                (int(window["id"]), str(window.get("title") or ""))
+                for window in _shell_browser_windows(capture_shell(), app_id)
+            ]
+        except Exception:
+            return None
+        if authority_guard:
+            authority_guard()
+        matches = [native_id for native_id, shown in titled
+                   if shown == title or shown.startswith(title + " - ")]
+        native_id = matches[0] if len(matches) == 1 else None
+        if native_id is not None and native_id == consecutive_id:
+            confirmed = _unique_active_title(profile, chrome_window_id, timeout)
+            if authority_guard:
+                authority_guard()
+            return native_id if confirmed == title else None
+        consecutive_id = native_id
+        time.sleep(0.05)
+    return None
 
 
 def _identify_native_window(
@@ -938,6 +998,14 @@ def _identify_native_window(
                 except BrowserUnavailable:
                     pass
 
+    native_id = _match_active_title(
+        profile=profile, chrome_window_id=chrome_window_id, app_id=app_id,
+        timeout=timeout, authority_guard=authority_guard,
+    )
+    if native_id is not None:
+        return native_id, {"window_id": chrome_window_id, "token": token,
+                           "marker_tab_id": None, "strategy": "active_title"}
+
     # The caller owns this token before the RPC: Chrome may create its marker
     # even when the reply is lost. Never use an unvalidated reply for cleanup.
     identification = {"window_id": chrome_window_id, "token": token}
@@ -1017,7 +1085,7 @@ def _learn_native_pair(
 ) -> None:
     """Identify a window the restore will not move, only to remember its native window.
 
-    The marker is released at once. Every failure is ignored: the item's evidence
+    A marker, if one was needed, is released at once. Every failure is ignored: the item's evidence
     must not depend on this extra, best-effort step.
     """
     try:
@@ -1075,7 +1143,7 @@ def _place_browser_window(
                 preserve_focus=window_type != "popup",
                 **({"authority_guard": authority_guard} if authority_guard else {}),
             )
-            # The stable native ID now owns the mapping. Restore the original tab
+            # The stable native ID now owns the mapping. Restore any original tab
             # before resizing, so marker cleanup cannot change the client's frame
             # after it has been handed to an inactive workspace.
             _release_window_identification(profile, identification)
@@ -1092,7 +1160,7 @@ def _place_browser_window(
             raise BrowserUnavailable("GNOME staged placement handoff capability is unavailable")
         if content_guard:
             try:
-                content_guard()  # Revalidate after the transient identification tab is gone.
+                content_guard()  # Revalidate after any transient identification tab is gone.
             except BrowserTransportUnavailable as error:
                 raise BrowserPlacementDeferred(str(error)) from error
         if workspace_switch or observe_current_placement:
