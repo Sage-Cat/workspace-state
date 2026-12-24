@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from workspace_state import graphical_stop, lifecycle_force as force
+from workspace_state import graphical_stop, lifecycle_force as force, social_apps
 from workspace_state.util import CommandError
 
 
@@ -253,6 +253,74 @@ class ApplicationEscalationTests(unittest.TestCase):
                 self.inventory.return_value = initial | invalid
                 with self.assertRaisesRegex(CommandError, "Complete GNOME"):
                     self.force()
+        self.send.assert_not_called()
+
+
+class SharedScopeProcessTests(unittest.TestCase):
+    """A desktop app started by a browser lives in the browser's scope."""
+
+    def setUp(self):
+        self.group = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/app-browser-10.scope"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        directory = root / self.group.lstrip("/")
+        directory.mkdir(parents=True)
+        (directory / "cgroup.procs").write_text("10\n20\n21\n30\n")
+        self.processes = {
+            pid: graphical_stop.Process(pid, parent, pid, (1, pid), os.getuid(), self.group)
+            for pid, parent in ((10, 1), (20, 10), (21, 20), (30, 10))}
+        self.images = {10: "/usr/bin/browser", 20: "/opt/meeting/meeting", 21: "/opt/meeting/helper",
+                       30: "/usr/bin/browser"}
+        self.window = {"id": 12, "pid": 20, "workspace": 0, "sticky": False, "app_id": "meeting"}
+        self.other = {"id": 13, "pid": 30, "workspace": 1, "sticky": False, "app_id": "browser"}
+        self.windows = [self.window, self.other]
+        app = social_apps.App("meeting", "Meeting", ("meeting",), ("meeting",), ("meeting",))
+        self.enterContext(patch.object(force.social_apps, "configured_apps", return_value=(app,)))
+        self.enterContext(patch.object(force, "_CGROUP_ROOT", root))
+        self.enterContext(patch.object(force.operations, "boot_id", return_value="fixture-boot"))
+        self.enterContext(patch.object(force.graphical_stop, "process", side_effect=self.processes.get))
+        self.enterContext(patch.object(force, "_member", side_effect=lambda pid: (self.processes[pid], self.images[pid])))
+        self.enterContext(patch.object(force, "_parent", side_effect=lambda pid: self.processes[pid].parent
+                                       if pid in self.processes else 0))
+        self.enterContext(patch.object(force.os, "pidfd_open", side_effect=lambda pid: pid + 100))
+        self.enterContext(patch.object(force.os, "close"))
+        self.send = self.enterContext(patch.object(force.signal, "pidfd_send_signal"))
+        self.enterContext(patch.object(force.select, "poll"))
+        self.wait = self.enterContext(patch.object(force.switch, "_wait_until", return_value=True))
+
+    def inventory(self):
+        return {"available": True, "windows": self.windows, "other_windows": []}
+
+    def prepare(self):
+        return force.prepare_process(self.window, inventory=self.inventory, closing=lambda: {12})
+
+    def kill(self):
+        force.kill_process(self.window, self.prepare(), inventory=self.inventory, closing=lambda: {12},
+                           before_effect=Mock())
+
+    def test_only_the_window_process_tree_is_terminated_then_killed(self):
+        self.assertEqual(sorted(self.prepare()["members"]), ["20", "21"])
+        self.wait.side_effect = [False, True]
+        self.kill()
+        self.assertEqual([call.args for call in self.send.call_args_list],
+                         [(120, signal.SIGTERM), (121, signal.SIGTERM), (120, signal.SIGKILL), (121, signal.SIGKILL)])
+
+    def test_survivor_of_sigkill_is_reported(self):
+        self.wait.return_value = False
+        with self.assertRaisesRegex(CommandError, "did not exit"):
+            self.kill()
+
+    def test_scope_main_process_foreign_image_and_outside_window_are_refused(self):
+        self.images[20] = "/usr/bin/browser"
+        with self.assertRaisesRegex(CommandError, "configured executable"):
+            self.prepare()
+        self.images[20] = "/opt/meeting/meeting"
+        self.other["pid"] = 21
+        with self.assertRaisesRegex(CommandError, "outside the authorized close"):
+            self.prepare()
+        self.other["pid"] = 30
+        self.processes[10] = graphical_stop.Process(10, 1, 99, (1, 10), os.getuid(), self.group)
+        with self.assertRaisesRegex(CommandError, "main process"):
+            self.prepare()  # Now the oldest process of the scope.
         self.send.assert_not_called()
 
 

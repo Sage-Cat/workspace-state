@@ -968,6 +968,35 @@ class LifecycleSessionTests(unittest.TestCase):
         sleep.assert_called_once()
         self.assertEqual(self.receipts, {})
 
+    def test_another_applications_window_neither_blocks_a_launch_nor_goes_unreported(self):
+        apps = social_apps.APPS
+        self.apps.return_value = list(apps)
+        self.enterContext(patch.object(social_apps, "configured_apps", return_value=apps))
+        self.enterContext(patch.object(social_apps, "running_apps", return_value=set()))
+        snapshot = recipe((11, 0, "file:///example/11"))
+        self.window(31, app="slack")
+        self.state["windows"][0].update(geometry_relative=FRAME)
+        self.state["other_windows"] = []
+
+        def capture(**kwargs):
+            captured = self.capture_live(**kwargs)
+            captured["social_apps"] = social_apps.capture_social_apps(
+                self.state, include_native_ids=True, native_window_ids=kwargs["native_window_ids"])
+            return captured
+
+        def effect(one, args):
+            self.window(21, uri="file:///example/11")
+            return {"file-manager": good_evidence(21)}
+
+        self.capture.side_effect = capture
+        notices = []
+        with patch.object(cli, "_restore", side_effect=effect) as restore:
+            self.restore(snapshot, notice=notices.append)
+        restore.assert_called_once()
+        self.assertEqual(self.receipts["window-1"]["state"], "verified")
+        self.assertEqual(notices, ['Not part of the saved workspace; left open: window "slack"'])
+        self.assertEqual([window["id"] for window in self.state["windows"]], [31, 21])
+
     def test_final_verification_waits_only_for_an_extra_window_to_leave(self):
         snapshot = recipe((11, 0, "file:///example/11"))
 
