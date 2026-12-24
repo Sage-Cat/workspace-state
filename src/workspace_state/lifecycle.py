@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from collections import Counter
 from functools import partial
@@ -230,6 +231,31 @@ def _restored_app_ids(snapshot: dict) -> set[str]:
     return ids
 
 
+def _may_be_launch(window: dict, providers: set) -> bool:
+    """False only for a window positively identified as another application.
+
+    `providers` are the groups of the unresolved launches, None when unknown.
+    An unidentified window stays possible: it may be a launch's own splash.
+    """
+    from . import file_manager, lifecycle_kitty, social_apps, vscode
+    if None in providers:
+        return True
+    target = {"windows": [window]}
+    apps = social_apps.configured_apps()
+    matches = {("vscode",): lambda: bool(vscode.matching_windows(target)),
+               ("nemo",): lambda: bool(file_manager.matching_windows(target)),
+               ("chrome",): lambda: bool(browser._chrome_shell_windows([], target)),
+               ("terminal",): lambda: "alacritty" in workspace_switch._identity_ids(window),
+               ("kitty-dashboard",): lambda: lifecycle_kitty.matches(window),
+               **{("desktop app", app.id): partial(social_apps.matching_windows, app, target) for app in apps}}
+    for group in providers:
+        match = matches.get(group[:1] if group[0] == "chrome" else group)
+        if match is None or match():
+            return True
+    return not (workspace_switch._provider_identity(window, lifecycle=True)
+                or any(social_apps.matching_windows(app, target) for app in apps))
+
+
 def _checkpoint_witnesses(snapshot: dict, shell: dict) -> dict:
     ids = {item.get("_native_id") for item, _, _ in _records(snapshot)}
     return {str(window["id"]): {"pid": window["pid"], "workspace": window["workspace"]}
@@ -266,6 +292,31 @@ def _settled_opening(state: dict) -> bool:
             and all(receipt.get("state") in {"verified", "failed", "not_started"}
                     and receipt.get("boot_id") == _current_boot_id()
                     for receipt in state["receipts"].values()))
+
+
+def _unfinished_opening(state: dict) -> bool:
+    """An opening of this boot with no launch in flight, which reconcile can finish."""
+    return (state["phase"] == "opening" and state["desired"] != "parked"
+            and all(receipt.get("state") in {"verified", "failed", "not_started"}
+                    and receipt.get("boot_id") == _current_boot_id()
+                    for receipt in state["receipts"].values()))
+
+
+def _item_label(item: dict, key: tuple) -> str:
+    if key[0] == "vscode":
+        uris = [item.get("workspace_file"), *(folder.get("uri") for folder in item.get("folders") or [])]
+        name = next((uri.rstrip("/").rsplit("/", 1)[-1] for uri in uris if uri), "editor window")
+        return f"VS Code {name}"
+    if key[0] == "chrome":
+        title = next((tab.get("title") for tab in item["tabs"] if tab.get("active")), None)
+        return f"Chrome window {title or item.get('id')}"
+    if key[0] == "nemo":
+        return f"Files {item['locations'][item['active_tab']].rstrip('/').rsplit('/', 1)[-1]}"
+    if key[0] == "terminal":
+        return f"terminal {key[1]}"
+    if key[0] == "kitty-dashboard":
+        return f"Kitty dashboard {key[1]}/{key[2]}"
+    return f"{key[1]} window"
 
 
 def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
@@ -874,15 +925,20 @@ class Controller:
                 "enabled": self.config.enabled, "busy": busy,
                 "compact_workspaces": self.config.compact_workspaces}
 
-    def _foreign_opening_fences(self, shell: dict) -> tuple[dict[str, str], dict[str, str]]:
-        """Keep incomplete restore effects out of another workspace's archive."""
-        from . import vscode
+    def _foreign_opening_fences(self, shell: dict) -> tuple[dict[str, str], dict[str, str], dict[str, set]]:
+        """Keep incomplete restore effects out of another workspace's archive.
+
+        Returns the workspaces that hold a known foreign window, those that may
+        hold one, and for the latter the providers of the unresolved launches.
+        """
+        from . import lifecycle_session, vscode
         from .provider_results import NATIVE_HANDOFF_PREFIX
 
         observation = _observed(shell)
         names = {slot["index"]: slot["name"] for slot in shell["workspaces"]}
         fences = {}
         uncertain = {}
+        providers: dict[str, set] = {}
         for workspace in self.config.workspaces.values():
             if not self.store.exists(workspace):
                 continue
@@ -893,14 +949,26 @@ class Controller:
             if state["phase"] != "opening":
                 continue
             for item_id, receipt in state["receipts"].items():
-                if receipt.get("action") != "restore" or receipt.get("state") == "not_started":
+                # A refusal before any effect launched nothing and owns nothing.
+                if receipt.get("action") != "restore" or receipt.get("state") in {"not_started", "refused"}:
                     continue
                 boot = receipt.get("boot_id")
                 if _known_boot_id(boot) and boot != observation["boot_id"]:
                     continue
                 reason = f"Unresolved restoration of {workspace.name} may own a window in this workspace"
                 witness = None
+                saved, group = None, None
+                try:
+                    recipe = lifecycle_session._identify(copy.deepcopy(self.store.recipe(workspace, state)))
+                    saved, group = next(((item, lifecycle_session._group(key))
+                                         for item, key, _ in workspace_switch._window_recipes(recipe)
+                                         if item.get("_lifecycle_id") == item_id), (None, None))
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    pass  # An unreadable recipe leaves the provider unknown.
+                why = "it was recorded in an earlier compositor session"
                 if boot == observation["boot_id"] and receipt.get("epoch") == observation["epoch"]:
+                    why = "no handoff or launch record identifies its window"
+
                     native = _complete_native_inventory(shell)
                     candidate = receipt.get("witness")
                     if isinstance(candidate, dict) and type(candidate.get("id")) is int and type(candidate.get("pid")) is int:
@@ -925,10 +993,7 @@ class Controller:
                                     break
                     if witness is None:
                         try:
-                            snapshot = self.store.recipe(workspace, state)
-                            saved = next((item for item, key, _ in workspace_switch._window_recipes(snapshot)
-                                          if key[0] == "vscode" and item.get("_lifecycle_id") == item_id), None)
-                            if saved is not None:
+                            if saved is not None and group == ("vscode",):
                                 token = state["transition"]["token"]
                                 record = vscode._read_launch_record(vscode._launch_record(token, saved["_native_id"]))
                                 if record is not None:
@@ -946,13 +1011,18 @@ class Controller:
                             if name != workspace.name:
                                 fences[name] = reason
                             continue
+                        why = "its recorded window is gone or changed"
                 # Unknown effect ownership cannot authorize another workspace
                 # to archive or close a potentially foreign launch.
-                uncertain.update({name: reason for name in names.values() if name != workspace.name})
-        return fences, uncertain
+                for name in names.values():
+                    if name != workspace.name:
+                        uncertain[name] = (f"{reason} ({why}; to finish it run: "
+                                           f"wsctl lifecycle reconcile {workspace.id})")
+                        providers.setdefault(name, set()).add(group)
+        return fences, uncertain, providers
 
     def _check_parking_opening(self, workspace: Workspace, state: dict, shell: dict) -> None:
-        fences, uncertain = self._foreign_opening_fences(shell)
+        fences, uncertain, providers = self._foreign_opening_fences(shell)
         if reason := fences.get(workspace.name):
             raise StateError(reason)
         if workspace.name not in uncertain:
@@ -978,6 +1048,7 @@ class Controller:
         if any(window.get("workspace") != slot["index"]
                or type(window.get("pid")) is not int or window["pid"] <= 0
                or witnesses.get(str(wid), {}).get("pid") != window.get("pid")
+               and _may_be_launch(window, providers[workspace.name])
                for wid, window in targets.items()):
             raise StateError(uncertain[workspace.name] + "; an unaccounted native window prevents parking")
 
@@ -1011,7 +1082,7 @@ class Controller:
         else:
             _check_effects()
         shell = desktop.capture_shell()
-        known, uncertain = self._foreign_opening_fences(shell)
+        known, uncertain, _ = self._foreign_opening_fences(shell)
         foreign_fences = {**uncertain, **known}
         selected = [self.config.workspace(workspace_id)] if workspace_id else list(self.config.workspaces.values())
         states = {}
@@ -1054,7 +1125,7 @@ class Controller:
         current = desktop.capture_shell()
         if _observed(shell) != _observed(current):
             raise StateError("compositor epoch changed during checkpoint; no recipes were published")
-        known, uncertain = self._foreign_opening_fences(current)
+        known, uncertain, _ = self._foreign_opening_fences(current)
         foreign_fences.update({**uncertain, **known})
         if final:
             if reason := _ending():
@@ -1136,6 +1207,29 @@ class Controller:
         saved_boot = state["transition"].get("boot_id")
         return _known_boot_id(saved_boot) and saved_boot != _current_boot_id()
 
+    def _finish_opening(self, workspace: Workspace, state: dict) -> dict:
+        """Restore what a partial opening still lacks, as `reconcile` does, before parking."""
+        self._report_phase("recovering")
+        from . import lifecycle_session
+        try:
+            return self._activate(workspace, state, state["desired"])
+        except StateError:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            current = self.store.read(workspace)
+            done = {key for key, receipt in current["receipts"].items()
+                    if receipt.get("action") == "restore" and receipt.get("state") == "verified"}
+            missing = [workspace_switch._text(_item_label(item, key))
+                       for item, key, _ in _records(lifecycle_session._identify(
+                           copy.deepcopy(self.store.recipe(workspace, current))))
+                       if item["_lifecycle_id"] not in done]
+            raise StateError(
+                "an interrupted opening still has windows and could not be finished, so nothing was closed. "
+                f"Fix the cause and run: wsctl lifecycle reconcile {workspace.id}; or park without the unrestored "
+                f"items after: wsctl lifecycle checkpoint --workspace {workspace.id} --accept-closed. "
+                f"Not restored: {', '.join(missing) or 'none, but the final verification failed'}. "
+                f"Cause: {error}") from error
+
     def _rollback_opening(self, workspace: Workspace, state: dict, *, prior_boot_parking: bool = False) -> dict:
         """Settle an empty interrupted operation without repeating uncertain effects."""
         snapshot = self.store.recipe(workspace, state)
@@ -1147,7 +1241,8 @@ class Controller:
         self._check_singleton_windows(workspace, shell)
         slot = self._slot(workspace, shell)
         if slot is not None and not workspace_switch._empty(shell, slot):
-            raise StateError("an interrupted opening still has windows; finish it or close them safely before rolling back")
+            raise StateError("an interrupted opening still has windows; finish it "
+                             f"(wsctl lifecycle reconcile {workspace.id}) or close them safely before rolling back")
         receipts = state["receipts"]
         observation = _observed(shell)
         if prior_boot_parking:
@@ -1253,6 +1348,11 @@ class Controller:
         shell = desktop.capture_shell()
         self._check_singleton_windows(workspace, shell)
         self._check_external_stop_receipts(workspace, state, shell)
+        if _unfinished_opening(state):
+            slot = self._slot(workspace, shell)
+            if slot is not None and not workspace_switch._empty(shell, slot):
+                state = self._finish_opening(workspace, state)
+                shell = desktop.capture_shell()
         self._check_parking_opening(workspace, state, shell)
         if external_stop and workspace.external_stop_argv:
             state, shell = self._stop_external_for_parking(workspace, state, shell)
@@ -1483,6 +1583,7 @@ class Controller:
                     raise StateError("compositor changed during missing-slot reconciliation")
                 if missing_slot_witnesses.intersection(_complete_native_inventory(current)):
                     raise StateError("a checkpoint window reappeared during missing-slot reconciliation; no further restore effects were requested")
+        unaccounted: list[str] = []
         try:
             if self.config.compact_workspaces:
                 shell = desktop.capture_shell()
@@ -1498,7 +1599,7 @@ class Controller:
                                                   originals=previous.get("originals"), epoch=previous.get("epoch"),
                                                   original_boot_id=previous.get("boot_id"),
                                                   receipts=state["receipts"], trusted_tmux=state.get("trusted_tmux", {}),
-                                                  before_effect=before, record=record,
+                                                  before_effect=before, record=record, notice=unaccounted.append,
                                                   **({"progress": restore_progress} if self._profile_plan is not None else {}),
                                                   **({"blocked": self._login[1], "abort_check": self._login[2]}
                                                      if self._login is not None else {}),
@@ -1544,7 +1645,7 @@ class Controller:
                 recovery_attention = list(dict.fromkeys([*recovery_attention,
                     "Chrome redirected a saved tab to its site root; original checkpoint retained"]))
             state.update(priority=priority, observed=desired, phase="idle", transition=None, receipts={}, trusted_tmux=tmux,
-                         observation=_observed(shell), attention=[], checkpoint_attention=recovery_attention,
+                         observation=_observed(shell), attention=unaccounted, checkpoint_attention=recovery_attention,
                          recovery_attention=recovery_attention, checkpoint_observation=_observed(shell),
                          checkpoint_windows=witnesses)
             return self.store.write(workspace, state)
@@ -1916,7 +2017,17 @@ class Controller:
             if self.config.compact_workspaces:
                 shell = desktop.capture_shell()
                 park_first = any(self._profile_replacement_ready(key, shell) for key in incoming)
-            for key, state in sorted(targets.items(), key=lambda item: item[1] != "parked", reverse=not park_first):
+            # Within a group, unfinished openings go first: finishing one
+            # resolves the launches that would fence its neighbours' parking.
+            unfinished = set()
+            for key in targets:
+                try:
+                    if self.store.read(self.config.workspace(key))["phase"] == "opening":
+                        unfinished.add(key)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # set() reports the invalid state.
+            for key, state in sorted(targets.items(), key=lambda item: (
+                    (item[1] == "parked") != park_first, item[0] not in unfinished)):
                 self._profile_workspace = key
                 self._report_phase("preparing-workspace")
                 try:

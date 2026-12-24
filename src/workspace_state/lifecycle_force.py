@@ -10,7 +10,7 @@ import select
 import signal
 import stat
 
-from . import graphical_stop, operations, workspace_switch as switch
+from . import graphical_stop, operations, social_apps, workspace_switch as switch
 from .util import CommandError
 
 
@@ -243,6 +243,98 @@ def prepare_scope(window: dict, *, inventory: Callable[[], dict]) -> dict:
     """Observe an exclusive, complete application scope before a native close."""
     proof, _ = _inspect_live(window, _all_windows(inventory()))
     return proof
+
+
+def _parent(pid: int) -> int:
+    """The parent process, from the world-readable status of any user's process."""
+    try:
+        return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(") ", 1)[1].split()[1])
+    except FileNotFoundError:
+        return 0
+
+
+def prepare_process(window: dict, *, inventory: Callable[[], dict], closing: Callable[[], set[int]]) -> dict:
+    """Prove one application's own process tree inside a scope it only shares.
+
+    A desktop app started by another application lives in that application's
+    scope. Only the window's process and its descendants are authorized, and
+    only when the process runs a configured executable of the window's app, is
+    not the scope's main process, and no window outside the closing set belongs
+    to the tree.
+    """
+    all_windows = _all_windows(inventory())
+    if not _original_present(all_windows, window):
+        raise CommandError("Application window disappeared before its process was verified")
+    pid = window["pid"]
+    owner, target = _member(pid)
+    apps = [app for app in social_apps.configured_apps() if social_apps.matching_windows(app, {"windows": [
+        next(other for other in all_windows if other["id"] == window["id"])]})]
+    if len(apps) != 1 or Path(target).name.lower() not in apps[0].executables:
+        raise CommandError("The window process is not a configured executable of its application")
+    directory = _scope_directory(owner.group)
+    processes = {}
+    for root, _, _ in os.walk(directory):
+        for value in (Path(root) / "cgroup.procs").read_text().split():
+            found = graphical_stop.process(int(value))
+            if found is not None:
+                processes[found.pid] = found
+    if pid not in processes:
+        raise CommandError("The window process left its application scope")
+    # The main process: the one the scope is named after, and the oldest one.
+    named = re.search(r"-([0-9]+)\.scope\Z", Path(owner.group).name)
+    main = {min(processes.values(), key=lambda item: (item.started, item.pid)).pid}
+    if named:
+        main.add(int(named[1]))
+    if pid in main:
+        raise CommandError("The window process is the main process of a shared application scope")
+    tree = {pid}
+    while added := {child.pid for child in processes.values() if child.parent in tree} - tree:
+        tree |= added
+    outside = closing()
+    for other in all_windows:
+        if other["id"] in outside:
+            continue
+        current, seen = other["pid"], set()
+        while current > 1 and current not in seen:
+            if current in tree:
+                raise CommandError("The window's process tree also owns a window outside the authorized close")
+            seen.add(current)
+            current = _parent(current)
+    current_boot = operations.boot_id()
+    if not _known_boot(current_boot):
+        raise CommandError("Application process boot identity is unverified")
+    return {"group": owner.group, "boot_id": current_boot,
+            "members": _member_proof({member: _member(member) for member in sorted(tree)})}
+
+
+def kill_process(window: dict, proof: dict, *, inventory: Callable[[], dict], closing: Callable[[], set[int]],
+                 before_effect: Callable[[], None]) -> None:
+    """End exactly the proven tree: SIGTERM, a bounded wait, then SIGKILL."""
+    with ExitStack() as stack:
+        descriptors = []
+        for member in proof["members"]:
+            descriptor = os.pidfd_open(int(member))
+            descriptors.append(descriptor)
+            stack.callback(os.close, descriptor)
+
+        def exited() -> bool:
+            poller = select.poll()
+            for descriptor in descriptors:
+                poller.register(descriptor, select.POLLIN)
+            return len([fd for fd, event in poller.poll(0) if event & select.POLLIN]) == len(descriptors)
+
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            before_effect()
+            if number == signal.SIGTERM and prepare_process(window, inventory=inventory, closing=closing) != proof:
+                raise CommandError("Application process tree changed before escalation")
+            for descriptor in descriptors:
+                try:
+                    signal.pidfd_send_signal(descriptor, number)
+                except ProcessLookupError:
+                    pass  # This pinned process has already exited.
+            if switch._wait_until(exited, switch.CLOSE_WAIT_SECONDS):
+                return
+        raise CommandError("Application process did not exit after escalation")
 
 
 def force_close(window: dict, *, inventory: Callable[[], dict], before_effect: Callable[[], None],

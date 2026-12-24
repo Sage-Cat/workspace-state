@@ -211,6 +211,8 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         journal[key] = receipt
 
     def fields_for(prior: dict) -> dict:
+        if prior.get("method") == "process-kill":
+            return {"method": "process-kill", "force_process": prior["force_process"]}
         scope = lifecycle_force.receipt_scope(prior)
         if scope is None:
             return {}
@@ -260,6 +262,8 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
         witness = _witness(window)
         key = key_for(wid)
         fields = fields_for(journal.get(key, {}))
+        if fields.get("method") == "process-kill":
+            fields = {}  # A window that survived is proven again from scratch.
         try:
             if fields and fields["method"] != "scope-close":
                 raise CommandError("An earlier application escalation is unresolved; do not signal its scope again")
@@ -308,11 +312,19 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
                 while wid in current()[2] and time.monotonic() < deadline:
                     time.sleep(.1)
             if wid in current()[2]:
-                if not fields:
-                    raise CommandError(
-                        f"{refusal or 'Native close did not finish'}; no exclusive pre-close scope to escalate")
                 try:
-                    escalate(key, witness, fields)
+                    if fields:
+                        escalate(key, witness, fields)
+                    else:
+                        closing = lambda: set(current()[2])
+                        try:
+                            proof = lifecycle_force.prepare_process(witness, inventory=inventory, closing=closing)
+                        except (OSError, RuntimeError, ValueError) as error:
+                            raise CommandError(f"no exclusive pre-close scope to escalate; {error}") from error
+                        fields = {"method": "process-kill", "force_process": proof}
+                        write(key, "requested", witness, fields)
+                        lifecycle_force.kill_process(witness, proof, inventory=inventory, closing=closing,
+                                                     before_effect=before_effect)
                 except (OSError, RuntimeError, ValueError) as error:
                     raise CommandError(f"{refusal or 'Native close did not finish'}; {error}") from error
                 deadline = time.monotonic() + switch.CLOSE_WAIT_SECONDS
@@ -322,7 +334,7 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
                 raise CommandError("The target window remains open after forced parking")
             # A prepared scope can still own another target window. Its tray
             # processes are verified or stopped only after every native close.
-            if not fields:
+            if not scope_for(fields):
                 write(key, "verified", witness, fields)
         except (OSError, RuntimeError, ValueError) as error:
             write(key, "failed", witness, fields, detail=str(error))
@@ -355,9 +367,9 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
     scopes = {}
     for key, prior in list(journal.items()):
         fields = fields_for(prior)
-        if not fields:
-            continue
         scope = scope_for(fields)
+        if not scope:
+            continue
         scopes.setdefault((scope["boot_id"], scope["group"]), []).append((key, prior.get("witness"), fields))
     for group in scopes.values():
         # A prior uncertain SIGKILL is never replayed merely because another
@@ -402,8 +414,8 @@ def close(entry: dict, *, before_effect: Callable[[], None], record: Callable[[s
             witness = prior.get("witness")
             if (prior.get("action") == "close" and prior.get("state") in {"requested", "failed"}
                     and prior.get("epoch") == entry["epoch"] and prior.get("boot_id") == entry["boot_id"]
-                    and not fields_for(prior) and isinstance(witness, dict)
+                    and not scope_for(fields_for(prior)) and isinstance(witness, dict)
                     and type(witness.get("id")) is int and witness["id"] > 0
                     and type(witness.get("pid")) is int and witness["pid"] > 0
                     and witness["id"] not in native):
-                write(key, "verified", witness, {})
+                write(key, "verified", witness, fields_for(prior))

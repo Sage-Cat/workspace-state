@@ -901,6 +901,7 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                       external_app_ids: tuple[str, ...] = (),
                       before_effect: Callable[[], None], record: Record,
                       progress: Callable[[str], None] | None = None, blocked: dict | None = None,
+                      notice: Callable[[str], None] | None = None,
                       abort_check: Callable[[], None] | None = None) -> None:
     """Restore one recipe using existing scoped providers and durable item claims.
 
@@ -911,6 +912,9 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     One failed item does not stop the others; StateError stops immediately.
     A refused provider group collects in `blocked`, keyed ("chrome", profile),
     ("desktop app", id) or (provider,), and gets no further launch.
+
+    A window outside the recipe stops a launch only within the same provider
+    group. Windows of other groups stay open and are reported to `notice`.
     """
     snapshot = _identify(migrate(snapshot))
     storage.validate(snapshot)
@@ -1075,7 +1079,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                 blocked.setdefault(group, "a Chrome window is open without a connected companion")
             if group in blocked:
                 raise CommandError(f"Not started after an earlier refusal: {blocked[group]}")
-            # Do not mutate a workspace that contains unaccounted windows.
+            # An unaccounted window of this provider could be the saved one, or
+            # become its duplicate. Another application's window cannot.
             edited_windows = _edited_windows(targets, receipts, shell, slot)
             owned_editor = None
             marker = None
@@ -1094,7 +1099,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
                                  or row.get("_vscode_resume_marker") == marker))
                    and edited_windows.get(row["_native_id"]) != observed_key[0]
                    for row, observed_key, _ in items
-                   if row["_native_id"] not in claimed and not _bootstrap_row(row, observed_key)):
+                   if row["_native_id"] not in claimed and not _bootstrap_row(row, observed_key)
+                   and _group(observed_key) == group):
                 raise _Unsettled("Workspace contains a window not accounted for by its recipe")
             if (receipt.get("action") == "restore" and receipt.get("state") != "not_started"
                     and not resume_only
@@ -1291,11 +1297,12 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
     if errors:
         raise CommandError("; ".join(dict.fromkeys(map(str, errors)))) from errors[0]
 
+    groups = {_group(key) for _, key, _ in targets}
     deadline = time.monotonic() + SETTLE_SECONDS
     while True:
         shell, live, items = observe()
         present = {row["_native_id"] for row, key, _ in items
-                   if row["_native_id"] in claimed or not _bootstrap_row(row, key)}
+                   if row["_native_id"] in claimed or _group(key) in groups and not _bootstrap_row(row, key)}
         if shell["enable_epoch"] == restored_epoch and present == claimed:
             break
         # Only an extra window can be one in transit to another workspace.
@@ -1317,3 +1324,8 @@ def restore_workspace(name: str, snapshot: dict, token: str, *, originals: dict 
         if _window_witness(_by_id(shell, current["_native_id"])) != witness:
             raise CommandError("A verified restored window changed identity")
         _verify_item(snapshot, live, shell, item, key, target, current)
+    if notice is not None:
+        for row, key, _ in items:
+            if row["_native_id"] not in claimed and not _bootstrap_row(row, key):
+                window = switch._everything(shell)[row["_native_id"]]
+                notice(f"Not part of the saved workspace; left open: {switch._describe(window)}")
