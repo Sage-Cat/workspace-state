@@ -88,36 +88,47 @@ window requires a verified close receipt before a replacement can be launched.
 Explicit missing-slot reconciliation preserves its original absence checks
 across retries, including a failed slot insertion.
 
-## Login restore
+## Login restore and profiles
 
-`lifecycle login` restores the unparked workspaces whose GNOME slot exists
-first. A new window appears on the active workspace until GNOME moves it, so
-that workspace restores alone; the others then restore at the same time. Slot
-insertion, parking and recovery follow one at a time, because they renumber
-slots. Each workspace restores one item at a time, with Chrome windows last.
-Provider lanes keep the old category workers' rule: one window at a time per
-Chrome profile, desktop app or other provider. Exact Chrome capture can mark
-companion windows, so Chrome restorations and Chrome captures take turns. If the
-user moves to a restoring workspace, its observation looks again for up to 8
-seconds while another workspace's window may pass through; after an effect it
-only re-observes and never relaunches, and such an observation failure blocks
-no provider.
+`lifecycle login` and profile application share one restoration order. Slot
+insertion, parking and recovery run one at a time, because they renumber slots.
+A profile inserts every missing incoming slot before any window opens. The
+unparked workspaces whose slot exists then restore at the same time. A new
+window appears on the active workspace until GNOME moves it, so that workspace
+restores alone first. Login restores the remaining workspaces afterwards, and
+each profile workspace keeps its own outcome.
 
-Restoration holds a gnome-winctl quiet-restore lease, so it does not disturb
-the user. Login holds one lease for every workspace it restores. Opening a
-workspace outside login holds its own lease. The lease names the
+Within a workspace, provider groups (one Chrome profile, one desktop app,
+otherwise the provider) restore at the same time, and the items of one group
+stay in order. Provider lanes keep the old category workers' rule across all
+workspaces: one window at a time per group. A lane is held until its window's
+placement and content are verified, because a second launch of the same
+provider could not be told apart from an unclaimed window. While several groups
+restore, each observes only its own provider's windows; the final verification
+observes the whole workspace. Exact Chrome capture can mark companion windows,
+so Chrome restorations and Chrome captures take turns. If the user moves to a
+restoring workspace, its observation looks again for up to 8 seconds while
+another workspace's window may pass through; after an effect it only
+re-observes and never relaunches, and such an observation failure blocks no
+provider.
+
+Restoration holds a gnome-winctl quiet-restore lease. Login holds one lease for
+every workspace it restores. Opening a workspace outside login holds its own
+lease, and concurrent openings hold separate ones. The lease names the
 applications the recipes open: Chrome, Kitty, Nemo, VS Code or VSCodium,
-Alacritty and the configured desktop apps. GNOME veils their new windows and
-staged windows until placement settles. Restored windows cannot take focus or
-switch the user's workspace. A background thread renews the lease every 20
-seconds, and the lease ends when the restore finishes. If wsctl dies, the
-lease lapses within a minute. Restoration proceeds as before when the Shell
-lacks the capability or refuses the lease.
+Alacritty and the configured desktop apps. GNOME only silences the "is ready"
+notifications of windows they open during the lease. Restored windows stay
+visible and clickable, a staged window can briefly appear on the active
+workspace before its handoff, and GNOME decides focus and the active
+workspace. A background thread renews the lease every 20 seconds, and the lease
+ends when the restore finishes. If wsctl dies, the lease lapses within a minute.
+Restoration proceeds as before when the Shell lacks the capability or refuses
+the lease.
 
 A failed item does not stop the others. A
 failed launch, or a Chrome refusal while that profile's companion is not
-connected, blocks further launches of its provider group (one Chrome profile,
-one desktop app, otherwise the provider) for the rest of the login; other
+connected, blocks further launches of its provider group for the rest of the
+login; other
 refusals without an effect block nothing, and
 existing windows can still be adopted. A lifecycle configuration or compositor
 change still stops at once. While no Chrome companion is connected, restore
@@ -145,7 +156,7 @@ stage per unparked workspace for the login HUD, adding one for a parked
 workspace only if its verification fails; a refusal before the lock is
 published as failed, and a killed or timed out service closes only its own
 status. Abort is honored before a new restore request, between workspaces and
-during the companion wait. The current item finishes, nothing is closed and the
+during the companion wait. The items already requested finish, nothing is closed and the
 unfinished workspaces are shown as stopped. The end of the graphical session
 also stops restoration: unfinished workspaces are shown as not restored instead
 of failed.
