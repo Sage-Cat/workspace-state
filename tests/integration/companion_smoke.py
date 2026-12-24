@@ -605,9 +605,10 @@ def chrome_workspace_switch(cdp, extension_id, fixture_url, mapping, output):
 
 def code(root, output):
     from workspace_state import vscode
-    executable = shutil.which('code')
+    from unittest.mock import patch
+    executable = shutil.which('code') or shutil.which('codium')
     if not executable:
-        raise SkipCompanion('VS Code is not installed')
+        raise SkipCompanion('VS Code or VSCodium is not installed')
     profile = root / 'code-profile'
     (profile / 'User').mkdir(parents=True)
     (profile / 'User/settings.json').write_text(json.dumps({
@@ -644,7 +645,14 @@ def code(root, output):
         live = vscode._LiveWindows().get(time.monotonic() + 5)
         assert len(live) == 1 and live[0]['user_data_dir'] == str(profile), live
         assert vscode._request(state['endpoint'], 'probe')['ready'] is True
-        return {'profile': state['profile'], 'editor_uri': editor.as_uri(), 'native_window_id': live[0]['shell']['id'], 'build': state['build']}
+        # A new adapter, as used on the next periodic checkpoint, must read
+        # the real companion's current state without creating another tab.
+        with patch.object(vscode._LiveWindows, '_identify', side_effect=AssertionError('Repeated identification tab')):
+            again = vscode._LiveWindows().get(time.monotonic() + 5)
+        assert len(again) == 1 and again[0]['shell']['id'] == live[0]['shell']['id'], again
+        assert editor.as_uri() in again[0]['editor_uris'], again
+        return {'profile': state['profile'], 'editor_uri': editor.as_uri(), 'native_window_id': live[0]['shell']['id'],
+                'build': state['build'], 'product': state['product'], 'marker_free_repeat': True}
     finally:
         stop(process)
 
