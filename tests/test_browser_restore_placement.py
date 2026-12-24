@@ -11,7 +11,9 @@ from workspace_state.browser import (BrowserPlacementPending, BrowserUnavailable
 
 class BrowserRestorePlacementTests(unittest.TestCase):
     def test_lost_identification_reply_releases_locally_owned_token(self):
-        def request(action, _payload, **_kwargs):
+        def request(action, _payload=None, **_kwargs):
+            if action == 'list_windows':
+                return []  # No title to match, so only a marker can identify it.
             if action == 'identify_window':
                 raise BrowserUnavailable('identify reply lost')
             return {'released': True}
@@ -23,7 +25,7 @@ class BrowserRestorePlacementTests(unittest.TestCase):
             with self.assertRaisesRegex(BrowserUnavailable, 'identify reply lost'):
                 browser._identify_native_window(profile='Default', chrome_window_id=42, app_id='google-chrome')
         self.assertEqual([call.args[0] for call in rpc.call_args_list],
-                         ['identify_window', 'release_window_identification'])
+                         ['list_windows', 'identify_window', 'release_window_identification'])
         self.assertEqual(rpc.call_args.args[1], {'window_id': 42, 'token': 'owned-token', 'focus': False})
         self.assertEqual(rpc.call_args.kwargs['timeout'], 2)
         capture.assert_not_called()
@@ -55,7 +57,7 @@ class BrowserRestorePlacementTests(unittest.TestCase):
             with (
                 self.subTest(reply=reply),
                 patch.object(browser.uuid, 'uuid4', return_value=SimpleNamespace(hex='owned-token')),
-                patch.object(browser, 'request_browser', side_effect=[reply, {'released': True}]) as rpc,
+                patch.object(browser, 'request_browser', side_effect=[[], reply, {'released': True}]) as rpc,
                 patch.object(browser, 'capture_shell') as capture,
             ):
                 with self.assertRaisesRegex(BrowserUnavailable, 'invalid window identification'):
@@ -83,7 +85,9 @@ class BrowserRestorePlacementTests(unittest.TestCase):
 
     def test_restore_identifies_inactive_normal_window_without_focus_or_workspace_change(self):
         calls = []
-        def request(action, payload, **kwargs):
+        def request(action, payload=None, **kwargs):
+            if action == 'list_windows':
+                return []
             calls.append((action, payload))
             if action == 'identify_window':
                 return {'window_id': 42, 'token': payload['token'], 'marker_tab_id': 99}
