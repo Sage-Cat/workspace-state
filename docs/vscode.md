@@ -83,6 +83,12 @@ To identify a window precisely, the companion briefly opens a read-only,
 script-disabled webview with a random title. The adapter matches that unique
 title to a GNOME window, then disposes only that temporary panel. Focus is
 preserved; a three-second lease also cleans up after an interrupted client.
+Once identified, the companion instance and its authenticated process ID are
+bound to the GNOME stable window ID and native PID in a private runtime cache.
+Later checkpoints reuse that proof within the same GNOME enable epoch, reading
+fresh editor state from the companion without opening any identification tabs.
+A new companion instance, changed PID or new GNOME epoch requires identification
+again. An unresponsive companion still cannot supply a checkpoint.
 Custom `window.title` settings that omit the active editor can hide the marker;
 this produces an explicit identification failure, never title/PID guessing.
 Only Code marker identification is serialized with other Code identification.
@@ -106,8 +112,8 @@ workspaces use native Code session recovery. If their exact identity is not
 recovered, the job reports failure rather than synthesizing a different empty
 window or workspace. Deleted projects, missing/renamed profiles, ambiguous
 profile identities and unavailable saved displays likewise remain visible.
-The current adapter targets the installed stable `code` application, not
-Insiders, VSCodium, or an editor running inside a Windows VM.
+The adapter supports the installed stable `code` and `codium` applications on
+the local GNOME desktop.
 
 ## Verification
 
