@@ -126,12 +126,15 @@ workspace that has one. A cold Chrome without a background app quits after its
 windowless start, so the visible bootstrap follows as soon as no Chrome process
 remains. The bootstrap is a data page whose title carries the launch token,
 because Chrome opens a command-line `about:blank#fragment` as a New Tab page.
+That title, not the browser process environment, identifies the bootstrap
+window: Chrome rewrites its process title over the environment block.
 It is not treated as foreign, GNOME closes it after the first verified window
 of that profile once the token titles exactly one native window, and it is
 never saved in a checkpoint.
 
 After the first pass, failed workspaces are applied once more, after waiting up
-to 90 seconds for a blocked Chrome profile's companion. Requested and failed
+to 90 seconds for a blocked Chrome profile's companion and, when VS Code is
+blocked, for every VS Code companion to answer. Requested and failed
 receipts stay fenced, so this launches only what was never attempted or not
 started. A profile whose companion never connected stays blocked, and the
 status names the manual step: reload the companion, then restart

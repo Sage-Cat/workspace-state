@@ -45,6 +45,8 @@ It no longer declares the companion missing after a fixed eight-second wait.
 A short socket response timeout is also retryable inside that full readiness
 budget, including the acknowledgement after opening a missing project; it does
 not trigger another project launch or bypass the wait while extensions activate.
+After a project launch, the wait for its new window skips companions that are
+busy, so one extension host held by another extension cannot hide the new window.
 A selected window is placed as soon as its companion confirms the exact project,
 before the storage and editor checks. If its companion is busy during any of
 these requests, the window is retried after the other windows within the same
