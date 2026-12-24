@@ -170,6 +170,11 @@ after observing the saved placement. A recipe saved before `steam_title` existed
 keeps the earlier frame-only rules, so it can still match a window by size alone
 until the next save records the titles.
 
+Steam installs a pending update in a window of its own process
+(`-child-update-ui`), also titled Steam, and then opens the client's main window.
+That window never counts as a saved Steam window: restore waits for the main
+window, and a scoped save refuses while it is open, keeping the last-good recipe.
+
 Schema version 7 is unchanged: `placement_ambiguous` and `steam_title` are
 optional extra fields. A release without them ignores `steam_title`, and treats a
 window that has `placement_ambiguous` and no placement as one with no saved

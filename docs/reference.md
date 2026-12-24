@@ -395,7 +395,8 @@ Each app records whether its process was running and one of three modes:
 Restore never kills an independently running app and never sends messages.
 It uses installed desktop launchers and independent graphical service ownership.
 If a launcher replaces its splash/updater window (as Discord does), restoration
-follows the replacement instead of waiting on the vanished window ID. Newly
+follows the replacement instead of waiting on the vanished window ID. Steam's
+update window, also titled Steam, never counts as its main window. Newly
 launched windows must keep their verified placement for three seconds; retries
 share the original per-app deadline and never relaunch the app. Activity logs
 identify window replacements and report the observed placement on timeout.
