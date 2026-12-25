@@ -1317,6 +1317,24 @@ class LoginBootTests(TestCase):
         self.assertEqual((document["operation_state"], document["overall_state"]), ("completed", "ready"))
         self.assertEqual([(row["state"], row["current"]) for row in document["stages"]], [("ready", 2)] * 2)
 
+    def test_first_pass_failure_waits_for_the_second_pass_instead_of_showing_failed(self):
+        # The companion connects only after the first pass, as at a real login.
+        self.assertEqual({key: row["state"] for key, row in self.controller.login().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        events = [[event["state"] for event in row["events"]] for row in self.document()["stages"]]
+        self.assertTrue(all("failed" not in states for states in events), events)
+        self.assertTrue(any("waiting" in states for states in events), events)
+
+    def test_failure_of_the_second_pass_is_shown_as_failed(self):
+        self.chrome_failure = ProviderRestoreError("tabs were not verified")
+        outcomes = self.controller.login()
+        failed = next(key for key, row in outcomes.items() if row["state"] == "failed")
+        stage = next(row for row in self.document()["stages"] if row["id"] == failed)
+        states = [event["state"] for event in stage["events"]]
+        self.assertEqual((states[-1], stage["state"]), ("failed", "failed"))
+        self.assertIn("waiting", states)  # The first pass only announced the retry.
+        self.assertTrue(any(event["message"].startswith("Will retry: ") for event in stage["events"]))
+
     def test_absent_companion_keeps_other_windows_and_names_the_manual_step(self):
         lifecycle.time.sleep.side_effect = None
         lifecycle.time.monotonic = Mock(side_effect=[0., 1., lifecycle.COMPANION_WAIT_SECONDS])
