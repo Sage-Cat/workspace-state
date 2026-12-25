@@ -343,6 +343,67 @@ class LifecycleControllerTests(TestCase):
         self.session.close_workspace.assert_not_called()
         self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
 
+    def test_profile_switch_keeps_its_boot_only_when_the_ending_session_stops_it(self):
+        self.controller.profile("focus")
+        self.assertNotIn("boot_id", self.store.read_profile())
+        self.controller.set("beta", "active")
+        with patch.object(lifecycle, "_ending", return_value="logging out"):
+            outcomes = self.controller.profile("focus")
+        self.assertEqual({row["state"] for row in outcomes.values()}, {"failed"})
+        self.assertEqual(self.store.read_profile()["boot_id"], "fixture-boot")
+        # A switch that fails on its own is not finished at the next login.
+        with patch.object(self.controller, "set", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.controller.profile("focus")
+        self.assertNotIn("boot_id", self.store.read_profile())
+
+    def _interrupted_switch(self, boot_id: str) -> None:
+        """Power-off stopped a switch to `focus` before it parked Beta; this is the next boot."""
+        for workspace in (self.alpha, self.beta):
+            state = self.store.read(workspace)
+            state["observation"]["boot_id"] = "old-boot"
+            self.store.write(workspace, state)
+        self.store.write_profile({"version": 1, "id": "focus", "token": "a" * 32,
+                                  "targets": self.config.profiles["focus"],
+                                  "outcomes": {"alpha": {"state": "verified", "desired": "active"}},
+                                  "boot_id": boot_id})
+        self.session.restore_workspace.reset_mock()
+
+    def test_login_finishes_a_profile_switch_that_the_end_of_the_session_stopped(self):
+        self._interrupted_switch("old-boot")
+        outcomes = self.controller.login()
+        self.assertEqual(outcomes, {"alpha": {"state": "verified"},
+                                    "beta": {"state": "skipped", "detail": "verified parked workspace"}})
+        beta = self.store.read(self.beta)
+        self.assertEqual((beta["desired"], beta["observed"], beta["phase"]), ("parked", "parked", "idle"))
+        self.assertEqual([call.args[0] for call in self.session.restore_workspace.call_args_list], ["Alpha"])
+        self.assertNotIn("boot_id", self.store.read_profile())
+        # The request is finished once: a later change survives the next login.
+        self.controller.set("beta", "active")
+        self.controller.login()
+        self.assertEqual(self.store.read(self.beta)["desired"], "active")
+
+    def test_login_opens_a_parked_workspace_that_the_stopped_switch_wanted_open(self):
+        self.config.profiles["wide"] = {"alpha": "active", "beta": "active"}
+        self.controller.set("beta", "parked")
+        self._interrupted_switch("old-boot")
+        self.store.write_profile({**self.store.read_profile(), "id": "wide", "targets": self.config.profiles["wide"]})
+        outcomes = self.controller.login()
+        self.assertEqual(outcomes, {"alpha": {"state": "verified"}, "beta": {"state": "verified"}})
+        beta = self.store.read(self.beta)
+        self.assertEqual((beta["desired"], beta["observed"], beta["phase"]), ("active", "active", "idle"))
+        self.assertEqual(sorted(call.args[0] for call in self.session.restore_workspace.call_args_list),
+                         ["Alpha", "Beta"])
+
+    def test_login_leaves_a_switch_of_this_boot_or_of_a_changed_profile_alone(self):
+        for boot_id, targets in (("fixture-boot", None), ("old-boot", {"alpha": "parked", "beta": "active"})):
+            with self.subTest(boot_id=boot_id):
+                self._interrupted_switch(boot_id)
+                if targets:
+                    self.config.profiles["focus"] = targets
+                self.controller.login()
+                self.assertEqual(self.store.read(self.beta)["desired"], "active")
+                self.assertEqual(self.store.read(self.alpha)["desired"], "active")
+
     def test_login_skips_parked_and_interrupted_and_keeps_other(self):
         self.controller.set("alpha", "parked")
         beta = self.store.read(self.beta)
