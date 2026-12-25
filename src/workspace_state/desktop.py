@@ -554,9 +554,19 @@ def wait_for_scoped_handoff(request_id: str, deadline: float) -> bool:
         if state == "placed":
             return True
         if state in {"cancelled", "expired", "failed"}:
-            raise CommandError(f"GNOME scoped placement {state}")
+            raise CommandError(f"GNOME scoped placement {state}{_placement_reason(token)}")
         time.sleep(min(.1, max(0, deadline - time.monotonic())))
     return False
+
+
+def _placement_reason(token: str) -> str:
+    """WinCtl's own reason for a terminal placement, for the error a restore reports."""
+    try:
+        result = _winctl(["expectation", token], timeout=1)
+    except (CommandError, FileNotFoundError):
+        return ""
+    message = result.get("message") if isinstance(result, dict) else None
+    return f": {message[:200]}" if isinstance(message, str) and message else ""
 
 
 def cancel_expected_window(expectation_id: str) -> bool:
