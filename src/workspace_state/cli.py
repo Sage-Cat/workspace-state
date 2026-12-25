@@ -673,15 +673,23 @@ def _record_seen(keys: Collection[str]) -> None:
 
 
 @contextmanager
-def _startup_restore_idle() -> Iterator[None]:
-    """Hold the login restore lock without waiting; restore marks windows too."""
+def _startup_restore_idle(*, timeout: float | None = None) -> Iterator[None]:
+    """Hold the login restore lock; restore marks windows too.
+
+    Without `timeout` it never waits; with one it waits that long.
+    """
     from .storage import StateBusy
     descriptor = os.open(_startup_directory() / "restore.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise StateBusy("the login restore is running") from error
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if deadline is None or time.monotonic() >= deadline:
+                    raise StateBusy("the login restore is running") from error
+                time.sleep(0.1)
         yield
     finally:
         os.close(descriptor)

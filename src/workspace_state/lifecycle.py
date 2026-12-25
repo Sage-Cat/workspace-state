@@ -39,13 +39,25 @@ COMPANION_HINT = ("Reload the Workspace State companion in chrome://extensions, 
                   "systemctl --user restart wsctl-lifecycle-restore.service")
 
 
+# Of the final save's budget (logind's delay less a reserve, at most 20 s),
+# the part spent waiting for a running transaction to stop.
+FINAL_LOCK_SECONDS = 12.0
+
+
 @contextmanager
 def operation_lock(*, final: bool = False):
     # Same acquisition order as the legacy switch. Never acquire a state lock
-    # and then wait for a capture or another desktop transaction.
+    # and then wait for a capture or another desktop transaction. The final
+    # save waits, within its budget, for a running transaction or login
+    # restore: both stop at their next effect once the session is ending.
     from . import cli
-    with (workspace_switch._switch_lock(), storage.capture_lock(timeout=15 if final else 3),
-          cli._startup_restore_idle(), storage.state_lock(wait=False)):
+    deadline = time.monotonic() + FINAL_LOCK_SECONDS
+
+    def wait() -> float | None:
+        return max(0.0, deadline - time.monotonic()) if final else None
+
+    with (workspace_switch._switch_lock(timeout=wait()), storage.capture_lock(timeout=wait() if final else 3),
+          cli._startup_restore_idle(timeout=wait()), storage.state_lock(wait=False)):
         yield
 
 

@@ -142,7 +142,8 @@ class SwitchBlocked(CommandError):
 
 
 @contextmanager
-def _switch_lock():
+def _switch_lock(*, timeout: float | None = None):
+    """Take the switch lock; with `timeout`, wait that long for a running switch."""
     directory = _directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
@@ -155,11 +156,16 @@ def _switch_lock():
         finally:
             os.close(parent_fd)
     fd = os.open(directory / "switch.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise storage.StateBusy("another workspace switch is running") from error
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if deadline is None or time.monotonic() >= deadline:
+                    raise storage.StateBusy("another workspace switch is running") from error
+                time.sleep(0.1)
         yield
     finally:
         os.close(fd)
