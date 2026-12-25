@@ -67,6 +67,19 @@ class QuietRestoreLeaseTests(unittest.TestCase):
         self.assertIn("quiet restoration is unavailable", stderr.getvalue())
 
 
+class ScopedHandoffTests(unittest.TestCase):
+    def test_a_failed_placement_names_winctls_reason(self):
+        results = {"one": {"status": "failed", "message": "window did not settle within the budget"},
+                   "two": {"status": "expired"}}
+        for token, suffix in (("one", ": window did not settle within the budget"), ("two", "")):
+            with self.subTest(token=token), \
+                    patch.object(desktop, "_winctl", side_effect=lambda arguments, **_: results[arguments[1]]):
+                with self.assertRaises(CommandError) as raised:
+                    desktop.wait_for_scoped_handoff(f"native-handoff:{token}", float("inf"))
+                self.assertEqual(str(raised.exception),
+                                 f"GNOME scoped placement {results[token]['status']}{suffix}")
+
+
 class RestoredAppIdTests(unittest.TestCase):
     def test_every_provider_names_the_windows_it_opens(self):
         records = [
