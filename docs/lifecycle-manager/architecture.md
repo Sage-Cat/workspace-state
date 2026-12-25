@@ -149,7 +149,9 @@ blocked, for every VS Code companion to answer. Requested and failed
 receipts stay fenced, so this launches only what was never attempted or not
 started. A profile whose companion never connected stays blocked, and the
 status names the manual step: reload the companion, then restart
-`wsctl-lifecycle-restore.service`.
+`wsctl-lifecycle-restore.service`. Until the second pass decides, the HUD shows
+a workspace that failed in the first pass as waiting, with the reason it will
+retry; only a failure of the second pass is shown as failed.
 
 The coordinator holding the operation lock publishes a startup status with one
 stage per unparked workspace for the login HUD, adding one for a parked

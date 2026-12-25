@@ -170,6 +170,10 @@ after observing the saved placement. A recipe saved before `steam_title` existed
 keeps the earlier frame-only rules, so it can still match a window by size alone
 until the next save records the titles.
 
+GNOME gives a game that Steam started Steam's application identity. A Steam
+window must therefore be drawn by one of Steam's configured executables; a game
+window is not saved as a Steam window.
+
 Steam installs a pending update in a window of its own process
 (`-child-update-ui`), also titled Steam, and then opens the client's main window.
 That window never counts as a saved Steam window: restore waits for the main

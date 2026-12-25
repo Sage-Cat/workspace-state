@@ -292,8 +292,10 @@ It registers for GNOME end-session and logind shutdown signals and delegates
 the final save to the existing bounded process-group handling. Its budget is
 at most 20 seconds, adjusted to logind's delay window. A timeout terminates
 the checkpoint's worker group and releases the delay inhibitor. GNOME receives
-an affirmative end-session response. The periodic checkpoint provides the
-baseline when final save is skipped, incomplete or timed out. The shutdown
+an affirmative end-session response. A workspace transition or login restore
+still running at that moment stops at its next effect, and the final save
+waits up to 12 seconds of its budget for it. The periodic checkpoint provides
+the baseline when final save is skipped, incomplete or timed out. The shutdown
 client does not park a workspace, close apps or start login restoration.
 
 After login, explicit operations such as `wsctl lifecycle set study parked`,
