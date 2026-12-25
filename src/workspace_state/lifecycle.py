@@ -354,18 +354,20 @@ def _item_label(item: dict, key: tuple) -> str:
 
 
 def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
-                     moved: dict[str, str] | None = None, final: bool = False, prepare: bool = False) -> int:
+                     moved: dict[str, str] | None = None, final: bool = False,
+                     ending: frozenset[int] | None = None, prepare: bool = False) -> int:
     """Saved windows that are neither captured again nor known to be closed.
 
     Within one compositor epoch exact native IDs allow edited content to be
     checkpointed, and a saved window that GNOME no longer has was closed in
     this session, so it is not missing. During the final save applications
-    quit around it; there only a window whose process still runs was closed.
-    A migration refresh never takes a window as closed. After restart match
-    the full provider content identity. A missing item preserves the
-    previous generation until explicit acceptance. `moved` maps witnessed
-    windows that left for another workspace, which has saved them since, to
-    their provider keys. They are not missing.
+    quit around it; there a window was closed only if it was already gone
+    when the save started (`ending` holds the windows open then) and its
+    process still runs. A migration refresh never takes a window as closed.
+    After restart match the full provider content identity. A missing item
+    preserves the previous generation until explicit acceptance. `moved` maps
+    witnessed windows that left for another workspace, which has saved them
+    since, to their provider keys. They are not missing.
     """
     moved = moved or {}
     old_rows, new_rows = _records(previous), _records(new)
@@ -377,8 +379,8 @@ def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
         session = not prepare and _same_observation(state, shell)
 
         def closed(identifier: str, witness: dict) -> bool:
-            return (session and int(identifier) not in native
-                    and (not final or _running(witness.get("pid"))))
+            return (session and int(identifier) not in native and (not final or (
+                ending is not None and int(identifier) not in ending and _running(witness.get("pid")))))
 
         # Both captures are scoped to the same unique named workspace. GNOME
         # renumbers its slots when an earlier empty workspace is removed.
@@ -575,7 +577,7 @@ class Controller:
                                                         for app in foreign}}}
 
     def _missing(self, workspace: Workspace, state: dict, previous: dict, new: dict, shell: dict, *,
-                 final: bool = False, prepare: bool = False) -> int:
+                 final: bool = False, ending: frozenset[int] | None = None, prepare: bool = False) -> int:
         """Saved windows now absent. A window that another workspace has saved since only moved there."""
         owned = self._owned_recipe(workspace, previous)
         witnesses = state.get("checkpoint_windows")
@@ -586,7 +588,7 @@ class Controller:
             kept = _record_ids(owned)
             state = {**state, "checkpoint_windows": {key: value for key, value in witnesses.items() if key in kept}}
         return _missing_windows(owned, new, state=state, shell=shell, moved=self._moved_away(workspace, state, shell),
-                                final=final, prepare=prepare)
+                                final=final, ending=ending, prepare=prepare)
 
     def _moved_away(self, workspace: Workspace, state: dict, shell: dict) -> dict[str, str]:
         """Witnessed windows that another workspace holds now and has saved since, with their provider keys.
@@ -1142,7 +1144,9 @@ class Controller:
         return entry
 
     def checkpoint(self, *, initialize: bool = False, prepare: bool = False, final: bool = False, accept_closed: bool = False,
-                   workspace_id: str | None = None, passive_browser: bool = False) -> dict:
+                   workspace_id: str | None = None, passive_browser: bool = False,
+                   ending: frozenset[int] | None = None) -> dict:
+        """`ending` holds the native windows open when a final save started, before it waited for locks."""
         if accept_closed and final:
             raise StateError("a final checkpoint cannot accept closed windows")
         if initialize and (final or accept_closed):
@@ -1231,7 +1235,8 @@ class Controller:
                 recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
                 if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
-                    if missing := self._missing(workspace, state, previous, recipe, current, final=final, prepare=prepare):
+                    if missing := self._missing(workspace, state, previous, recipe, current, final=final, ending=ending,
+                                                prepare=prepare):
                         if not accept_closed:
                             raise StateError(
                                 f"{missing} saved window(s) are missing; last-good recipe retained. If closed on "
@@ -2381,6 +2386,12 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
     elif command not in {"login", "migrate", "recover", "retire-runtime"}:
         if not (command == "checkpoint" and (args.initialize or args.prepare) and not config.enabled):
             _require_owner(config)
+    ending = None
+    if command == "checkpoint" and args.final:
+        # Before waiting for a running transaction: applications may start
+        # closing windows meanwhile, and only those gone now were closed.
+        if (shell := desktop.capture_shell(timeout=2))["available"]:
+            ending = frozenset(workspace_switch._everything(shell))
     try:
         with operation_lock(final=getattr(args, "final", False)):
             if command == "migrate":
@@ -2389,7 +2400,8 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
             if command == "checkpoint":
                 return _outcomes(_operation(controller.checkpoint, initialize=args.initialize, prepare=args.prepare, final=args.final,
                                             accept_closed=args.accept_closed, workspace_id=args.workspace,
-                                            **({"passive_browser": True} if args.auto else {})))
+                                            **({"passive_browser": True} if args.auto else {}),
+                                            **({"ending": ending} if args.final else {})))
             if command == "login":
                 return _outcomes(_operation(controller.login))
             if command == "profile":
