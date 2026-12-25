@@ -463,6 +463,7 @@ class Controller:
         self._progress_lock = threading.RLock()
         self._profile_started = 0.0
         self._login = None  # (report, blocked provider groups, abort check) during login.
+        self._login_retry = False  # A failed workspace of this login pass runs again.
         self._saved_singletons: dict[tuple[str, str], tuple[str, frozenset[str]]] = {}
 
     @property
@@ -1845,6 +1846,7 @@ class Controller:
             _check_session()
 
         self._login = report, {}, abort_check
+        self._login_retry = True
         hint = None
         try:
             # One lease spans every workspace, so notifications stay silenced
@@ -1859,6 +1861,7 @@ class Controller:
             pass  # Unfinished workspaces are reported as stopped, not failed.
         finally:
             self._login = None
+            self._login_retry = False
         report.finish(outcomes, hint=hint)
         return outcomes
 
@@ -1898,6 +1901,10 @@ class Controller:
         outcome = outcomes[workspace.id]
         if outcome["state"] == "failed":
             outcome["detail"] = "; ".join([outcome["detail"], *unsaved])
+            if self._login_retry:
+                # The second pass decides; until then this is not a failure.
+                report.workspace(workspace.id, "waiting", f"Will retry: {outcome['detail']}")
+                return
         report.workspace(workspace.id, "ready" if outcome["state"] == "verified" else "failed",
                          outcome.get("detail") or "; ".join(["Restored", *unsaved]))
 
@@ -2005,6 +2012,7 @@ class Controller:
                 if time.monotonic() >= deadline:
                     break
         report.note("Restoring workspaces again")
+        self._login_retry = False
         for workspace in failed:
             abort_check()
             self._login_workspace(workspace, outcomes)
