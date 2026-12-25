@@ -460,8 +460,8 @@ three="background"
            restored=compact_restored, neighboring_windows_preserved=True, parked_fence_verified=True,
            duplicate_retry_avoided=True)
 
-    # A deliberately closed application in a common active workspace must not
-    # be resurrected by a profile switch or lose its prior recoverable recipe.
+    # A window closed in a common active workspace is saved as closed, so a
+    # profile switch never resurrects it; the prior recipe stays in history.
     lifecycle_config.write_text(lifecycle_config.read_text() + '''[profiles.retain]
 one="active"
 two="active"
@@ -480,19 +480,20 @@ three="background"
     while calculator() is not None and time.monotonic() < deadline:
         time.sleep(.1)
     assert calculator() is None
-    autosave = json.loads(wsctl('lifecycle', 'checkpoint', '--auto', '--workspace', 'two', code=3))
-    assert autosave['two']['state'] == 'failed', autosave
+    autosave = json.loads(wsctl('lifecycle', 'checkpoint', '--auto', '--workspace', 'two'))
+    assert autosave['two']['state'] == 'verified', autosave
     retained_state = json.loads(state_file.read_text())
-    assert retained_state['checkpoint'] == previous and retained_state['observed'] == 'active'
-    assert retained_state['checkpoint_attention'] and old_checkpoint.read_bytes() == old_bytes
+    closed_checkpoint = retained_state['checkpoint']
+    assert closed_checkpoint != previous and retained_state['observed'] == 'active'
+    assert not retained_state['checkpoint_attention'] and old_checkpoint.read_bytes() == old_bytes
     # The other two scopes are intentionally uninitialized. Retaining the
     # sole verified active scope succeeds, but parking it would leave no
     # verified incoming workspace to replace it.
     retain = json.loads(wsctl('lifecycle', 'profile', 'retain', code=3))
     assert retain['two']['state'] == 'verified' and retain['two']['desired'] == 'active', retain
     row = next(item for item in json.loads(wsctl('lifecycle', 'list', '--json'))['workspaces'] if item['id'] == 'two')
-    assert row['desired'] == row['observed'] == 'active' and row['windows'] == 0 and row['detail'], row
-    assert json.loads(state_file.read_text())['checkpoint'] == previous
+    assert row['desired'] == row['observed'] == 'active' and row['windows'] == 0, row
+    assert json.loads(state_file.read_text())['checkpoint'] == closed_checkpoint
     assert [item['name'] for item in winctl('state')['workspaces']] == names and calculator() is None
     assert (root / 'launches').read_text().splitlines() == counts
     refused = json.loads(wsctl('lifecycle', 'profile', 'focus', code=3))
@@ -510,14 +511,12 @@ three="background"
     initialized = json.loads(wsctl('lifecycle', 'checkpoint', '--initialize', '--workspace', 'three'))
     assert initialized['three']['state'] == 'verified', initialized
     assert live_projection(terminal()) == after and command(panes) == process_identity
-    departing = json.loads(wsctl('lifecycle', 'profile', 'focus', expected_pin=previous, code=3))
+    departing = json.loads(wsctl('lifecycle', 'profile', 'focus', code=3))
     assert departing['two']['state'] == 'verified' and departing['two']['desired'] == 'parked', departing
     assert departing['three'] == {'state': 'verified', 'desired': 'background'}, departing
     assert departing['one']['state'] == 'failed', departing
-    assert (root / 'pin-before-remove').read_text() == previous
     parked_state = json.loads(state_file.read_text())
-    assert previous in parked_state['recovery_checkpoints'] and parked_state['checkpoint'] != previous
-    assert old_checkpoint.read_bytes() == old_bytes
+    assert parked_state['checkpoint'] != previous and old_checkpoint.read_bytes() == old_bytes
     assert [item['name'] for item in winctl('state')['workspaces']] == compact_names and calculator() is None
     assert live_projection(neighbor()) == untouched and live_projection(terminal()) == {**after, 'workspace': 1}
     assert command(panes) == process_identity
@@ -528,9 +527,8 @@ three="background"
     assert (root / 'launches').read_text().splitlines() == counts
     assert live_projection(neighbor()) == untouched and live_projection(terminal()) == after
     assert command(panes) == process_identity and old_checkpoint.read_bytes() == old_bytes
-    assert previous in json.loads(state_file.read_text())['recovery_checkpoints']
     record('lifecycle-profile-retains-and-departs-after-native-close', retained_active=True,
-           prior_checkpoint_pinned_before_slot_removal=True, prior_checkpoint_bytes_preserved=True,
+           closed_window_saved_as_closed=True, prior_checkpoint_bytes_preserved=True,
            parked_names=compact_names, restored_names=names, no_relaunch=True, neighboring_windows_preserved=True)
 
     # An explicitly independent application is excluded from the checkpoint.
