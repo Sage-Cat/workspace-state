@@ -1183,6 +1183,31 @@ class LifecycleControllerTests(TestCase):
                 with lifecycle.operation_lock():
                     self.fail("second operation acquired the lock")
 
+    def test_final_save_waits_for_a_stopping_transition_within_its_budget(self):
+        held, release = threading.Event(), threading.Event()
+
+        def transition():
+            with workspace_switch._switch_lock():
+                held.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=transition)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(5))
+        with self.assertRaises(storage.StateBusy):  # An ordinary save never waits.
+            with lifecycle.operation_lock():
+                self.fail("an ordinary save acquired the lock")
+        with patch.object(lifecycle, "FINAL_LOCK_SECONDS", 0.2), self.assertRaises(storage.StateBusy):
+            with lifecycle.operation_lock(final=True):
+                self.fail("the final save outwaited its budget")
+        timer = threading.Timer(0.3, release.set)  # The transition stops at its next effect.
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with lifecycle.operation_lock(final=True):
+            self.assertTrue(release.is_set())
+
 
 class LoginBootTests(TestCase):
     """The first login of a boot on fakes: real controller and session, Chrome not running."""
