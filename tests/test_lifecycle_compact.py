@@ -1179,7 +1179,10 @@ class CompactLifecycleTests(TestCase):
         self.topology["windows"].remove(original)
         replacement = native(45, 2)
         self.topology["windows"].append(replacement)
+        capture = self.session.capture_workspaces.side_effect
+        self.session.capture_workspaces.side_effect = lambda names: ({}, {"Gamma": "synthetic capture refusal"})
         self.assertEqual(self.controller.checkpoint(workspace_id="gamma")["gamma"]["state"], "failed")
+        self.session.capture_workspaces.side_effect = capture
         before = self.store.read(gamma)
         self.assertTrue(before["checkpoint_attention"])
         self.topology["workspaces"].pop(2)

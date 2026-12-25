@@ -168,8 +168,11 @@ class LifecycleSessionTests(unittest.TestCase):
         self.assertEqual(switch._native_ids(recipes["Beta"]), [22])
         self.content.pop(11)
         recipes, errors = session.capture_workspaces(NAMES)
-        self.assertEqual(set(recipes), {"Beta"})
-        self.assertIn("Alpha", errors)
+        # The caller decides whether a recipe may be saved without the window.
+        self.assertEqual(errors, {})
+        self.assertEqual(switch._native_ids(recipes["Alpha"]), [])
+        self.assertEqual(recipes["Alpha"]["_unsaved_windows"], [11])
+        self.assertNotIn("_unsaved_windows", recipes["Beta"])
 
     def test_combined_provider_error_retries_each_affected_workspace_independently(self):
         self.window(11)

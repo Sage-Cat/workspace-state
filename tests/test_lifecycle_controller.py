@@ -635,7 +635,9 @@ class LifecycleControllerTests(TestCase):
                 self.assertNotIn("Alpha", [call.args[0] for call in self.session.prepare_park.call_args_list])
 
     def test_missing_window_checkpoint_keeps_common_workspace_live_and_old_recipe(self):
-        before = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        # Saved in an earlier session and not open now: not a window closed here.
+        published = self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
+        before = self.store.write(self.alpha, {**published, "checkpoint_observation": {"boot_id": "old-boot", "epoch": "old-epoch"}})
         result = self.controller.checkpoint(workspace_id="alpha")["alpha"]
         self.assertEqual(result["state"], "failed")
         state = self.store.read(self.alpha)
@@ -658,7 +660,7 @@ class LifecycleControllerTests(TestCase):
         """The user moved windows: each workspace now captures the ones it holds."""
         self.desktop.return_value = shell(*(native(wid, 0) for wid, _, _ in alpha),
                                           *(native(wid, 1) for wid, _, _ in beta))
-        self.session.capture_workspaces.side_effect = lambda names: (
+        self.session.capture_workspaces.side_effect = lambda names, **_kwargs: (
             {name: recipe(*(alpha if name == self.alpha.name else beta)) for name in names}, {})
 
     def _saved_ids(self, workspace):
@@ -712,16 +714,59 @@ class LifecycleControllerTests(TestCase):
         self.assertIn("1 saved window(s) are missing", outcomes["alpha"]["detail"])
         self.assertEqual(self._saved_ids(self.alpha), [11, 12])
 
-    def test_window_closed_after_it_moved_is_missing_where_it_was_saved(self):
+    def test_window_closed_in_this_session_leaves_the_checkpoint_without_acceptance(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        self._publish_window_checkpoint(self.alpha, first, second)
+        self._move_windows([first], [])
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"], {"state": "verified"})
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+
+    def test_final_save_takes_a_window_as_closed_only_while_its_process_runs(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        for running, saved in ((False, [11, 12]), (True, [11])):
+            with self.subTest(running=running):
+                self._publish_window_checkpoint(self.alpha, first, second)
+                self._move_windows([first], [])
+                # Applications quit around the final save; a quitting one is not a closed window.
+                with patch.object(lifecycle, "_running", side_effect=lambda pid: running and pid == 1200), \
+                        patch.object(lifecycle, "_ending", return_value=None):
+                    outcome = self.controller.checkpoint(final=True, workspace_id="alpha")["alpha"]
+                self.assertEqual(outcome["state"], "failed" if not running else "verified")
+                self.assertEqual(self._saved_ids(self.alpha), saved)
+
+    def test_new_window_no_provider_captures_is_reported_instead_of_blocking(self):
+        first = (11, 0, "file:///example/11")
+        self._publish_window_checkpoint(self.alpha, first)
+        self.desktop.return_value = shell(native(11, 0), native(13, 0, app="other-browser-profile"))
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: {**recipe(first), "_unsaved_windows": [13]} for name in names if name == self.alpha.name}, {})
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"], {"state": "verified"})
+        state = self.store.read(self.alpha)
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+        self.assertTrue(any("Not saved" in item and "other-browser-profile" in item for item in state["attention"]))
+        self.assertNotIn("_unsaved_windows", self.store.recipe(self.alpha, state))
+
+    def test_saved_window_no_provider_captures_keeps_the_last_good_recipe(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        before = self._publish_window_checkpoint(self.alpha, first, second)
+        self.desktop.return_value = shell(native(11, 0), native(12, 0))
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: {**recipe(first), "_unsaved_windows": [12]} for name in names if name == self.alpha.name}, {})
+        outcome = self.controller.checkpoint(workspace_id="alpha")["alpha"]
+        self.assertEqual(outcome["state"], "failed")
+        self.assertIn("could not be captured", outcome["detail"])
+        self.assertEqual(self.store.read(self.alpha)["checkpoint"], before["checkpoint"])
+        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
+
+    def test_window_closed_after_it_moved_is_closed_everywhere_it_was_saved(self):
         first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
         self._publish_window_checkpoint(self.alpha, first, second)
         self._publish_window_checkpoint(self.beta, (12, 1, "file:///example/12"))
         self._move_windows([first], [])
-        outcomes = self.controller.checkpoint()
-        self.assertIn("1 saved window(s) are missing", outcomes["alpha"]["detail"])
-        self.assertIn("1 saved window(s) are missing", outcomes["beta"]["detail"])
-        self.assertEqual(self._saved_ids(self.alpha), [11, 12])
-        self.assertEqual(self._saved_ids(self.beta), [12])
+        self.assertEqual({key: value["state"] for key, value in self.controller.checkpoint().items()},
+                         {"alpha": "verified", "beta": "verified"})
+        self.assertEqual(self._saved_ids(self.alpha), [11])
+        self.assertEqual(self._saved_ids(self.beta), [])
 
     def test_windows_that_swapped_workspaces_stay_saved_until_one_side_is_accepted(self):
         self._publish_window_checkpoint(self.alpha, (11, 0, "file:///example/11"))
@@ -859,7 +904,7 @@ class LifecycleControllerTests(TestCase):
         priorities.assert_not_called()
         self.session.restore_workspace.assert_not_called()
 
-    def test_profile_departure_accepts_empty_live_recipe_and_pins_previous_checkpoint(self):
+    def test_profile_departure_saves_the_empty_live_recipe_after_its_window_closed(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
         previous = before["checkpoint"]
         self.assertEqual(self.controller.profile("focus")["beta"]["state"], "verified")
@@ -867,7 +912,8 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(parked["observed"], "parked")
         self.assertEqual(parked["phase"], "idle")
         self.assertNotEqual(parked["checkpoint"], previous)
-        self.assertIn(previous, parked["recovery_checkpoints"])
+        # The window was closed in this session: nothing is missing, so nothing is pinned.
+        self.assertNotIn(previous, parked.get("recovery_checkpoints", []))
         self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.beta, parked)), [])
         entry = self.session.close_workspace.call_args.args[0]
         self.assertEqual(entry["originals"], {})
@@ -876,21 +922,15 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(workspace_switch._native_ids(self.session.restore_workspace.call_args.args[1]), [])
         self.controller.set("beta", "active")
         self.session.restore_workspace.assert_called_once()
-        # Ordinary later generations may rotate last_good, but must not prune
-        # the deliberately superseded recipe that the profile pinned.
-        for index in range(lifecycle_store.HISTORY_LIMIT + 2):
-            current = recipe()
-            current["created_at"] = f"fixture-{index}"
-            self.store.publish(self.beta, self.store.read(self.beta), current)
-        self.assertIn(previous, self.store.read(self.beta)["recovery_checkpoints"])
+        # The earlier generation stays in history for a manual recovery.
         historical = self.store.recipe(self.beta, {**self.store.read(self.beta), "checkpoint": previous})
         self.assertEqual(workspace_switch._native_ids(historical), [22])
 
-    def test_direct_park_accepts_same_session_live_inventory_and_pins_previous_checkpoint(self):
+    def test_direct_park_saves_the_live_inventory_after_a_window_closed(self):
         before = self._publish_window_checkpoint(self.beta, (22, 1, "file:///example/22"))
         parked = self.controller.set("beta", "parked")
         self.assertEqual(parked["observed"], "parked")
-        self.assertIn(before["checkpoint"], parked["recovery_checkpoints"])
+        self.assertNotIn(before["checkpoint"], parked.get("recovery_checkpoints", []))
         self.assertNotEqual(parked["checkpoint"], before["checkpoint"])
         self.assertEqual(workspace_switch._native_ids(self.store.recipe(self.beta, parked)), [])
         entry = self.session.close_workspace.call_args.args[0]
@@ -932,7 +972,7 @@ class LifecycleControllerTests(TestCase):
         def close(entry, *, before_effect, record, **kwargs):
             state = self.store.read(self.beta)
             self.assertEqual(state["phase"], "parking")
-            self.assertIn(before["checkpoint"], state["recovery_checkpoints"])
+            self.assertNotIn(before["checkpoint"], state.get("recovery_checkpoints", []))
             self.assertEqual(workspace_switch._native_ids(entry["snapshot"]), [23])
             self.assertEqual(set(entry["originals"]), {"23"})
             before_effect()
