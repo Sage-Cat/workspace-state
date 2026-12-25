@@ -325,6 +325,48 @@ class LifecycleSessionTests(unittest.TestCase):
                          ["file:///example/reviewed"])
         self.close.assert_not_called()
 
+    def test_accept_closed_settles_an_opening_that_followed_an_earlier_boot_parking(self):
+        from workspace_state import lifecycle, lifecycle_store
+
+        self.window(11)
+        alpha = lifecycle_store.Workspace("alpha", "Alpha")
+        config = lifecycle_store.Configuration({"alpha": alpha}, {}, {}, enabled=True)
+        store = lifecycle_store.Store(Path(self.enterContext(TemporaryDirectory())) / "lifecycle")
+        controller = lifecycle.Controller(config, store)
+        self.enterContext(patch.object(lifecycle, "_ending", return_value=None))
+        self.enterContext(patch.object(lifecycle.operations, "boot_id", return_value="fixture-boot"))
+        self.enterContext(patch.object(lifecycle_store, "load_config", return_value=config))
+        controller.checkpoint(initialize=True)
+        self.content[11] = "file:///example/reviewed"
+        restore = {"action": "restore", "state": "failed", "boot_id": "fixture-boot", "epoch": "current"}
+        closed = {"action": "close", "state": "verified", "boot_id": "earlier-boot"}
+
+        def opening(receipts):
+            current = store.read(alpha)
+            store.write(alpha, dict(current, phase="opening", observed="partial", receipts=receipts, transition={
+                "token": "fixture", "forced": True, "boot_id": "earlier-boot", "epoch": "earlier",
+                "name": "Alpha", "originals": {}, "close_safe_apps": []}))
+
+        # Unfinished or unattributable earlier effects, and an opening that has
+        # not run in this boot, stay unsettled.
+        for name, receipts in (
+                ("earlier restore", {"window-1": restore, "window-0": dict(restore, state="verified", boot_id="earlier-boot")}),
+                ("unverified earlier close", {"window-1": restore, "forced-window-7": dict(closed, state="requested")}),
+                ("unknown boot", {"window-1": restore, "forced-window-7": dict(closed, boot_id=None)}),
+                ("not run in this boot", {"forced-window-7": closed})):
+            with self.subTest(name):
+                opening(receipts)
+                self.assertEqual(controller.checkpoint(accept_closed=True, workspace_id="alpha")["alpha"]["state"], "skipped")
+                self.assertEqual(store.read(alpha)["phase"], "opening")
+        opening({"window-1": restore, "forced-window-7": closed, "forced-unit": dict(closed, action="stop")})
+        self.assertEqual(controller.checkpoint(accept_closed=True, workspace_id="alpha")["alpha"]["state"], "verified")
+        current = store.read(alpha)
+        self.assertEqual((current["phase"], current["observed"], current["transition"], current["receipts"]),
+                         ("idle", "active", None, {}))
+        self.assertEqual(store.recipe(alpha, current)["file_manager"]["windows"][0]["locations"],
+                         ["file:///example/reviewed"])
+        self.close.assert_not_called()
+
     def test_window_verified_this_epoch_stays_its_item_after_edits(self):
         # The missing first item is launched while the edited second one is still unclaimed.
         snapshot = recipe((12, 0, "file:///example/12"), (11, 0, "file:///example/11"))
