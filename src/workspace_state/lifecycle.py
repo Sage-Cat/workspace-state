@@ -16,6 +16,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -276,6 +277,24 @@ def _not_saved(shell: dict, ids: frozenset[int]) -> list[str]:
     return [f"Not saved (no recovery provider): {names}"] if ids else []
 
 
+def _unsaved(recipe: dict, state: dict, shell: dict) -> frozenset[int]:
+    """The new windows a capture left out because no provider captured them.
+
+    A window that the previous recipe saved must be captured again, or the
+    recipe would lose it. Without witnesses of this session no window can be
+    told new.
+    """
+    unsaved = frozenset(recipe.pop("_unsaved_windows", ()))
+    witnesses = state.get("checkpoint_windows")
+    current = state.get("checkpoint_observation") == _observed(shell) and isinstance(witnesses, dict)
+    lost = unsaved if not current else unsaved & {int(key) for key in witnesses}
+    if lost:
+        native = workspace_switch._everything(shell)
+        names = ", ".join(sorted(workspace_switch._describe(native[wid]) for wid in lost if wid in native))
+        raise StateError(f"{names or 'a saved window'} could not be captured; previous checkpoint retained")
+    return unsaved
+
+
 def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict,
                               unmanaged: frozenset[int] = frozenset()) -> None:
     slot = workspace_switch._slot(shell, workspace.name)
@@ -323,14 +342,18 @@ def _item_label(item: dict, key: tuple) -> str:
 
 
 def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
-                     moved: dict[str, str] | None = None) -> int:
-    """A missing recipe is not evidence the user deliberately closed it.
+                     moved: dict[str, str] | None = None, final: bool = False, prepare: bool = False) -> int:
+    """Saved windows that are neither captured again nor known to be closed.
 
     Within one compositor epoch exact native IDs allow edited content to be
-    checkpointed. After restart match the full provider content identity. A
-    missing item preserves the previous generation until explicit acceptance.
-    `moved` maps witnessed windows that left for another workspace, which has
-    saved them since, to their provider keys. They are not missing.
+    checkpointed, and a saved window that GNOME no longer has was closed in
+    this session, so it is not missing. During the final save applications
+    quit around it; there only a window whose process still runs was closed.
+    A migration refresh never takes a window as closed. After restart match
+    the full provider content identity. A missing item preserves the
+    previous generation until explicit acceptance. `moved` maps witnessed
+    windows that left for another workspace, which has saved them since, to
+    their provider keys. They are not missing.
     """
     moved = moved or {}
     old_rows, new_rows = _records(previous), _records(new)
@@ -338,15 +361,33 @@ def _missing_windows(previous: dict, new: dict, *, state: dict, shell: dict,
     if (state.get("checkpoint_observation") == _observed(shell) and isinstance(witnesses, dict)
             and len(witnesses) == len(old_rows)):
         now = _checkpoint_witnesses(new, shell)
+        native = workspace_switch._everything(shell)
+        session = not prepare and _same_observation(state, shell)
+
+        def closed(identifier: str, witness: dict) -> bool:
+            return (session and int(identifier) not in native
+                    and (not final or _running(witness.get("pid"))))
+
         # Both captures are scoped to the same unique named workspace. GNOME
         # renumbers its slots when an earlier empty workspace is removed.
         slot = workspace_switch._slot(shell, state["name"])
         return sum(now.get(identifier) != {"pid": witness["pid"], "workspace": slot["index"]}
-                   for identifier, witness in witnesses.items() if identifier not in moved)
+                   for identifier, witness in witnesses.items()
+                   if identifier not in moved and not closed(identifier, witness))
     # Provider keys are tuples. Using repr makes a nested list/hashable value
     # comparison explicit without storing private application state in logs.
     return sum((Counter(repr(key) for _, key, _ in old_rows)
                 - Counter(repr(key) for _, key, _ in new_rows) - Counter(moved.values())).values())
+
+
+def _running(pid: object, proc_root: Path = Path("/proc")) -> bool:
+    """Whether this user's process `pid` still runs."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        return (proc_root / str(pid)).stat().st_uid == os.getuid()
+    except OSError:
+        return False
 
 
 def _record_ids(snapshot: dict) -> set[str]:
@@ -520,7 +561,8 @@ class Controller:
         return {**snapshot, "social_apps": {**apps, **{app: {"running": False, "mode": "stopped", "windows": []}
                                                         for app in foreign}}}
 
-    def _missing(self, workspace: Workspace, state: dict, previous: dict, new: dict, shell: dict) -> int:
+    def _missing(self, workspace: Workspace, state: dict, previous: dict, new: dict, shell: dict, *,
+                 final: bool = False, prepare: bool = False) -> int:
         """Saved windows now absent. A window that another workspace has saved since only moved there."""
         owned = self._owned_recipe(workspace, previous)
         witnesses = state.get("checkpoint_windows")
@@ -530,7 +572,8 @@ class Controller:
             # singleton that another workspace owned was not restored here.
             kept = _record_ids(owned)
             state = {**state, "checkpoint_windows": {key: value for key, value in witnesses.items() if key in kept}}
-        return _missing_windows(owned, new, state=state, shell=shell, moved=self._moved_away(workspace, state, shell))
+        return _missing_windows(owned, new, state=state, shell=shell, moved=self._moved_away(workspace, state, shell),
+                                final=final, prepare=prepare)
 
     def _moved_away(self, workspace: Workspace, state: dict, shell: dict) -> dict[str, str]:
         """Witnessed windows that another workspace holds now and has saved since, with their provider keys.
@@ -1168,13 +1211,14 @@ class Controller:
                 if workspace.name in errors or workspace.name not in recipes:
                     raise StateError(errors.get(workspace.name, "no complete workspace capture"))
                 recipe = recipes[workspace.name]
-                unmanaged = _unmanaged(workspace, current)
+                unsaved = _unsaved(recipe, state, current)
+                unmanaged = _unmanaged(workspace, current) | unsaved
                 _check_captured_inventory(recipe, workspace, current, unmanaged)
                 self._check_singleton_windows(workspace, current)
                 recovery_attention = list(state.get("recovery_attention", [])) if prepare or not accept_closed else []
                 if state["checkpoint"] and (prepare or not accept_closed):
                     previous = self.store.recipe(workspace, state)
-                    if missing := self._missing(workspace, state, previous, recipe, current):
+                    if missing := self._missing(workspace, state, previous, recipe, current, final=final, prepare=prepare):
                         if not accept_closed:
                             raise StateError(
                                 f"{missing} saved window(s) are missing; last-good recipe retained. If closed on "

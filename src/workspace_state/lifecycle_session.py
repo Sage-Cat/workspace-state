@@ -199,12 +199,15 @@ def _identify(snapshot: dict) -> dict:
     return snapshot
 
 
-def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, for_close: bool) -> dict:
+def _project_capture(captured: dict, slot: dict, windows: dict[int, dict], *, for_close: bool,
+                     inventory: dict[int, dict] | None = None) -> dict:
+    """Project `windows`; provider errors for any window of `inventory` still refuse."""
+    inventory = windows if inventory is None else inventory
     problems = [detail for wid, detail in captured.get("capture_errors", {}).get("kitty_dashboards", {}).items()
-                if wid in windows]
+                if wid in inventory]
     if problems:
         raise switch.SwitchBlocked(problems)
-    others = {wid: window for wid, window in windows.items() if not lifecycle_kitty.matches(window)}
+    others = {wid: window for wid, window in inventory.items() if not lifecycle_kitty.matches(window)}
     recipe = switch._project_capture(cli, captured, slot, windows, switch._capture_categories(cli, others),
                                      for_close=for_close, require_complete=True)
     # A tray/background record has no window ownership in this slot.
@@ -265,9 +268,20 @@ def capture_workspace(name: str, *, shell=None, for_close: bool = False,
     return snapshot
 
 
+def _saveable(captured: dict, group: dict[int, dict]) -> tuple[dict[int, dict], list[int]]:
+    """The windows a capture holds, and the ones no provider captured."""
+    ids = {item.get("_native_id") for item in switch._records(captured)}
+    unsaved = sorted(wid for wid in group if wid not in ids)
+    return {wid: window for wid, window in group.items() if wid in ids}, unsaved
+
+
 def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[str, ...]] | None = None,
                        passive_browser: bool = False) -> tuple[dict[str, dict], dict[str, str]]:
-    """Share an inventory and provider capture; keep per-workspace failures."""
+    """Share an inventory and provider capture; keep per-workspace failures.
+
+    A recipe lists the windows no provider captured under `_unsaved_windows`;
+    the caller decides whether it may be saved without them.
+    """
     shell = desktop.capture_shell()
     external_apps = external_apps or {}
     targets = {}
@@ -294,7 +308,10 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
                 try:
                     if captured is None:
                         raise CommandError(capture_error or "Provider capture unavailable")
-                    recipe = _project_capture(captured, slot, group, for_close=False)
+                    required, unsaved = _saveable(captured, group)
+                    if unsaved and captured.get("capture_errors") and len(targets) > 1:
+                        raise CommandError("a provider failed in the combined capture")  # Retried below.
+                    recipe = _project_capture(captured, slot, required, for_close=False, inventory=group)
                     _targets(recipe, name, shell)
                 except (OSError, RuntimeError, ValueError):
                     # A provider can fail for one window in a combined capture.
@@ -303,10 +320,15 @@ def capture_workspaces(names: Iterable[str], *, external_apps: dict[str, tuple[s
                     if len(targets) < 2 or (captured is not None and not captured.get("capture_errors")):
                         raise
                     retried = True
-                    recipe = _capture_scoped(shell, slot, group, for_close=False, passive_browser=passive_browser)
+                    scoped = _capture(shell, group, passive_browser=passive_browser)
+                    required, unsaved = _saveable(scoped, group)
+                    recipe = _project_capture(scoped, slot, required, for_close=False, inventory=group)
+                    _targets(recipe, name, shell)
                     _check_capture(shell, slot, group, desktop.capture_shell(),
                                    external_app_ids=external_apps.get(name, ()), unmanaged_ok=True)
                 _refuse_bootstrap(recipe)
+                if unsaved:
+                    recipe["_unsaved_windows"] = unsaved
                 recipes[name] = recipe
             else:
                 recipes[name] = _empty_recipe(shell)
