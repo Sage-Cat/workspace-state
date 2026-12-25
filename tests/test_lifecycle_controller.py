@@ -721,17 +721,19 @@ class LifecycleControllerTests(TestCase):
         self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"], {"state": "verified"})
         self.assertEqual(self._saved_ids(self.alpha), [11])
 
-    def test_final_save_takes_a_window_as_closed_only_while_its_process_runs(self):
+    def test_final_save_takes_a_window_as_closed_only_if_it_was_gone_before_the_save(self):
         first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
-        for running, saved in ((False, [11, 12]), (True, [11])):
-            with self.subTest(running=running):
+        # Applications quit around the final save: a window that closed while
+        # the save waited, or whose process quit, was not closed by the user.
+        for ending, running, saved in ((frozenset({11}), True, [11]), (frozenset({11, 12}), True, [11, 12]),
+                                       (frozenset({11}), False, [11, 12]), (None, True, [11, 12])):
+            with self.subTest(ending=ending, running=running):
                 self._publish_window_checkpoint(self.alpha, first, second)
                 self._move_windows([first], [])
-                # Applications quit around the final save; a quitting one is not a closed window.
                 with patch.object(lifecycle, "_running", side_effect=lambda pid: running and pid == 1200), \
                         patch.object(lifecycle, "_ending", return_value=None):
-                    outcome = self.controller.checkpoint(final=True, workspace_id="alpha")["alpha"]
-                self.assertEqual(outcome["state"], "failed" if not running else "verified")
+                    outcome = self.controller.checkpoint(final=True, ending=ending, workspace_id="alpha")["alpha"]
+                self.assertEqual(outcome["state"], "verified" if saved == [11] else "failed")
                 self.assertEqual(self._saved_ids(self.alpha), saved)
 
     def test_new_window_no_provider_captures_is_reported_instead_of_blocking(self):
@@ -1488,6 +1490,31 @@ class LegacyFenceTests(TestCase):
             self.assertEqual(cli.main(["lifecycle", "checkpoint", "--auto"]), 0)
         capture.assert_called_once_with(initialize=False, prepare=False, final=False, accept_closed=False,
                                         workspace_id=None, passive_browser=True)
+
+    def test_final_save_cli_notes_the_open_windows_before_it_waits(self):
+        workspace = Workspace("alpha", "Alpha")
+        enabled = Configuration({"alpha": workspace}, {}, {}, True)
+        order = []
+
+        def lock(**kwargs):
+            order.append("lock")
+            return contextlib.nullcontext()
+
+        def capture(**kwargs):
+            order.append("capture")
+            return shell(native(11, 0), native(12, 0)) if available else {"available": False, "windows": []}
+
+        for available, ending in ((True, frozenset({11, 12})), (False, None)):
+            order.clear()
+            with self.subTest(available=available), \
+                    patch.object(lifecycle_store, "load_config", return_value=enabled), \
+                    patch.object(lifecycle.desktop, "capture_shell", side_effect=capture), \
+                    patch.object(lifecycle.Controller, "checkpoint", return_value={"alpha": {"state": "verified"}}) as save, \
+                    patch.object(lifecycle, "operation_lock", side_effect=lock), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["lifecycle", "checkpoint", "--auto", "--final"]), 0)
+            self.assertEqual(order, ["capture", "lock"])
+            self.assertEqual(save.call_args.kwargs["ending"], ending)
 
     def test_migration_prepare_cli_is_explicit_disabled_only_and_uses_operation_lock(self):
         workspace = Workspace("alpha", "Alpha")
