@@ -748,6 +748,27 @@ class LifecycleControllerTests(TestCase):
         self.assertTrue(any("Not saved" in item and "other-browser-profile" in item for item in state["attention"]))
         self.assertNotIn("_unsaved_windows", self.store.recipe(self.alpha, state))
 
+    def test_uncaptured_window_that_closed_after_its_capture_is_not_named(self):
+        first = (11, 0, "file:///example/11")
+        self._publish_window_checkpoint(self.alpha, first)
+        self.desktop.return_value = shell(native(11, 0))
+        self.session.capture_workspaces.side_effect = lambda names: (
+            {name: {**recipe(first), "_unsaved_windows": [13]} for name in names if name == self.alpha.name}, {})
+        self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"], {"state": "verified"})
+        self.assertFalse(any("Not saved" in item for item in self.store.read(self.alpha)["attention"]))
+
+    def test_window_of_an_app_with_an_uncaptured_window_open_may_be_replaced_not_closed(self):
+        first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
+        for app, outcome, saved in (("nemo", "failed", [11, 12]), ("other-browser-profile", "verified", [11])):
+            with self.subTest(app=app):
+                self._publish_window_checkpoint(self.alpha, first, second)
+                # Window 12 is gone; a new window 14 that no provider captured is open.
+                self.desktop.return_value = shell(native(11, 0), native(14, 0, app=app))
+                self.session.capture_workspaces.side_effect = lambda names: (
+                    {name: {**recipe(first), "_unsaved_windows": [14]} for name in names if name == self.alpha.name}, {})
+                self.assertEqual(self.controller.checkpoint(workspace_id="alpha")["alpha"]["state"], outcome)
+                self.assertEqual(self._saved_ids(self.alpha), saved)
+
     def test_saved_window_no_provider_captures_keeps_the_last_good_recipe(self):
         first, second = (11, 0, "file:///example/11"), (12, 0, "file:///example/12")
         before = self._publish_window_checkpoint(self.alpha, first, second)
