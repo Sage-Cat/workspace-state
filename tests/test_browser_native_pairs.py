@@ -103,6 +103,36 @@ class NativePairTests(unittest.TestCase):
         one, two = self.capture(windows, [later, later])
         self.assertEqual((one["workspace_index"], two["workspace_index"]), (0, 1))
 
+    def lifecycle_capture(self, windows, natives, epoch="epoch-a"):
+        profiles = [profile(*deepcopy(windows))]
+        shell = {"available": True, "enable_epoch": epoch, "windows": [{**item, "pid": 1234} for item in natives]}
+        listing = [{"id": window["runtime_window_id"], "active_title": browser._active_title(window)}
+                   for window in windows]
+        with patch.object(browser, "capture_shell", side_effect=[deepcopy(shell), deepcopy(shell)]), \
+                patch.object(browser, "request_browser", return_value=listing), \
+                patch.object(browser, "_identify_native_window", side_effect=AssertionError("no markers")):
+            browser._attach_title_placements(profiles, ["Life", "Work", "Study"], include_native_ids=True,
+                                             shell=deepcopy(shell))
+        return profiles[0]["windows"]
+
+    def test_a_lifecycle_save_uses_only_pairs_its_shell_session_proved(self):
+        first = [chrome_window(11, "Inbox", "https://mail.example.test/a"),
+                 chrome_window(12, "Plan - Docs", "https://docs.example.test/plan")]
+        natives = [native(1, "Inbox - Google Chrome", 0), native(2, "Plan - Docs - Google Chrome", 2)]
+        self.lifecycle_capture(first, natives)
+        self.assertEqual({(item["window"], item["native"], item.get("epoch")) for item in self.stored()},
+                         {(11, 1, "epoch-a"), (12, 2, "epoch-a")})
+        # Both windows now show the same page in different workspaces.
+        windows, later = self.twins(first=0, second=1)
+        one, two = self.lifecycle_capture(windows, later)
+        self.assertEqual((one["_native_id"], two["_native_id"]), (1, 2))
+        self.assertNotIn("placement_ambiguous", one)
+        # Native IDs of another Shell session prove nothing.
+        one, two = self.lifecycle_capture(windows, later, epoch="epoch-b")
+        self.assertTrue(one["placement_ambiguous"] and two["placement_ambiguous"])
+        self.assertNotIn("_native_id", one)
+        self.assertNotIn("_native_id", two)
+
     def test_equal_placement_and_signals_do_not_prove_identity(self):
         windows, shell = self.twins(first=1, second=1)  # Decided only because they sit together.
         self.capture(windows, [shell, shell])
