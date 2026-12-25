@@ -125,9 +125,28 @@ def matching_windows(app: App, shell: dict[str, Any]) -> list[dict[str, Any]]:
     for window in shell.get("windows", []):
         aliases = {str(value).lower() for value in window.get("app_ids", [])}
         aliases.update(str(window.get(key) or "").lower() for key in ("app_id", "wm_class"))
-        if aliases.intersection(app.aliases):
+        if aliases.intersection(app.aliases) and not (app.id == "steam" and _steam_game(app, window)):
             matches.append(window)
     return sorted(matches, key=lambda window: int(window.get("id", 0)))
+
+
+def _steam_game(app: App, window: dict[str, Any], proc_root: Path = Path("/proc")) -> bool:
+    """Whether a game, not the Steam client, draws this window.
+
+    GNOME gives a game that Steam started Steam's application identity, but
+    only Steam's own executables draw its windows. A game is not a Steam
+    window that a restore could reopen.
+    """
+    pid = window.get("pid")
+    if type(pid) is not int or pid <= 0 or not app.executables:
+        return False
+    process = proc_root / str(pid)
+    try:
+        if process.stat().st_uid != os.getuid():
+            return False
+        return (process / "exe").resolve(strict=True).name.lower() not in app.executables
+    except OSError:
+        return False
 
 
 def scoped_reusable_windows(app: App, existing: list[dict[str, Any]], workspace: int,
