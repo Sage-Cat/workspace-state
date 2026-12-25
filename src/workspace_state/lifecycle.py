@@ -329,11 +329,20 @@ def _check_captured_inventory(snapshot: dict, workspace: Workspace, shell: dict,
 
 
 def _settled_opening(state: dict) -> bool:
-    """An opening of this boot that stopped partial, with no launch still in flight."""
-    return (state["phase"] == "opening" and not state["runtime"]
-            and all(receipt.get("state") in {"verified", "failed", "not_started"}
-                    and receipt.get("boot_id") == _current_boot_id()
-                    for receipt in state["receipts"].values()))
+    """An opening of this boot that stopped partial, with no launch still in flight.
+
+    A close or stop that an earlier boot verified, such as the forced parking
+    this opening followed, is finished and does not keep the opening unsettled.
+    """
+    if state["phase"] != "opening" or state["runtime"]:
+        return False
+    current, earlier = [], []
+    for receipt in state["receipts"].values():
+        (current if receipt.get("boot_id") == _current_boot_id() else earlier).append(receipt)
+    return (all(receipt.get("state") in {"verified", "failed", "not_started"} for receipt in current)
+            and (not earlier or (bool(current) and all(
+                _known_boot_id(receipt.get("boot_id")) and receipt.get("action") in {"close", "stop"}
+                and receipt.get("state") == "verified" for receipt in earlier))))
 
 
 def _unfinished_opening(state: dict) -> bool:
