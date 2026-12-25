@@ -151,20 +151,25 @@ def _read_native_pairs(scope: dict[str, str]) -> list[dict[str, Any]]:
             and type(item.get("window")) is int and type(item.get("native")) is int]
 
 
-def _remembered_native_pairs() -> dict[tuple[str, int], int]:
-    """Chrome windows whose GNOME window was proven earlier in this login."""
+def _remembered_native_pairs(*, epoch: str | None = None) -> dict[tuple[str, int], int]:
+    """Chrome windows whose GNOME window was proven earlier in this login.
+
+    With `epoch`, only the pairs proven in that GNOME Shell session.
+    """
     scope = _login_scope()
     if scope is None:
         return {}
-    return {(item["profile"], item["window"]): item["native"] for item in _read_native_pairs(scope)}
+    return {(item["profile"], item["window"]): item["native"] for item in _read_native_pairs(scope)
+            if epoch is None or item.get("epoch") == epoch}
 
 
-def _remember_native_pairs(pairs: list[tuple[str, int, int]]) -> None:
+def _remember_native_pairs(pairs: list[tuple[str, int, int]], *, epoch: str | None = None) -> None:
     """Record proven (profile, Chrome window id, native window id) pairs; best effort.
 
     A native ID is never reused within a shell session, so a pair stays true until
     the window closes. A newer pair replaces any older one naming the same Chrome
-    or native window; the oldest entries beyond the limit are dropped.
+    or native window; the oldest entries beyond the limit are dropped. `epoch`
+    names the GNOME Shell session that proved the pairs, when it is known.
     """
     scope = _login_scope()
     if scope is None or not pairs:
@@ -186,7 +191,8 @@ def _remember_native_pairs(pairs: list[tuple[str, int, int]]) -> None:
             for profile, window, native in pairs:
                 kept = [item for item in kept if (item["profile"], item["window"]) != (profile, window)
                         and item["native"] != native]
-                kept.append({"profile": profile, "window": window, "native": native})
+                kept.append({"profile": profile, "window": window, "native": native,
+                             **({"epoch": epoch} if isinstance(epoch, str) and epoch else {})})
             atomic_json(directory / NATIVE_PAIR_FILE, {"version": 1, **scope, "pairs": kept[-NATIVE_PAIR_LIMIT:]})
         finally:
             os.close(descriptor)
@@ -1307,7 +1313,7 @@ def _attach_desktop_placements(
 
     if used_shell != set(native_by_id):
         raise BrowserUnavailable("Not every native Chrome window had an exact companion identity; checkpoint preserved")
-    _remember_native_pairs(proven)
+    _remember_native_pairs(proven, epoch=shell.get("enable_epoch"))
     _apply_browser_placements(browser_windows, matches, names)
 
 
@@ -1559,12 +1565,14 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str], *
         if (len(profile_names) != len(profiles) or len(set(names_by_index)) != len(names_by_index)
                 or any(type(wid) is not int or wid <= 0 for _, wid in names_by_index)):
             raise BrowserUnavailable("Chrome companion identities are incomplete; checkpoint preserved")
-    # A lifecycle checkpoint needs native identity proven in the current
-    # compositor epoch. Placement signals and the legacy login cache cannot
-    # establish that identity reliably across a compositor restart.
-    memory = {} if include_native_ids else _remembered_native_pairs()
-    remembered = {index: memory[key] for index, key in enumerate(names_by_index) if key in memory}
     first_shell = capture_shell()
+    # A lifecycle checkpoint needs native identity proven in the current
+    # compositor epoch: placement signals cannot establish it, and only pairs
+    # that a unique title or a marker proved in this Shell session may.
+    epoch = first_shell.get("enable_epoch") if include_native_ids else None
+    memory = (_remembered_native_pairs(epoch=epoch) if isinstance(epoch, str) and epoch else {}) \
+        if include_native_ids else _remembered_native_pairs()
+    remembered = {index: memory[key] for index, key in enumerate(names_by_index) if key in memory}
     if include_native_ids:
         inventory = _passive_inventory(profiles, first_shell)
         if shell is not None and inventory != _passive_inventory(profiles, shell):
@@ -1596,9 +1604,9 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str], *
             {index: native.get("id") for index, native in second[0].items()}
             or first[1] != second[1]):
         raise BrowserUnavailable("Chrome windows changed while matching titles; checkpoint preserved")
-    if not include_native_ids:
-        _remember_native_pairs([(*names_by_index[index], native) for index, native in second[1].proven.items()
-                                if type(names_by_index[index][1]) is int and type(native) is int])
+    _remember_native_pairs([(*names_by_index[index], native) for index, native in second[1].proven.items()
+                            if type(names_by_index[index][1]) is int and type(native) is int],
+                           epoch=second_shell.get("enable_epoch"))
     for index, window in enumerate(chrome_windows):
         runtime_id = window.pop("runtime_window_id", None)
         if include_native_ids and index in second[0]:
