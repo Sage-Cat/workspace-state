@@ -66,11 +66,13 @@ def _ending() -> str | None:
     return cli._graphical_session_ending()
 
 
-def _check_effects() -> None:
+def _session_ending() -> str | None:
     from .session_ending import marker_active
-    if marker_active():
-        raise StateError("the graphical session is ending")
-    if reason := _ending():
+    return "the graphical session is ending" if marker_active() else _ending()
+
+
+def _check_effects() -> None:
+    if reason := _session_ending():
         raise StateError(reason)
 
 
@@ -482,6 +484,7 @@ class Controller:
         self._profile_started = 0.0
         self._login = None  # (report, blocked provider groups, abort check) during login.
         self._login_retry = False  # A failed workspace of this login pass runs again.
+        self._login_targets: dict[str, str] = {}  # Parked workspaces this login opens for a resumed profile.
         self._saved_singletons: dict[tuple[str, str], tuple[str, frozenset[str]]] = {}
 
     @property
@@ -1835,17 +1838,62 @@ class Controller:
             return state  # A repeated profile must not replay deliberately closed windows.
         return self._activate(workspace, state, desired, **({"slot_only": True} if slot_only else {}))
 
+    def _resume_interrupted_profile(self) -> dict[str, str]:
+        """Take over the targets of a profile switch that the end of an earlier session stopped.
+
+        Workspaces that the switch had not reached get the requested state,
+        so this login finishes the switch instead of restoring the mix it
+        left. Ones it left parking or opening settle as they always do. A
+        parked workspace keeps its state until it opens, like any opening;
+        the returned map names the ones this login opens.
+        """
+        try:
+            plan = self.store.read_profile()
+        except (OSError, ValueError, RuntimeError):
+            return {}
+        boot_id, targets = plan.get("boot_id"), plan.get("targets")
+        if (not _known_boot_id(boot_id) or boot_id == operations.boot_id()
+                or plan.get("id") not in self.config.profiles or self.config.profiles[plan["id"]] != targets):
+            return {}
+        opening = {}
+        for key, desired in targets.items():
+            try:
+                workspace = self.config.workspace(key)
+                state = self.store.read(workspace)
+                if state["phase"] != "idle" or state.get("migration_blocked") or state["desired"] == desired:
+                    continue
+                if state["desired"] == "parked":
+                    opening[key] = desired
+                else:
+                    self.store.write(workspace, {**state, "desired": desired})
+            except (OSError, ValueError, RuntimeError):
+                continue  # The login loop reports the invalid state.
+        plan.pop("boot_id")
+        plan.pop("progress", None)
+        self.store.write_profile(plan)
+        return opening
+
+    def _login_desired(self, state: dict) -> str:
+        return self._login_targets.get(state["id"], state["desired"])
+
     def login(self) -> dict:
         """Reconcile allowed workspaces without repeating interrupted close effects."""
-        from .lifecycle_session import RestoreAbort
         outcomes = {}
+        self._login_targets = self._resume_interrupted_profile()
+        try:
+            return self._login_all(outcomes)
+        finally:
+            self._login_targets = {}
+
+    def _login_all(self, outcomes: dict) -> dict:
+        from .lifecycle_session import RestoreAbort
         workspaces = list(self.config.workspaces.values())
         if self.config.compact_workspaces:
             # Restore visible targets before pruning any left-over parked slots:
             # the last physical GNOME slot cannot be removed.
             def parked(workspace: Workspace) -> bool:
                 try:
-                    return self.store.read(workspace)["desired"] == "parked"
+                    return self._login_desired(self.store.read(workspace)) == "parked"
                 except (OSError, ValueError, RuntimeError):
                     return False  # the normal loop will report the invalid state
             workspaces.sort(key=parked)
@@ -1855,7 +1903,7 @@ class Controller:
             total = 0
             try:
                 state = self.store.read(workspace)
-                if state["desired"] == "parked":
+                if self._login_desired(state) == "parked":
                     continue
                 snapshot = self._owned_recipe(workspace, self.store.recipe(workspace, state))
                 total = len(_records(snapshot))
@@ -1901,12 +1949,12 @@ class Controller:
                 outcomes[workspace.id] = {"state": "skipped", "detail": "parked or unresolved migration/parking"}
                 report.workspace(workspace.id, "degraded", outcomes[workspace.id]["detail"])
                 return
-            if state["desired"] == "parked":
+            if self._login_desired(state) == "parked":
                 self._finish_park(workspace, state)  # verify only; compact mode also removes an empty slot
                 outcomes[workspace.id] = {"state": "skipped", "detail": "verified parked workspace"}
                 return
             report.workspace(workspace.id, "running", "Restoring")
-            self.set(workspace.id, state["desired"])
+            self.set(workspace.id, self._login_desired(state))
             outcomes[workspace.id] = {"state": "verified"}
         except RestoreAbort:
             raise
@@ -1936,7 +1984,7 @@ class Controller:
     def _login_concurrently(self, workspaces: list[Workspace], outcomes: dict) -> list[Workspace]:
         """Restore the unparked workspaces together; return the rest."""
         return self._restore_together(workspaces, lambda workspace: self._login_workspace(workspace, outcomes),
-                                      lambda state: state["desired"] != "parked")
+                                      lambda state: self._login_desired(state) != "parked")
 
     def _restore_together(self, workspaces: list[Workspace], restore: Callable[[Workspace], None],
                           wanted: Callable[[dict], bool]) -> list[Workspace]:
@@ -2115,7 +2163,10 @@ class Controller:
             if not valid_request:
                 raise StateError("invalid profile progress request ID")
         targets = self.config.profiles[identifier]
-        plan = {"version": 1, "id": identifier, "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
+        # The boot ID stays only on a switch that the end of the session
+        # stopped; the next login finishes that switch.
+        plan = {"version": 1, "id": identifier, "token": uuid.uuid4().hex, "targets": targets, "outcomes": {},
+                "boot_id": operations.boot_id()}
         if request_id is not None:
             self._profile_plan = plan
             self._profile_started = time.monotonic()
@@ -2215,9 +2266,20 @@ class Controller:
             self._profile_workspace = None
             self._verify_profile_targets(targets, plan["outcomes"])
             plan.pop("progress", None)
+            if not (_session_ending() and any(row["state"] != "verified" for row in plan["outcomes"].values())):
+                plan.pop("boot_id")
             self.store.write_profile(plan)
             self._remember_verified_profile(plan)
             return plan["outcomes"]
+        except BaseException:
+            if not _session_ending():
+                plan.pop("boot_id", None)
+                plan.pop("progress", None)
+                try:
+                    self.store.write_profile(plan)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # The receipt then stays resumable; the original error matters.
+            raise
         finally:
             self._profile_plan = None
             self._profile_workspace = None
