@@ -733,7 +733,11 @@ identification when a restore or reopen places it, by a marker capture, when a
 restore leaves a normal window with unknown saved placement where it is (it is
 identified, never moved; popups are not), or when its title alone allowed one
 native window. The checkpoint uses this only to tell apart windows whose titles
-collide; equal placement, size and focus are never remembered. When a category's capture is
+collide; equal placement, size and focus are never remembered. Each pair also
+records the GNOME Shell session that proved it, and a lifecycle checkpoint,
+which needs exact native identities, uses only pairs of the current Shell
+session: two windows that once had different titles stay told apart when they
+later show the same page. When a category's capture is
 incomplete, the checkpoint keeps that category's last-good data and reports the
 retention as partial state on stderr. A successful startup or explicit acceptance
 of a complete capture in the same login permits later intentional closes to be
