@@ -15,6 +15,9 @@ from unittest.mock import patch
 from workspace_state import cli, discord_tray, login_status, providers, social_apps as social, storage, util
 from workspace_state.util import CommandError
 
+# The real check; SocialAppTests replaces it so fixture PIDs never read host processes.
+STEAM_GAME = social._steam_game
+
 REAL_RUNNING_APPS = social.running_apps
 
 def placement():
@@ -62,6 +65,8 @@ class SocialAppTests(unittest.TestCase):
         self.expect = self.stack.enter_context(patch.object(social, "expect_window", return_value="token"))
         # The host's own snap launchers must never decide a test's outcome.
         self.stack.enter_context(patch.object(social, "_desktop_source", return_value=None))
+        # Fixture PIDs may name any host process; only the dedicated test reads one.
+        self.stack.enter_context(patch.object(social, "_steam_game", return_value=False))
         self.cancel = self.stack.enter_context(patch.object(social, "cancel_expected_window"))
         self.stack.enter_context(patch("workspace_state.desktop.remap_monitor", side_effect=lambda item, **kw: item))
         self.stack.enter_context(patch("workspace_state.desktop.remap_workspace", side_effect=lambda item, **kwargs: item))
@@ -940,6 +945,36 @@ class SocialAppTests(unittest.TestCase):
             self.assertFalse(social._steam_updater({"pid": 9}, root))
             for pid in (10, None, "7", True, 0):
                 self.assertFalse(social._steam_updater({"pid": pid}, root))
+
+    def test_steam_game_window_is_told_by_its_executable(self):
+        steam = social.App("steam", "Steam", ("steam",), ("steam_steam",), ("steam", "steamwebhelper"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pid, executable in ((7, "steamrt64/steamwebhelper"), (8, "proton/wine64-preloader"),
+                                    (9, "steamrt64/steam")):
+                program = root / "bin" / executable
+                program.parent.mkdir(parents=True, exist_ok=True)
+                program.touch()
+                (root / str(pid)).mkdir()
+                (root / str(pid) / "exe").symlink_to(program)
+            self.assertFalse(STEAM_GAME(steam, {"pid": 7}, root))
+            self.assertTrue(STEAM_GAME(steam, {"pid": 8}, root))
+            self.assertFalse(STEAM_GAME(steam, {"pid": 9}, root))
+            for pid in (10, None, "8", True, 0):
+                self.assertFalse(STEAM_GAME(steam, {"pid": pid}, root))
+            unnamed = social.App("steam", "Steam", ("steam",), ("steam_steam",), ())
+            self.assertFalse(STEAM_GAME(unnamed, {"pid": 8}, root))
+
+    def test_a_game_that_steam_started_is_not_a_steam_window(self):
+        steam = social.App("steam", "Steam", ("steam", "steam_steam"), ("steam_steam",), ("steam", "steamwebhelper"))
+        slack = social.App("slack", "Slack", ("slack",), ("slack_slack",), ("slack",))
+        client = dict(visible("steam_steam", 18), title="Steam")
+        game = dict(visible("steam_steam", 38), title="[Example Game]  ", state="fullscreen")
+        chat = visible("slack", 40)
+        with patch.object(social, "_steam_game", side_effect=lambda _app, window: window["id"] == 38) as told:
+            self.assertEqual(social.matching_windows(steam, {"windows": [game, client, chat]}), [client])
+            self.assertEqual(social.matching_windows(slack, {"windows": [game, client, chat]}), [chat])
+        self.assertEqual({call.args[1]["id"] for call in told.call_args_list}, {18, 38})
 
     def test_steam_update_window_never_stands_in_for_the_main_window(self):
         steam = social.App("steam", "Steam", ("steam",), ("steam",), ("steam",))
