@@ -143,6 +143,11 @@ It is not treated as foreign, GNOME closes it after the first verified window
 of that profile once the token titles exactly one native window, and it is
 never saved in a checkpoint.
 
+When the end of a session stopped a profile switch, the next login finishes
+it: before the restore starts, every idle workspace that the switch had not
+reached gets the requested state, and a parked one that the profile shows
+opens as part of the login. A switch that failed on its own is not repeated.
+
 After the first pass, failed workspaces are applied once more, after waiting up
 to 90 seconds for a blocked Chrome profile's companion and, when VS Code is
 blocked, for every VS Code companion to answer. Requested and failed
