@@ -170,15 +170,6 @@ class VscodeClosingWindowTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 vscode._LiveWindows().get(time.monotonic() + 2, skip_busy=True, **options)
 
-    def test_companions_ready_needs_every_companion_to_answer(self):
-        self.companion(STAYS, "answers")
-        self.assertTrue(vscode.companions_ready(1))
-        busy = self.companion(CLOSES, "silent")
-        started = time.monotonic()
-        self.assertFalse(vscode.companions_ready(1.2))
-        self.assertLess(time.monotonic() - started, 3)
-        self.assertGreater(busy.requests, 1)
-
     def test_scoped_capture_does_not_ignore_unsafe_endpoint(self):
         self.companion(STAYS, "answers")
         unsafe = self.companion(CLOSES, "answers")

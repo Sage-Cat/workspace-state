@@ -18,8 +18,6 @@ ORDER = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel
 CAPABILITIES = ["close_window", "close_x11_window", "close_transient", "edit_workspaces"]
 UID = os.getuid()
 SCOPES = f"/user.slice/user-{UID}.slice/user@{UID}.service/app.slice"
-REAL_REMOVE_WORKSPACE = desktop.remove_workspace
-PENDING = "window placements are still in progress; retry in a moment"
 STEAM = social_apps.App("steam", "Steam", ("steam",), ("steam",), ("steam",))
 
 
@@ -65,9 +63,11 @@ class DisposableBase(unittest.TestCase):
         self.blockers = {}
         self.terminated = []
         self.capture = self.enterContext(patch.object(desktop, "capture_shell", side_effect=lambda **_k: self.shell()))
-        self.close = self.enterContext(patch.object(desktop, "close_window", side_effect=self.closed))
-        self.remove = self.enterContext(patch.object(desktop, "remove_workspace", side_effect=self.removed))
-        self.insert = self.enterContext(patch.object(desktop, "insert_workspace", side_effect=self.inserted))
+        self.close = MagicMock(side_effect=self.closed)
+        self.remove = MagicMock(side_effect=self.removed)
+        self.insert = MagicMock(side_effect=self.inserted)
+        self.enterContext(patch.object(desktop, "close_window", self.asked_to_close))
+        self.enterContext(patch.object(desktop, "edit_workspaces", self.edited))
         self.enterContext(patch.object(switch, "_cgroup_path", side_effect=lambda pid: self.cgroups.get(pid)))
         self.enterContext(patch.object(switch, "_scope_processes", side_effect=lambda path: list(self.scopes.get(path, ()))))
         self.enterContext(patch.object(switch, "_process_name", return_value="steam"))
@@ -85,23 +85,39 @@ class DisposableBase(unittest.TestCase):
                 "dynamic_workspaces": False, "screen_unavailable": False, "monitors": [],
                 "workspaces": workspaces, "windows": copy.deepcopy(self.windows), **extra}
 
+    def asked_to_close(self, item, *, workspace, epoch):
+        try:
+            self.close(item["id"], workspace=workspace, pid=item["pid"], epoch=epoch)
+        except CommandError as refusal:
+            return str(refusal)
+
     def closed(self, wid, **_kwargs):
         self.windows = [item for item in self.windows if item["id"] != wid]
 
-    def removed(self, index, name, epoch):
-        assert self.names[index] == name and epoch == "epoch"
+    def edited(self, shell, *, insert=(), remove=(), order=()):
+        assert shell["enable_epoch"] == "epoch"
+        refused = []
+        for name, change in [*((name, self.insert) for name in insert), *((name, self.remove) for name in remove)]:
+            try:
+                change(name, order)
+            except CommandError as refusal:
+                refused.append({"name": name, "reason": str(refusal)})
+        return refused
+
+    def removed(self, name, _order):
+        index = self.names.index(name)
         assert not any(item["workspace"] == index for item in self.windows)
         del self.names[index]
         for item in self.windows:
             item["workspace"] -= item["workspace"] > index
-        return [{"index": i, "name": n} for i, n in enumerate(self.names)]
 
-    def inserted(self, index, name, epoch):
-        assert epoch == "epoch"
+    def inserted(self, name, order):
+        # GNOME puts the workspace before the next one of the order that it has.
+        later = [self.names.index(item) for item in order[list(order).index(name) + 1:] if item in self.names]
+        index = later[0] if later else len(self.names)
         self.names.insert(index, name)
         for item in self.windows:
             item["workspace"] += item["workspace"] >= index
-        return [{"index": i, "name": n} for i, n in enumerate(self.names)]
 
     def terminate(self, unit):
         self.terminated.append(unit)
@@ -133,7 +149,7 @@ class ClassificationTests(DisposableBase):
     def test_known_window_is_archived_and_closed_without_the_x11_flag(self):
         self.windows = [window(14, 2)]
         self.off_with("Charlie")
-        self.close.assert_called_once_with(14, workspace=2, name="Charlie", pid=1400, epoch="epoch")
+        self.close.assert_called_once_with(14, workspace="Charlie", pid=1400, epoch="epoch")
         self.assertEqual(switch._native_ids(self.archive("Charlie")["snapshot"]), [14])
         self.assertEqual(self.archive("Charlie")["unknown"], [])
 
@@ -141,16 +157,15 @@ class ClassificationTests(DisposableBase):
         self.windows = [window(14, 2), window(15, 2, app="org.example.editor")]
         self.off_with("Charlie")
         self.assertEqual([call.args[0] for call in self.close.call_args_list], [15, 14])
-        self.assertNotIn("allow_x11", self.close.call_args_list[0].kwargs)
         entry = self.archive("Charlie")
         self.assertEqual(switch._native_ids(entry["snapshot"]), [14])
         self.assertEqual(entry["originals"].keys(), {"14"})
         self.assertEqual([(item["id"], item["app"]) for item in entry["unknown"]], [(15, "org.example.editor")])
 
-    def test_configured_x11_app_is_unknown_and_closed_with_the_x11_flag(self):
+    def test_configured_x11_app_is_unknown_and_closed(self):
         self.windows = [x11(31, 8, app="steam")]
         self.off_with("India")
-        self.close.assert_called_once_with(31, workspace=8, name="India", pid=3100, epoch="epoch", allow_x11=True)
+        self.close.assert_called_once_with(31, workspace="India", pid=3100, epoch="epoch")
         self.assertEqual(switch._native_ids(self.archive("India")["snapshot"]), [])
         self.assertEqual(self.archive("India")["phase"], "off")
 
@@ -166,8 +181,7 @@ class ClassificationTests(DisposableBase):
         self.transient_pair()
         self.close.side_effect = lambda wid, **_k: setattr(self, "windows", [])
         self.off_with("India")
-        self.close.assert_called_once_with(31, workspace=8, name="India", pid=3100, epoch="epoch",
-                                           allow_x11=True, allow_transient=True)
+        self.close.assert_called_once_with(31, workspace="India", pid=3100, epoch="epoch")
         self.assertEqual(self.archive("India")["terminated"], ["app-gnome-steam-3100.scope"])
 
     def test_a_transient_without_a_parent_in_the_family_is_a_root(self):
@@ -183,15 +197,6 @@ class ClassificationTests(DisposableBase):
         self.assertIn("is a dialog of another window", self.err.getvalue())
         self.close.assert_not_called()
         self.assertFalse(switch._path("India").exists())
-
-    def test_without_the_transient_capability_the_family_is_refused_with_its_window_named(self):
-        self.capabilities = ["close_window", "close_x11_window", "edit_workspaces"]
-        self.transient_pair()
-        self.close.side_effect = CommandError("GNOME refused to close the exact workspace window (transient)")
-        self.off_with("India", expect=3)
-        self.assertNotIn("allow_transient", self.close.call_args_list[0].kwargs)
-        self.assertIn('India: unrecognized window "steam 31"', self.err.getvalue())
-        self.assertEqual(self.terminated, [])
 
     def test_a_refusal_of_a_member_gives_off_a_detail_and_no_sigterm(self):
         self.transient_pair()
@@ -289,7 +294,7 @@ class ClassificationTests(DisposableBase):
         self.capabilities = ["close_window"]
         self.windows = [window(14, 2)]
         self.off_with("Charlie")
-        self.close.assert_called_once_with(14, workspace=2, name="Charlie", pid=1400, epoch="epoch")
+        self.close.assert_called_once_with(14, workspace="Charlie", pid=1400, epoch="epoch")
         self.remove.assert_not_called()
 
 
@@ -426,8 +431,7 @@ class OtherWindowTests(DisposableBase):
         self.windows.append(x11(32, 8, pid=3100, blocker="transient", transient_for=31))
         self.close.side_effect = self.family_closes
         self.off_with("India")
-        self.close.assert_called_once_with(31, workspace=8, name="India", pid=3100, epoch="epoch",
-                                           allow_x11=True, allow_transient=True)
+        self.close.assert_called_once_with(31, workspace="India", pid=3100, epoch="epoch")
         self.assertEqual(self.terminated, ["app-gnome-steam-3100.scope"])
 
     def test_a_normal_child_that_mutter_put_on_another_workspace_blocks_before_any_change(self):
@@ -627,7 +631,7 @@ class PrimaryWorkspaceTests(DisposableBase):
 class RemovalAndInsertionTests(DisposableBase):
     def test_off_removes_the_workspace_and_keeps_the_order(self):
         self.off_with("Echo")
-        self.remove.assert_called_once_with(4, "Echo", "epoch")
+        self.remove.assert_called_once_with("Echo", [])
         self.assertNotIn("Echo", self.names)
         self.assertEqual(json.loads(switch._order_path().read_text())["names"], ORDER)
         self.assertFalse(switch._order_path().with_suffix(".tmp").exists())
@@ -640,7 +644,7 @@ class RemovalAndInsertionTests(DisposableBase):
         self.remove.assert_not_called()
         self.assertFalse(switch._path("Only").exists())
 
-    def test_on_inserts_the_workspace_by_the_count_of_present_names_before_it(self):
+    def test_on_puts_the_workspace_back_where_the_order_says(self):
         for name in ("Echo", "Foxtrot", "Hotel", "India"):
             self.off_with(name)
         self.assertEqual(self.names, ["Alpha", "Bravo", "Charlie", "Delta", "Golf"])
@@ -651,8 +655,6 @@ class RemovalAndInsertionTests(DisposableBase):
             self.assertEqual(self.apply("on", name), 0, self.err.getvalue())
             self.assertEqual(self.names, expected)
             self.assertEqual(self.archive(name)["phase"], "on")
-        self.assertEqual([call.args[:2] for call in self.insert.call_args_list],
-                         [(5, "Hotel"), (4, "Echo"), (7, "India"), (5, "Foxtrot")])
 
     def test_off_of_a_removed_workspace_is_a_no_op(self):
         self.off_with("Echo")
@@ -765,14 +767,16 @@ class RemovalAndInsertionTests(DisposableBase):
 
 
 class DetailTests(DisposableBase):
-    def test_unnamed_workspaces_stay_out_of_the_order_and_keep_their_place(self):
-        for names in (["Alpha", "Bravo", "", "Delta"], ["Alpha", "", "Bravo", "Delta"], ["", "Alpha", "Bravo"]):
+    def test_a_workspace_returns_right_before_the_next_named_one(self):
+        for names, after in ((["Alpha", "Bravo", "", "Delta"], ["Alpha", "", "Bravo", "Delta"]),
+                             (["Alpha", "", "Bravo", "Delta"], ["Alpha", "", "Bravo", "Delta"]),
+                             (["", "Alpha", "Bravo"], ["", "Alpha", "Bravo"])):
             with self.subTest(names=names):
                 self.names = list(names)
                 self.off_with("Bravo")
                 self.assertNotIn("", json.loads(switch._order_path().read_text())["names"])
                 self.assertEqual(self.apply("on", "Bravo"), 0, self.err.getvalue())
-                self.assertEqual(self.names, names)
+                self.assertEqual(self.names, after)
                 switch._path("Bravo").unlink()
 
     def test_a_real_shaped_unnamed_workspace_is_not_a_name_and_never_primary(self):
@@ -781,14 +785,6 @@ class DetailTests(DisposableBase):
         self.assertIn("Alpha is the primary workspace", self.err.getvalue())
         self.assertEqual(switch._read_order(), ["Alpha", "Bravo", "Delta"])
         self.assertEqual(self.listed()[0]["name"], "Alpha")
-
-    def test_bravo_returns_to_index_one_beside_a_real_shaped_unnamed_workspace(self):
-        self.names = ["Alpha", "Bravo", "", "Delta"]
-        self.off_with("Bravo")
-        self.assertEqual(self.names, ["Alpha", "", "Delta"])
-        self.assertEqual(self.apply("on", "Bravo"), 0, self.err.getvalue())
-        self.assertEqual(self.names, ["Alpha", "Bravo", "", "Delta"])
-        self.assertEqual(self.insert.call_args.args[:2], (1, "Bravo"))
 
     def test_forget_of_a_removed_workspace_is_refused_while_gnome_is_unavailable(self):
         self.off_with("Echo")
@@ -815,79 +811,6 @@ class DetailTests(DisposableBase):
         self.assertEqual(self.names, ORDER)
 
 
-class PlacementWaitTests(DisposableBase):
-    def pending(self, times):
-        calls = {"n": 0}
-
-        def remove(index, name, epoch):
-            calls["n"] += 1
-            if calls["n"] <= times:
-                raise desktop.PlacementsPending(PENDING)
-            return self.removed(index, name, epoch)
-        self.remove.side_effect = remove
-        return calls
-
-    def test_removal_retries_while_placements_are_pending(self):
-        calls = self.pending(2)
-        self.off_with("Echo")
-        self.assertEqual((calls["n"], "Echo" in self.names), (3, False))
-
-    def test_a_manual_off_that_stays_pending_says_to_retry_with_rc_3(self):
-        self.pending(10 ** 6)
-        with patch.object(switch, "PLACEMENT_WAIT_SECONDS", 0):
-            self.off_with("Echo", expect=3)
-        self.assertIn("window placements are still in progress; retry in a moment", self.err.getvalue())
-        self.assertEqual(self.archive("Echo")["phase"], "off")
-
-    def test_insertion_waits_the_same_way(self):
-        self.off_with("Echo")
-        calls = {"n": 0}
-
-        def insert(index, name, epoch):
-            calls["n"] += 1
-            if calls["n"] < 3:
-                raise desktop.PlacementsPending(PENDING)
-            return self.inserted(index, name, epoch)
-        self.insert.side_effect = insert
-        self.assertEqual(self.apply("on", "Echo"), 0, self.err.getvalue())
-        self.assertEqual(calls["n"], 3)
-
-    def test_the_wait_for_the_own_edit_is_twenty_seconds_at_most(self):
-        self.assertLessEqual(switch.PLACEMENT_WAIT_SECONDS, 20)
-
-    def test_the_cleanup_of_other_workspaces_makes_one_attempt_and_stops(self):
-        self.capabilities = ["close_window", "close_x11_window"]
-        for name in ("Echo", "Foxtrot"):
-            self.off_with(name)
-        self.capabilities = CAPABILITIES
-        calls = []
-
-        def remove(index, name, epoch):
-            calls.append(name)
-            if name != "Golf":
-                raise desktop.PlacementsPending(PENDING)
-            return self.removed(index, name, epoch)
-        self.remove.side_effect = remove
-        self.off_with("Golf")
-        self.assertEqual(calls, ["Golf", "Echo"])
-
-    def test_the_login_cleanup_makes_one_attempt_per_run_and_says_why_it_stopped(self):
-        self.capabilities = ["close_window", "close_x11_window"]
-        for name in ("Echo", "Foxtrot"):
-            self.off_with(name)
-        self.capabilities = CAPABILITIES
-        self.remove.side_effect = desktop.PlacementsPending(PENDING)
-        reasons = []
-        self.assertEqual(switch.prune_disabled(report=reasons.append), 0)
-        self.assertEqual(self.remove.call_count, 1)
-        self.assertIn("stopped", reasons[-1])
-
-    def test_the_wrapper_names_the_pending_refusal(self):
-        with patch.object(desktop, "_winctl", return_value={"status": "refused", "reason": "placements_pending"}):
-            with self.assertRaises(desktop.PlacementsPending):
-                REAL_REMOVE_WORKSPACE(0, "Echo", "e")
-
-
 class MigrationTests(DisposableBase):
     def test_a_manual_switch_also_removes_the_other_empty_workspaces_that_are_off(self):
         self.capabilities = ["close_window", "close_x11_window"]
@@ -903,10 +826,10 @@ class MigrationTests(DisposableBase):
         self.capabilities = ["close_window", "close_x11_window"]
         self.off_with("Echo")
         self.capabilities = CAPABILITIES
-        def remove(index, name, epoch):
+        def remove(name, order):
             if name == "Echo":
                 raise CommandError("refused")
-            return self.removed(index, name, epoch)
+            return self.removed(name, order)
         self.remove.side_effect = remove
         self.off_with("Golf")
         self.assertEqual(self.archive("Golf")["phase"], "off")
@@ -995,20 +918,6 @@ class MigrationTests(DisposableBase):
             self.assertEqual(switch.prune_disabled(), 0)
         self.remove.assert_not_called()
 
-    def test_finalizer_waits_a_bounded_time_for_pending_results_and_says_why_it_skipped(self):
-        with patch.object(login_finalize, "status_path") as status, \
-             patch("workspace_state.provider_progress.has_pending", return_value=True), \
-             patch.object(login_finalize.time, "sleep"), \
-             patch.object(switch, "prune_disabled") as prune, \
-             patch.object(login_finalize, "append_diagnostic") as diagnostic:
-            status.return_value.read_text.return_value = "{}"
-            login_finalize._prune_disabled_workspaces(wait=0)
-            prune.assert_not_called()
-            self.assertIn("still pending", diagnostic.call_args.args[1])
-            with patch("workspace_state.provider_progress.has_pending", side_effect=[True, True, False]):
-                login_finalize._prune_disabled_workspaces(wait=30)
-            prune.assert_called_once()
-
     def test_the_finalizer_of_an_already_completed_operation_still_prunes_once(self):
         status = {"operation_state": "completed", "stages": []}
         with patch.object(login_finalize.operations, "context_from_status", return_value=MagicMock()), \
@@ -1022,7 +931,6 @@ class MigrationTests(DisposableBase):
 
     def test_a_failing_cleanup_is_only_a_diagnostic(self):
         with patch.object(login_finalize, "status_path") as status, \
-             patch("workspace_state.provider_progress.has_pending", return_value=False), \
              patch.object(switch, "prune_disabled", side_effect=RuntimeError("boom")), \
              patch.object(login_finalize, "append_diagnostic") as diagnostic:
             status.return_value.read_text.return_value = "{}"
@@ -1032,16 +940,6 @@ class MigrationTests(DisposableBase):
 
 
 class NameBindingTests(DisposableBase):
-    def test_a_removed_workspace_before_the_target_shifts_indices_but_not_names(self):
-        placement = {"workspace": 6, "workspace_name": "Golf", "monitor": 0}
-        self.names = [name for name in ORDER if name not in {"Echo", "Foxtrot"}]
-        shell = self.shell()
-        self.assertEqual(desktop.remap_workspace(placement, shell=shell)["workspace"], 4)
-        self.assertEqual(desktop.resolve_placement_target(
-            dict(placement, monitor_identity={"connector": "HDMI-1"}), provider="test",
-            shell={**shell, "monitors": [{"index": 0, "connector": "HDMI-1", "identity": {"connector": "HDMI-1"}}]},
-        )["workspace"], 4)
-
     def test_a_snapshot_made_before_the_removal_still_selects_its_windows_by_name(self):
         saved = recipe(ORDER, (14, 6), (15, 3))
         self.assertEqual(switch._native_ids(switch._project(
@@ -1050,7 +948,7 @@ class NameBindingTests(DisposableBase):
         self.assertEqual(switch._destination(saved, {"workspace": 4, "workspace_name": "Golf"}), "golf")
         self.assertEqual(switch._destination(saved, {"workspace": 6}), "golf")
 
-    def test_on_restores_with_the_current_names_after_workspaces_were_removed(self):
+    def test_on_restores_by_name_after_workspaces_were_removed(self):
         self.windows = [window(14, 6)]
         self.off_with("Golf")
         for name in ("Echo", "Foxtrot"):
@@ -1059,22 +957,14 @@ class NameBindingTests(DisposableBase):
         seen = {}
 
         def restore(snapshot, args):
-            seen.update(names=args.workspace_names, workspace=args.workspace, saved=snapshot["desktop"]["workspace_names"])
+            seen.update(workspace=args.workspace)
             self.windows.append(window(24, self.names.index("Golf")))
-            from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderCount, ProviderItemResult
-            ok = PhaseEvidence(EvidenceState.VERIFIED)
-            evidence = ProviderItemResult("nemo", "folder", ok, ok, ok, native_window_id=24)
-            return {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1, "file-manager": ProviderCount(1, [evidence])}
+            return {}
 
-        observed = recipe(["Alpha", "Bravo", "Charlie", "Delta", "Golf", "Hotel", "India"], (24, 4))
-        observed["file_manager"]["windows"][0]["locations"] = ["file:///example/14"]
-        with patch.object(cli, "_restore", side_effect=restore), patch.object(switch, "_snapshot", return_value=observed), \
+        with patch.object(cli, "_restore", side_effect=restore), \
              patch.object(storage, "save") as save, patch.object(storage, "load", side_effect=FileNotFoundError):
             self.assertEqual(self.apply("on", "Golf"), 0, self.err.getvalue())
         self.assertEqual(seen["workspace"], "Golf")
-        # The archive still holds the older list; the restore is given GNOME's present one.
-        self.assertEqual(seen["saved"], ORDER)
-        self.assertEqual(seen["names"], ("Alpha", "Bravo", "Charlie", "Delta", "Golf", "Hotel", "India"))
         self.assertEqual(self.names.index("Golf"), 4)
         self.assertEqual(save.call_args.args[0]["file_manager"]["windows"][0]["placement"]["workspace_name"], "Golf")
 
@@ -1109,10 +999,10 @@ class NameBindingTests(DisposableBase):
         self.assertEqual(rows["Echo"]["state"], "partial")
 
 
-class WinctlProcessTests(unittest.TestCase):
-    """gnome-winctl prints a refusal as JSON on stdout and exits with 1."""
+class WinctlTests(unittest.TestCase):
+    """The answers of the window mover: a refusal is an answer, silence is an error."""
 
-    def binary(self, payload, code=1):
+    def binary(self, payload, code=0):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         path = os.path.join(directory, "gnome-winctl")
         with open(path, "w") as stream:
@@ -1120,73 +1010,28 @@ class WinctlProcessTests(unittest.TestCase):
         os.chmod(path, 0o755)
         self.enterContext(patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}))
 
-    def test_a_pending_refusal_in_stdout_with_exit_1_is_placements_pending(self):
-        self.binary('{"status":"refused","reason":"placements_pending","message":"x"}')
-        for call in (lambda: desktop.remove_workspace(2, "Echo", "e"), lambda: desktop.insert_workspace(2, "Echo", "e")):
-            with self.assertRaises(desktop.PlacementsPending):
-                call()
+    def close(self):
+        return desktop.close_window({"id": 7, "pid": 70}, workspace="Echo", epoch="e")
 
-    def test_a_close_refusal_in_stdout_with_exit_1_names_its_reason(self):
+    def test_a_close_request_is_an_answer_whatever_it_says(self):
         self.binary('{"status":"refused","reason":"unsupported_window"}')
-        with self.assertRaisesRegex(CommandError, r"refused to close the exact workspace window \(unsupported_window\)"):
-            desktop.close_window(7, workspace=2, name="Echo", pid=70, epoch="e")
+        self.assertEqual(self.close(), "unsupported_window")
+        for status in ("requested", "absent"):
+            self.binary(json.dumps({"status": status}))
+            self.assertIsNone(self.close())
 
-    def test_the_real_unsupported_window_refusal_names_its_reason(self):
-        self.binary('{"status":"refused","reason":"unsupported_window","ok":false}')
-        with self.assertRaisesRegex(CommandError, r"\(unsupported_window\)"):
-            desktop.close_window(7, workspace=2, name="Echo", pid=70, epoch="e", allow_transient=True)
+    def test_one_edit_adds_and_removes_and_names_what_gnome_refused(self):
+        refused = [{"name": "Echo", "reason": "workspace_blocked"}]
+        self.binary(json.dumps({"workspaces": [], "refused": refused}))
+        self.assertEqual(desktop.edit_workspaces({"enable_epoch": "e"}, remove=["Echo"]), refused)
+        with patch.object(desktop, "_winctl", side_effect=AssertionError("nothing to ask")):
+            self.assertEqual(desktop.edit_workspaces({"enable_epoch": "e"}), [])
 
-    def test_other_failures_stay_plain_errors(self):
-        self.binary("not json")
-        with self.assertRaises(CommandError):
-            desktop.remove_workspace(2, "Echo", "e")
-        self.binary('{"status":"removed","workspaces":[]}', code=0)
-        self.assertEqual(desktop.remove_workspace(2, "Echo", "e"), [])
-
-    def test_a_place_refusal_keeps_its_old_failure_semantics(self):
-        self.binary('{"status":"refused","reason":"x"}')
-        self.assertEqual(desktop.place_by_title("t", {}), False)
-
-
-class WinctlWrapperTests(unittest.TestCase):
-    def test_close_passes_the_x11_flag_only_when_asked(self):
-        with patch.object(desktop, "_winctl", return_value={"status": "requested"}) as winctl:
-            desktop.close_window(7, workspace=2, name="India", pid=70, epoch="e")
-            desktop.close_window(7, workspace=2, name="India", pid=70, epoch="e", allow_x11=True)
-        self.assertEqual(winctl.call_args_list[0].args[0], [
-            "close", "7", "--workspace", "2", "--pid", "70", "--epoch", "e", "--workspace-name=India"])
-        self.assertEqual(winctl.call_args_list[1].args[0][-1], "--allow-x11")
-
-    def test_close_passes_the_transient_consent_and_names_a_refusal(self):
-        with patch.object(desktop, "_winctl", return_value={"status": "requested", "closed": [8, 7]}) as winctl:
-            desktop.close_window(7, workspace=2, name="Gaming", pid=70, epoch="e", allow_x11=True, allow_transient=True)
-        self.assertEqual(winctl.call_args.args[0][-2:], ["--allow-x11", "--allow-transient"])
-        with patch.object(desktop, "_winctl", return_value={"status": "refused", "reason": "unsupported_window"}):
-            with self.assertRaisesRegex(CommandError, "unsupported_window"):
-                desktop.close_window(7, workspace=2, name="Gaming", pid=70, epoch="e", allow_transient=True)
-
-    def test_close_refusal_is_an_error(self):
-        with patch.object(desktop, "_winctl", return_value={"status": "refused"}):
+    def test_a_silent_or_broken_mover_is_an_error(self):
+        for payload, code in (("not json", 0), ("", 2)):
+            self.binary(payload, code)
             with self.assertRaises(CommandError):
-                desktop.close_window(7, workspace=2, name="India", pid=70, epoch="e", allow_x11=True)
-
-    def test_remove_and_insert_follow_the_contract(self):
-        names = [{"index": 0, "name": "Alpha"}]
-        with patch.object(desktop, "_winctl", return_value={"status": "removed", "workspaces": names}) as winctl:
-            self.assertEqual(desktop.remove_workspace(3, "Echo", "e"), names)
-        self.assertEqual(winctl.call_args.args[0], ["workspace-remove", "--index", "3", "--epoch", "e",
-                                                    "--workspace-name=Echo"])
-        with patch.object(desktop, "_winctl", return_value={"status": "inserted", "workspaces": names}) as winctl:
-            self.assertEqual(desktop.insert_workspace(3, "Echo", "e"), names)
-        self.assertEqual(winctl.call_args.args[0][0], "workspace-insert")
-
-    def test_a_refusal_names_the_reason(self):
-        with patch.object(desktop, "_winctl", return_value={"status": "refused", "reason": "last", "message": "it is the last"}):
-            with self.assertRaisesRegex(CommandError, "remove workspace Echo: it is the last"):
-                desktop.remove_workspace(0, "Echo", "e")
-        with patch.object(desktop, "_winctl", return_value={"status": "refused"}):
-            with self.assertRaisesRegex(CommandError, "insert workspace Echo"):
-                desktop.insert_workspace(0, "Echo", "e")
+                self.close()
 
 
 class SingleWindowAppTests(DisposableBase):
@@ -1207,30 +1052,17 @@ class SingleWindowAppTests(DisposableBase):
         with patch.object(cli, "_capture_all", return_value=captured), patch.object(storage, "validate"):
             self.assertEqual(self.apply("off", "Delta"), 0, self.err.getvalue())
 
-    def on(self):
-        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1}
-        with patch.object(cli, "_restore", return_value=counts) as restore:
-            return self.apply("on", "Delta"), restore
-
-    def test_the_app_stays_where_it_is_open_and_the_workspace_is_on(self):
-        self.windows = [window(61, 1, app="chat", pid=6100)]
-        code, restore = self.on()
-        self.assertEqual(code, 0, self.err.getvalue())
-        restore.assert_not_called()  # nothing but the app was saved
-        self.assertEqual(self.archive("Delta")["phase"], "on")
-        self.assertIn("Chat stays on Bravo, where it is already open", self.err.getvalue())
-        self.assertEqual([(item["id"], item["workspace"]) for item in self.windows], [(61, 1)])
-
-    def test_an_app_without_an_open_window_is_still_restored(self):
-        code, restore = self.on()
-        self.assertEqual(code, 3)  # the fake provider verified nothing
-        self.assertEqual(len(restore.call_args.args[0]["social_apps"]["chat"]["windows"]), 1)
-
-    def test_a_window_already_on_the_workspace_is_left_to_the_provider(self):
-        self.names.insert(3, "Delta")
-        self.windows = [window(61, 3, app="chat", pid=6100)]
-        _code, restore = self.on()
-        self.assertEqual(len(restore.call_args.args[0]["social_apps"]["chat"]["windows"]), 1)
+    def test_the_app_is_restored_by_its_provider_which_knows_where_it_is_open(self):
+        for windows in ([], [window(61, 1, app="chat", pid=6100)]):
+            self.windows = windows
+            with patch.object(cli, "_restore", side_effect=CommandError("Chat: already open on Bravo")) as restore, \
+                    patch.object(storage, "load", side_effect=FileNotFoundError), patch.object(storage, "save"):
+                self.assertEqual(self.apply("on", "Delta"), 0, self.err.getvalue())
+            self.assertEqual(len(restore.call_args.args[0]["social_apps"]["chat"]["windows"]), 1)
+            self.assertEqual(self.archive("Delta")["phase"], "on")
+            self.assertIn("Delta: Chat: already open on Bravo", self.err.getvalue())
+            entry = self.archive("Delta")
+            switch._write(entry, "off")
 
 
 class TriliumSwitchTests(DisposableBase):
@@ -1282,30 +1114,15 @@ class TriliumSwitchTests(DisposableBase):
         with patch.object(cli, "_capture_all", return_value=captured):
             self.assertEqual(self.apply("off", "Delta"), 0, self.err.getvalue())
 
-    def test_a_trilium_that_cannot_be_restored_never_keeps_the_workspace_in_opening(self):
+    def test_a_trilium_that_does_not_open_is_a_note_and_the_workspace_is_on(self):
         self.trilium_archive()
-        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1}
-        with patch.object(cli, "_restore", return_value=counts) as restore, \
-             patch.object(social_apps, "restore_social_apps", side_effect=CommandError("no window appeared")) as soft:
+        with patch.object(cli, "_restore", side_effect=CommandError("Trilium: no window appeared")) as restore, \
+                patch.object(storage, "load", side_effect=FileNotFoundError), patch.object(storage, "save"):
             self.assertEqual(self.apply("on", "Delta"), 0, self.err.getvalue())
         self.assertEqual(self.archive("Delta")["phase"], "on")
-        self.assertIn("Trilium Desktop was not restored: no window appeared", self.err.getvalue())
-        restore.assert_not_called()  # nothing but Trilium was saved
-        records = soft.call_args.args[0]
-        self.assertEqual(records["trilium"]["windows"][0]["trilium_dir"], "/work/notes")
-        self.assertEqual((soft.call_args.kwargs["workspace"], soft.call_args.kwargs["workspace_switch"]), ("Delta", True))
-
-    def test_trilium_is_not_part_of_the_verified_restore(self):
-        self.trilium_archive()
-        seen = {}
-
-        def restore(snapshot, args):
-            seen["social"] = snapshot["social_apps"]["trilium"]
-            return {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1}
-        self.windows.append(window(61, 3))
-        with patch.object(cli, "_restore", side_effect=restore), patch.object(social_apps, "restore_social_apps"):
-            self.assertEqual(self.apply("on", "Delta"), 0, self.err.getvalue())
-        self.assertEqual(seen.get("social", {"windows": []})["windows"], [])
+        self.assertIn("Delta: Trilium: no window appeared", self.err.getvalue())
+        saved = restore.call_args.args[0]["social_apps"]["trilium"]["windows"]
+        self.assertEqual(saved[0]["trilium_dir"], "/work/notes")
 
     def test_trilium_on_the_workspace_is_known_and_a_trilium_on_another_one_is_not_touched(self):
         self.windows = [window(51, 3, app="trilium", pid=5100), window(52, 1, app="trilium", pid=5200)]

@@ -8,10 +8,10 @@ import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from workspace_state import cli, desktop, file_manager, operations, storage, workspace_switch as switch
-from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderCount, ProviderItemResult
+from workspace_state.util import CommandError
 
 NAMES = ["Alpha", "Beta"]
 
@@ -49,7 +49,8 @@ class WorkspaceSwitchTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"XDG_DATA_HOME": temp, "XDG_RUNTIME_DIR": temp}))
         self.enterContext(patch.object(cli, "_graphical_session_ending", return_value=None))
         self.capture = self.enterContext(patch.object(desktop, "capture_shell", side_effect=lambda: self.shell))
-        self.close = self.enterContext(patch.object(desktop, "close_window"))
+        self.close = MagicMock(return_value=None)
+        self.enterContext(patch.object(desktop, "close_window", self.close))
         self.enterContext(patch.object(file_manager, "verify_switch_close"))
         # Test PIDs may be live processes of this machine: no cgroup is read.
         self.enterContext(patch.object(switch, "_cgroup_path", return_value=None))
@@ -70,25 +71,6 @@ class WorkspaceSwitchTests(unittest.TestCase):
 
     def archive(self):
         return json.loads(switch._path("Alpha").read_text())
-
-    def test_committed_on_retries_only_the_outstanding_marker_cleanup(self):
-        self.assertEqual(self.apply("off"), 0)
-        entry = self.archive()
-        cli._set_browser_state(entry["snapshot"], {"profiles": [{"profile": "Default", "windows": [
-            {"id": "window-1", "_native_id": 71}]}]})
-        entry["chrome_cleanup_pending"] = True
-        switch._write(entry, "on")
-        with patch("workspace_state.browser.cancel_workspace_window", side_effect=[
-            RuntimeError("companion offline"), None]) as cleanup, patch.object(cli, "_restore") as restore:
-            self.assertEqual(self.apply("on"), 3)
-            self.assertEqual(self.archive()["phase"], "on")
-            self.assertEqual(self.list_rows()["workspaces"][0]["target"], "on")
-            self.assertEqual(self.apply("on"), 0)
-            self.assertNotIn("chrome_cleanup_pending", self.archive())
-            self.assertEqual(self.apply("on"), 0)
-            self.assertEqual(cleanup.call_count, 2)
-            cleanup.assert_called_with("Default", f"{entry['token']}:Default:window-1")
-            restore.assert_not_called()
 
     def test_empty_workspace_switch_is_durable_and_serialized(self):
         self.assertEqual(self.apply("off"), 0)
@@ -138,9 +120,9 @@ class WorkspaceSwitchTests(unittest.TestCase):
     def test_archive_precedes_close_and_shared_pid_remains(self):
         self.shell = desktop_state(native(14), native(15, 1, pid=1400))
 
-        def close(wid, *, workspace, name, pid, epoch):
+        def close(window, *, workspace, epoch):
             self.assertEqual(self.archive()["phase"], "closing")
-            self.assertEqual((wid, workspace, name, pid, epoch), (14, 0, "Alpha", 1400, "current"))
+            self.assertEqual((window["id"], window["pid"], workspace, epoch), (14, 1400, "Alpha", "current"))
             self.shell["windows"].pop(0)
 
         self.close.side_effect = close
@@ -153,9 +135,9 @@ class WorkspaceSwitchTests(unittest.TestCase):
     def test_partial_close_retry_preserves_complete_snapshot(self):
         self.shell = desktop_state(native(14), native(15))
 
-        def close(wid, **_):
-            if wid == 15:
-                raise desktop.CommandError("client still open")
+        def close(window, **_):
+            if window["id"] == 15:
+                return "client still open"
             self.shell["windows"].pop(0)
 
         self.close.side_effect = close
@@ -183,54 +165,42 @@ class WorkspaceSwitchTests(unittest.TestCase):
         self.assertEqual(switch._unverified_here(captured, workspace("other")), [])
         self.assertEqual(switch._unverified_here({}, workspace("team")), [])
 
-    def test_unverified_conversations_are_named_when_on_is_incomplete(self):
-        self.shell = desktop_state(native(14))
-        self.close.side_effect = lambda *_a, **_k: self.shell["windows"].clear()
-        with patch.object(switch, "_snapshot", return_value=recipe((14, 0))):
-            self.assertEqual(self.apply("off"), 0)
-        self.shell = desktop_state(epoch="after-login")
-        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 0, "codex_ready": 0,
-                  "codex_total": 1, "codex_alert": "Agent Deck could not verify Example in project: disagrees"}
-        with patch.object(cli, "_restore", return_value=counts):
-            self.assertEqual(self.apply("on"), 3)
-        self.assertIn("A provider could not verify all restored windows or conversations: 0 of 1 AI "
-                      "conversations verified; Agent Deck could not verify Example in project: disagrees",
-                      self.err.getvalue())
-
-    def test_partial_on_requires_positive_evidence_and_keeps_archive(self):
+    def test_on_opens_the_archive_once_and_what_does_not_open_is_a_note(self):
         self.shell = desktop_state(native(14))
         self.close.side_effect = lambda *_a, **_k: self.shell["windows"].clear()
         with patch.object(switch, "_snapshot", return_value=recipe((14, 0))):
             self.assertEqual(self.apply("off"), 0)
         before = self.archive()
         self.shell = desktop_state(epoch="after-login")
-        counts = {**dict.fromkeys(cli.CATEGORIES, 0), "codex_verified": 1}
-        with patch.object(cli, "_restore", return_value=counts):
-            self.assertEqual(self.apply("on"), 3)
-        self.assertEqual(self.archive()["snapshot"], before["snapshot"])
-        self.assertEqual(self.list_rows()["workspaces"][0]["target"], "on")
-
-        def restore(snapshot, args):
-            self.assertEqual(switch._native_ids(snapshot), [14])
-            self.assertTrue(args.workspace_switch)
-            self.assertEqual(args.switch_token, before["token"])
-            self.shell["windows"].append(native(24))
-            verified = PhaseEvidence(EvidenceState.VERIFIED)
-            evidence = ProviderItemResult("nemo", "folder", verified, verified, verified, native_window_id=24)
-            return {**counts, "file-manager": ProviderCount(1, [evidence])}
-
-        observed = recipe((24, 0))
-        with patch.object(cli, "_restore", side_effect=restore), \
-             patch.object(switch, "_snapshot", return_value=observed), patch.object(storage, "save") as save:
-            # Another window on the selected slot does not verify a restored
-            # provider's content, even with a successful provider report.
-            self.assertEqual(self.apply("on"), 3)
-            save.assert_not_called()
-            observed["file_manager"]["windows"][0]["locations"] = ["file:///example/14"]
-            self.shell["windows"].clear()
-            self.assertEqual(self.apply("on"), 0)
+        for outcome, note in ((CommandError("Folder: its window did not appear"), "Folder: its window did not appear"),
+                              ([{"codex_alert": "1 conversation did not start"}], "1 conversation did not start"),
+                              ([{}], "")):
+            with self.subTest(note), patch.object(cli, "_restore", side_effect=outcome) as restore, \
+                    patch.object(storage, "save") as save, patch.object(storage, "load", side_effect=FileNotFoundError):
+                switch._write(dict(before), "off")
+                self.err.seek(0)
+                self.err.truncate()
+                self.assertEqual(self.apply("on"), 0)
+                self.assertEqual(self.apply("on"), 0)
+            restore.assert_called_once()
+            self.assertEqual(switch._native_ids(restore.call_args.args[0]), [14])
+            self.assertTrue(restore.call_args.args[1].workspace_switch)
             self.assertNotIn("_native_id", save.call_args.args[0]["file_manager"]["windows"][0])
-        self.assertEqual(self.archive()["phase"], "on")
+            self.assertEqual((self.archive()["phase"], self.archive()["snapshot"]), ("on", before["snapshot"]))
+            self.assertEqual(self.err.getvalue(), f"wsctl: Alpha: {note}\n" if note else "")
+
+    def test_a_window_that_an_interrupted_off_left_open_is_not_opened_again(self):
+        self.shell = desktop_state(native(14), native(15))
+        self.close.side_effect = lambda window, **_: "still asking" if window["id"] == 15 else self.shell["windows"].pop(0) and None
+        with patch.object(switch, "_snapshot", side_effect=lambda _cli, _shell, _slot, windows:
+                          recipe(*[(wid, 0) for wid in windows])):
+            self.assertEqual(self.apply("off"), 3)
+        with patch.object(cli, "_restore", return_value={}) as restore, patch.object(storage, "save") as save, \
+                patch.object(storage, "load", side_effect=FileNotFoundError):
+            self.assertEqual(self.apply("on"), 0)
+        self.assertEqual(switch._native_ids(restore.call_args.args[0]), [14])
+        self.assertEqual(restore.call_args.args[1].excluded_windows, frozenset({15}))
+        self.assertEqual(len(save.call_args.args[0]["file_manager"]["windows"]), 2)
 
     def test_close_refuses_a_background_tab_change_after_archive(self):
         self.shell = desktop_state(native(14))
@@ -240,20 +210,6 @@ class WorkspaceSwitchTests(unittest.TestCase):
             self.assertEqual(self.apply("off"), 3)
         self.close.assert_not_called()
         self.assertEqual(self.archive()["snapshot"], original)
-
-    def test_same_recipe_on_wrong_display_or_surviving_original_is_not_a_second_match(self):
-        saved = recipe((14, 0))
-        observed = recipe((24, 0))
-        observed["file_manager"]["windows"][0]["locations"] = ["file:///example/14"]
-        shell = desktop_state({**native(24), "monitor": 1})
-        with self.assertRaisesRegex(desktop.CommandError, "saved physical placement"):
-            switch._verified_windows(saved, observed, shell, set(), {24})
-        shell["windows"][0]["monitor"] = 0
-        with self.assertRaisesRegex(desktop.CommandError, "saved physical placement"):
-            switch._verified_windows(saved, observed, shell, {24}, {24})
-        with self.assertRaisesRegex(desktop.CommandError, "saved physical placement"):
-            switch._verified_windows(saved, observed, shell, set(), {25})
-        self.assertEqual(switch._verified_windows(saved, observed, shell, set(), {24}), {24})
 
     def test_canonical_merge_keeps_other_windows_of_the_same_app(self):
         def social_recipe(index):
@@ -421,24 +377,6 @@ class WorkspaceSwitchTests(unittest.TestCase):
         self.assertEqual(current, key(editor_uris=["file:///example/a.md", "untitled:Untitled-1"],
                                       _text_editor_uris=["file:///example/a.md"]))
         self.assertNotEqual(current, key(_text_editor_uris=[]))
-
-    def test_on_verifies_a_window_restored_from_an_older_archive_with_a_current_companion(self):
-        from workspace_state import provider_results
-
-        def window(native_id, **fields):
-            base = {"_native_id": native_id, "placement": {"workspace_name": "Alpha", "workspace": 0},
-                    "editor_uris": ["file:///example/a.md"], "dirty_count": 0, "user_data_dir": "/example",
-                    "kind": "folder", "folders": [{"uri": "file:///example", "name": "example"}],
-                    "workspace_file": None, "profile": {"id": "default"}, "remote_name": None, **fields}
-            return {"terminals": [], "sessions": [], "vscode": {"windows": [base]}}
-
-        shell = {"windows": [{"id": 77, "workspace": 0}]}
-        live = window(77, _unsupported_editors=None, _text_editor_uris=["file:///example/a.md"],
-                      _switch_blockers=[{"kind": "terminal", "label": "zsh", "reason": "activity unverified"}])
-        with patch.object(desktop, "remap_workspace", side_effect=lambda placement, shell=None: placement), \
-             patch.object(desktop, "remap_monitor", side_effect=lambda placement, shell=None: placement), \
-             patch.object(provider_results, "placement_frame_matches", return_value=True):
-            self.assertEqual(switch._verified_windows(window(10, _unsupported_editors=0), live, shell, set(), {77}), {77})
 
     def test_forget_with_confirmation_deletes_an_archive_whatever_its_content(self):
         switch._directory().mkdir(mode=0o700, parents=True)

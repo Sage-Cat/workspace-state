@@ -74,13 +74,12 @@ class DashboardDispatchTest(unittest.TestCase):
                 self.assertEqual(results[0].item_id, f"{SESSION}:dashboard")
 
     def test_the_manual_command_exits_3_for_a_misplaced_dashboard_and_0_otherwise(self):
-        from workspace_state import placement_guard
         for message, expected in ((migration.Outcome("ok"), 0), (migration.Outcome("moved", "tab 0 in use"), 3)):
             with self.subTest(expected=expected), \
                     patch.object(migration, "restore", return_value=message), \
                     patch.object(cli, "_restore_terminal_layout"), patch.object(cli, "load", return_value=SNAPSHOT), \
                     patch.object(cli, "_startup_lock"), patch.object(cli, "_checkpoint_login"), \
-                    patch.object(cli, "_seen_directory"), patch.object(placement_guard, "record"), \
+                    patch.object(cli, "_seen_directory"), \
                     patch("workspace_state.workspace_switch.suppress", side_effect=lambda value: value), \
                     redirect_stdout(StringIO()), patch("sys.stderr", new_callable=StringIO) as stderr:
                 code = cli.cmd_restore(self.options(dry_run=False, from_history=None, no_place=False,

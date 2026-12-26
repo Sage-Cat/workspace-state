@@ -380,8 +380,8 @@ class AgentDeckRestoreTest(unittest.TestCase):
                 patch.object(restore, "_create_window") as create:
             self.assertEqual(restore._add_pending_windows("Example", session, session["windows"],
                                                           dry_run=False), [])
-            self.assertEqual(restore.dashboard_state(session, "Example"),
-                             (0, {pending.dashboard_item("Example", PANEL)}))
+            self.assertEqual(restore.dashboard_tabs(session, "Example"),
+                             ([], {pending.dashboard_item("Example", PANEL)}))
         create.assert_not_called()
 
     def test_dry_run_has_no_agent_deck_side_effects(self):

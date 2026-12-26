@@ -10,8 +10,6 @@ from .stage_state import PHASES, evidence_state, stage_state
 
 PROVIDER_STAGES = {"browsers", "social-apps", "file-manager", "vscode", "terminals"}
 CATEGORY_STAGES = PROVIDER_STAGES
-MAX_REQUESTS = 4
-MAX_BUDGET_SECONDS = 1.0
 
 
 def login_status_document(login: dict[str, Any] | None) -> dict[str, Any] | None:

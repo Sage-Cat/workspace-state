@@ -14,7 +14,7 @@ import io
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import cli, file_manager, login_status, operations, provider_progress, vscode
+from workspace_state import cli, file_manager, login_status, operations, vscode
 from workspace_state.provider_results import (
     EvidenceState, PhaseEvidence, ProviderCount, ProviderItemResult, ProviderRestoreError,
 )
@@ -151,99 +151,6 @@ class SettlingStartupTests(unittest.TestCase):
     def stage(self, identifier):
         data = json.loads(login_status.status_path().read_text())
         return next(item for item in data["stages"] if item["id"] == identifier)
-
-    def test_waiting_with_a_failed_session_settles_to_degraded_and_a_repeat_reconciles_it(self):
-        waiting = PhaseEvidence(EvidenceState.WAITING, "placement pending", True, "probe-token")
-        skipped = PhaseEvidence(EvidenceState.SKIPPED, "none")
-        results = [ProviderItemResult("alacritty", "work/2", verified("x").identity, verified("x").content, waiting),
-                   ProviderItemResult("tmux", "main", PhaseEvidence(EvidenceState.FAILED, "tmux session main is in use"),
-                                      skipped, skipped)]
-
-        def run(snapshot, category_args, startup=False):
-            if category_args.category == "terminals":
-                return {"terminals": ProviderCount(1, results), "codex_ready": 1, "codex_total": 1,
-                        "codex_verified": 1, "codex_deferred": 0}
-            return {category_args.category: 0, "virtual_machines_total": 0, "virtual_machines_message": "none",
-                    "virtual_machines_already_completed": False}
-
-        with patch.object(cli, "_restore", side_effect=run) as restore, redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.cmd_startup(self.args), 0)
-            self.assertEqual(self.stage("terminals")["state"], "waiting")
-            # While the compositor owns the request, a repeat queues no second one.
-            restore.reset_mock()
-            self.assertEqual(cli.cmd_startup(self.args), 0)
-            self.assertNotIn("terminals", {call.args[1].category for call in restore.call_args_list})
-            with patch.object(provider_progress, "_query_request",
-                              side_effect=lambda token, remaining: {"token": token, "status": "verified"}):
-                provider_progress.reconcile_pending()
-            self.assertEqual(self.stage("terminals")["state"], "degraded")
-            restore.reset_mock()
-            self.assertEqual(cli.cmd_startup(self.args), 0)
-            self.assertIn("terminals", {call.args[1].category for call in restore.call_args_list})
-        self.assertNotEqual(self.stage("codex")["state"], "failed")
-        self.assertNotEqual(json.loads(login_status.status_path().read_text())["overall_state"], "failed")
-
-    def test_waiting_stage_with_a_failed_item_keeps_the_failure_visible_to_the_finalizer(self):
-        from workspace_state import login_finalize
-        native = PhaseEvidence(EvidenceState.WAITING, "handoff", True, "native-handoff:probe")
-        skipped = PhaseEvidence(EvidenceState.SKIPPED, "none")
-        results = [ProviderItemResult("alacritty", "work/2", verified("x").identity, verified("x").content, native),
-                   ProviderItemResult("tmux", "main", PhaseEvidence(EvidenceState.FAILED, "tmux session main is in use"),
-                                      skipped, skipped)]
-
-        def run(snapshot, category_args, startup=False):
-            if category_args.category == "terminals":
-                return {"terminals": ProviderCount(1, results), "codex_ready": 1, "codex_total": 1,
-                        "codex_verified": 1, "codex_deferred": 0}
-            return {category_args.category: 0, "virtual_machines_total": 0, "virtual_machines_message": "none",
-                    "virtual_machines_already_completed": False}
-
-        with patch.object(cli, "_restore", side_effect=run), redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.cmd_startup(self.args), 0)
-        stage = self.stage("terminals")
-        self.assertEqual(stage["state"], "waiting")
-        self.assertIn("1 of 2 item(s) need attention", stage["message"])
-        self.assertIn("tmux session main is in use", stage["message"])
-        self.assertIn("waiting for placement of the rest", stage["message"])
-        self.assertEqual(login_finalize._attention_startup_stages(), ["terminals"])
-        # GNOME keeps deferring the handoff: the finalizer still reports the failure.
-        updates = []
-        with ExitStack() as stack:
-            for name in ("_check_operation", "finish", "set_overall", "fail_active", "_wait_pending_providers"):
-                stack.enter_context(patch.object(login_finalize, name))
-            stack.enter_context(patch.object(login_finalize, "update_stage",
-                                             side_effect=lambda *a, **k: updates.append(a)))
-            for name in ("finish_deferred_file_manager", "finish_deferred_vscode", "finish_deferred_codex",
-                         "_warm_cloud_metadata"):
-                stack.enter_context(patch.object(login_finalize, name, return_value=True))
-            stack.enter_context(patch.object(login_finalize, "_start_drives", return_value={}))
-            self.assertEqual(login_finalize._finalize(), 0)
-        self.assertEqual(updates[-1][:2], ("login-finalization", "ready"))
-        self.assertIn("items need attention: terminals", updates[-1][2])
-        self.assertNotIn("verified", updates[-1][2])
-        # Once the handoff settles the stage is degraded.
-        with patch.object(provider_progress, "_query_request",
-                          side_effect=lambda token, remaining: {"token": token, "status": "verified"}):
-            provider_progress.reconcile_pending()
-        self.assertEqual(self.stage("terminals")["state"], "degraded")
-
-    def test_clean_waiting_stage_is_not_an_attention_stage(self):
-        from workspace_state import login_finalize
-        native = PhaseEvidence(EvidenceState.WAITING, "handoff", True, "native-handoff:probe")
-        item = ProviderItemResult("alacritty", "work/2", verified("x").identity, verified("x").content, native)
-
-        def run(snapshot, category_args, startup=False):
-            if category_args.category == "terminals":
-                return {"terminals": ProviderCount(1, [item]), "codex_ready": 0, "codex_total": 0,
-                        "codex_verified": 1, "codex_deferred": 0}
-            return {category_args.category: 0, "virtual_machines_total": 0, "virtual_machines_message": "none",
-                    "virtual_machines_already_completed": False}
-
-        with patch.object(cli, "_restore", side_effect=run), redirect_stdout(io.StringIO()):
-            cli.cmd_startup(self.args)
-        self.assertEqual(self.stage("terminals")["state"], "waiting")
-        self.assertNotIn("need attention", self.stage("terminals")["message"])
-        self.assertEqual(login_finalize._attention_startup_stages(), [])
 
     def browsers(self, error):
         self.args.category = "browsers"

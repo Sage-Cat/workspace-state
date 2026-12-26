@@ -314,7 +314,6 @@ class DeferredCodexTests(unittest.TestCase):
             login_finalize._start_drives.return_value = {"drive-a": True}
             for name in ("set_overall", "finish", "update_stage", "append_diagnostic", "fail_active"):
                 stack.enter_context(patch.object(login_finalize, name))
-            stack.enter_context(patch.object(login_finalize, '_wait_pending_providers'))
             self.assertEqual(login_finalize._finalize(), 0)
         self.assertEqual([item[0] for item in order.mock_calls], [
             "_start_drives", "finish_deferred_file_manager", "finish_deferred_vscode",

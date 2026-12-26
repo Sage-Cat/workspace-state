@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-import copy
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from fake_desktop import FakeDesktopMixin, STUDY, placement as layout
 
-from workspace_state import lifecycle_kitty as kitty, lifecycle_session as session, storage, workspace_switch as switch
+from workspace_state import lifecycle_kitty as kitty
 from workspace_state.capture import _ProcessIdentity
 from workspace_state.util import CommandError
-from test_lifecycle_session import native, shell, FRAME, MONITOR
 
+MONITOR = {"index": 0, "connector": "HDMI-1", "identity": {"connector": "HDMI-1"},
+           "x": 0, "y": 0, "width": 1000, "height": 700, "primary": True}
+FRAME = {"x": 20, "y": 40, "width": 400, "height": 300}
 SCOPE = {"profile": "example", "group": "project/example"}
 KITTY = Path("/opt/example/kitty")
 DECK = Path("/opt/example/agent-deck")
@@ -23,11 +23,15 @@ PLACEMENT = {"workspace": 0, "workspace_name": "Alpha", "monitor": 0,
 
 
 def window(wid=1, *, pid=100, space=0):
-    return {**native(wid, space, pid=pid, app="kitty"), "client_type": "wayland"}
+    return {"id": wid, "pid": pid, "workspace": space, "sticky": False, "close_blocker": None, "monitor": 0,
+            "state": "normal", "title": "kitty", "app_id": "kitty", "wm_class": "kitty", "geometry": FRAME,
+            "monitor_identity": MONITOR["identity"], "client_type": "wayland"}
 
 
 def desktop(*windows):
-    return {**shell(*windows), "other_windows": []}
+    return {"available": True, "enable_epoch": "current", "monitors": [MONITOR], "windows": list(windows),
+            "workspaces": [{"index": index, "name": name} for index, name in enumerate(("Alpha", "Beta"))],
+            "other_windows": []}
 
 
 def dashboard_record(*items):
@@ -85,13 +89,11 @@ class CaptureTests(unittest.TestCase):
         state = desktop(terminal)
         record, errors = kitty.capture(state, {2: terminal}, proc_root=self.proc)
         self.assertEqual((record["windows"], errors), ([], {}))
-        self.assertEqual(kitty.ordinary_terminals(state, {2: terminal}, proc_root=self.proc), frozenset({2}))
         self.children[201] = [202]  # The shell runs a program, perhaps a dashboard through tmux.
         self.identities[202] = _ProcessIdentity(201, 202, 202, 201, 3, 202, "/dev/pts/3")
         self.images[202] = Path("/usr/bin/tmux")
         record, errors = kitty.capture(state, {2: terminal}, proc_root=self.proc)
         self.assertEqual((record["windows"], list(errors)), ([], [2]))
-        self.assertEqual(kitty.ordinary_terminals(state, {2: terminal}, proc_root=self.proc), frozenset())
 
     def test_shared_pid_or_unknown_pane_is_not_captured(self):
         first, second = window(), window(2, pid=100, space=1)
@@ -181,31 +183,6 @@ class CaptureTests(unittest.TestCase):
                                  {**self.children, 100: [101, 103]}]
         kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
 
-    def test_managed_no_confirmation_close_requires_dedicated_service_and_safe_tree(self):
-        first = window()
-        pid = first["pid"]
-        process = self.proc / str(pid)
-        process.mkdir()
-        (process / "cmdline").write_bytes(b"kitty\0-o\0confirm_os_window_close=0\0")
-        ordinary = kitty.graphical_stop.Process(pid, 1, 42, (1, 2), os.getuid(), "/user/app-ordinary.scope")
-        dedicated = kitty.graphical_stop.Process(pid, 1, 42, (1, 2), os.getuid(),
-                            f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/"
-                            "wsctl-app-kitty-dashboard-0123abcd.service")
-        token = b"3" * 32
-        with patch.object(kitty.graphical_stop, "process", return_value=ordinary) as identity, \
-                patch.object(kitty, "_launch_environment", return_value=None) as environment, \
-                patch.object(kitty, "workspace_launch_matches", return_value=True) as launch:
-            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
-            identity.return_value = dedicated
-            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
-            environment.return_value = [b"WSCTL_WORKSPACE_LAUNCH=" + token]
-            launch.return_value = False
-            self.assertFalse(kitty.managed_close(desktop(first), first, proc_root=self.proc))
-            launch.return_value = True
-            self.assertTrue(kitty.managed_close(desktop(first), first, proc_root=self.proc))
-            child = self.nested_window()
-            with self.assertRaisesRegex(CommandError, "independent native window"):
-                kitty.managed_close(desktop(first, child), first, proc_root=self.proc)
 
 class RecipeTests(unittest.TestCase):
     def test_scope_requires_exact_executable_and_open_profile(self):
@@ -301,62 +278,3 @@ class RowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(notes, ["Kitty gone did not open: Saved Agent Deck group is missing or ambiguous",
                                  "Kitty never did not open"])
         self.assertEqual(self.launch.call_count, 2)
-
-
-class LifecycleKittyTests(unittest.TestCase):
-    def setUp(self):
-        self.state = desktop(window())
-        self.enterContext(patch.object(session.desktop, "capture_shell", side_effect=lambda **_: copy.deepcopy(self.state)))
-        self.enterContext(patch.object(session.cli, "configured_apps", return_value=[]))
-        self.recipes = self.enterContext(patch.object(kitty, "capture", side_effect=self.capture))
-        self.close = self.enterContext(patch.object(session.desktop, "close_window"))
-        self.before = Mock()
-        self.receipts = {}
-
-    def capture(self, shell, windows):
-        return dashboard_record(*(item(wid) for wid in windows)), {}
-
-    def record(self, key, receipt):
-        self.receipts[key] = receipt
-
-    def test_archived_dashboard_requires_manual_close_and_retry_verifies_absence(self):
-        entry = session.prepare_park("Alpha", "token")
-        storage.validate(entry["snapshot"])
-        self.assertEqual(switch._native_ids(entry["snapshot"]), [1])
-        with self.assertRaisesRegex(CommandError, "manually"):
-            session.close_workspace(entry, before_effect=self.before, record=self.record)
-        self.close.assert_not_called()
-        self.assertEqual(self.receipts["window-1"]["state"], "failed")
-        self.state["windows"] = []
-        session.close_workspace(entry, before_effect=self.before, record=self.record)
-        self.assertEqual(self.receipts["window-1"]["state"], "verified")
-        self.assertEqual(switch._native_ids(entry["snapshot"]), [1])
-        self.close.assert_not_called()
-
-    def test_manual_dashboard_preflight_precedes_other_provider_close(self):
-        from test_lifecycle_session import recipe
-        snapshot = recipe((2, 0, "file:///example"))
-        snapshot["kitty_dashboards"] = dashboard_record(item())
-        kitty_window, nemo_window = window(), native(2)
-        live = desktop(kitty_window, nemo_window)
-        originals = {str(w["id"]): {"pid": w["pid"], "workspace": w["workspace"]} for w in live["windows"]}
-        entry = {"name": "Alpha", "token": "token", "epoch": "current", "originals": originals,
-                 "snapshot": snapshot, "close_safe_apps": []}
-        with patch.object(session, "_remaining", return_value=(live, live["workspaces"][0],
-                          {1: kitty_window, 2: nemo_window})), patch.object(session, "_capture_scoped") as capture:
-            with self.assertRaisesRegex(CommandError, "manually"):
-                session.close_workspace(entry, before_effect=self.before, record=self.record)
-        self.close.assert_not_called()
-        capture.assert_not_called()
-
-    def test_managed_dashboard_closes_natively_after_rechecking_guard(self):
-        entry = session.prepare_park("Alpha", "token")
-        self.close.side_effect = lambda *args, **kwargs: self.state.update(windows=[])
-        with patch.object(kitty, "managed_close", return_value=True) as owned, \
-                patch.object(session.lifecycle_force, "prepare_scope", side_effect=CommandError("protected Kitty")), \
-                patch.object(session.lifecycle_force, "force_close") as force:
-            session.close_workspace(entry, before_effect=self.before, record=self.record)
-        self.assertGreaterEqual(owned.call_count, 3)
-        self.close.assert_called_once()
-        force.assert_not_called()
-        self.assertEqual(self.receipts["window-1"]["state"], "verified")

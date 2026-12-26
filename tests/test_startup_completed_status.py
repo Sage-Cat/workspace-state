@@ -12,7 +12,6 @@ import unittest
 from unittest.mock import patch
 
 from workspace_state import cli, file_manager, login_finalize, login_status, operations, vscode
-from workspace_state.provider_results import EvidenceState, PhaseEvidence, ProviderItemResult
 
 
 class RepeatedStartupStatusTests(unittest.TestCase):
@@ -44,14 +43,6 @@ class RepeatedStartupStatusTests(unittest.TestCase):
                 category=category, dry_run=False, force=False, owns_tmux_restore=True, no_place=True,
                 wait=0, workspace=None, session=None, select=False))
 
-    def waiting(self, category, request="native-handoff:token"):
-        waiting = {"state": "waiting", "detail": "", "retryable": True, "request_id": request}
-        verified = {"state": "verified", "detail": ""}
-        login_status.update_stage(category, "waiting", "Waiting for placement", current=0, total=1)
-        login_status.publish_provider_results(category, [ProviderItemResult(
-            category, "1", PhaseEvidence(EvidenceState.VERIFIED), PhaseEvidence(EvidenceState.VERIFIED),
-            PhaseEvidence(EvidenceState.WAITING, "handoff", True, request))])
-
     def test_a_repeated_startup_restores_each_category_again(self):
         for category in cli.CATEGORIES:
             for state in ("ready", "skipped", "degraded", "failed"):
@@ -61,19 +52,6 @@ class RepeatedStartupStatusTests(unittest.TestCase):
                     self.assertEqual(self.startup(category), 0)
                     self.restore.assert_called_once()
                     self.assertEqual(self.restore.call_args.args[1].category, category)
-
-    def test_a_category_with_a_pending_placement_is_left_alone(self):
-        self.waiting("vscode")
-        before = self.stage("vscode")
-        self.assertEqual(self.startup("vscode"), 0)
-        self.assertEqual(self.stage("vscode"), before)
-        self.restore.assert_not_called()
-
-    def test_only_the_pending_category_is_skipped(self):
-        self.waiting("vscode")
-        self.assertEqual(self.startup(), 0)
-        self.assertEqual({call.args[1].category for call in self.restore.call_args_list},
-                         set(cli.CATEGORIES) - {"vscode"})
 
     def categories(self):
         return {call.args[1].category for call in self.restore.call_args_list}

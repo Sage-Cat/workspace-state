@@ -111,32 +111,6 @@ def same_restored_url(saved, found):
     return before is not None and after is not None and before[0] == after[0] and after[1] <= before[1]
 
 
-def same_restored_window(saved, found):
-    """A window shows the saved tabs and groups, apart from addresses its pages rewrote."""
-    value = deepcopy(found)
-    for tab, original in zip(value["tabs"], saved["tabs"]):
-        if same_restored_url(original["url"], tab["url"]):
-            tab["url"] = original["url"]
-    return window_signature(value) == window_signature(saved)
-
-
-def profiles_by_name(state):
-    if not isinstance(state, dict) or state.get("available") is not True or state.get("errors"):
-        reject("browser capture was incomplete")
-    profiles = state.get("profiles")
-    if not isinstance(profiles, list) or not profiles:
-        reject("missing profile evidence")
-    result = {}
-    for profile in profiles:
-        name = profile.get("profile") if isinstance(profile, dict) else None
-        if not isinstance(name, str) or not name or name in result:
-            reject("ambiguous profile identity")
-        if not isinstance(profile.get("windows"), list) or not profile["windows"]:
-            reject("empty profile evidence")
-        result[name] = profile
-    return result
-
-
 def browser_state(snapshot):
     return snapshot.get("browsers", {}).get("google_chrome", snapshot.get("chrome", {}))
 

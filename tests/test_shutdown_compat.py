@@ -296,7 +296,7 @@ class TmuxScopePolicyTests(unittest.TestCase):
         self.assertEqual(binding["target"], "{config}/systemd/user/" + TMUX_DROP_IN)
         self.assertIn("system-integration/user/**/*.conf", component["files"])
         chrome = next(item for item in component["probes"] if item["name"] == "chrome")
-        self.assertIn("unclaimed_original_guard", chrome["capabilities"])
+        self.assertIn("restore_window", chrome["capabilities"])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             locations = release.Locations(*(root / name for name in ("home", "data", "config", "state", "prefix", "runtime")))
@@ -333,10 +333,10 @@ class TmuxScopePolicyTests(unittest.TestCase):
                 self.assertEqual(target.read_text(), first_policy)
                 self.assertEqual((locations.prefix / "bin/wsctl").read_text(), "first code\n")
                 info = release.doctor(root / "unused.toml", checkout.parent, locations, runtime_reader=lambda _: {
-                    "capabilities": [value for value in chrome["capabilities"] if value != "unclaimed_original_guard"],
+                    "capabilities": [value for value in chrome["capabilities"] if value != "restore_window"],
                 })
                 probe = next(item for item in info["components"] if item["component"] == "workspace-state/chrome")
-                self.assertEqual(probe["missing_capabilities"], ["unclaimed_original_guard"])
+                self.assertEqual(probe["missing_capabilities"], ["restore_window"])
 
 
 if __name__ == "__main__":

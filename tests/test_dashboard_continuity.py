@@ -193,7 +193,7 @@ class DashboardStatusTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         with patch.object(restore, "_tmux_state", return_value={}), patch.object(
                 restore, "_dashboard_scopes", return_value=[dict(SCOPE)]):
-            self.assertEqual(restore.dashboard_state(session, "Example")[0], 1)
+            self.assertEqual(len(restore.dashboard_tabs(session, "Example")[0]), 1)
 
     def run_layout(self, missing, *, gone=False, seen=None):
         session = {"name": "Example", "launch_terminal": False,

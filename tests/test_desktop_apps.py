@@ -1,4 +1,3 @@
-import copy
 import io
 import os
 from pathlib import Path
@@ -78,49 +77,6 @@ class DesktopAppTests(unittest.TestCase):
         (process / "exe").symlink_to(executable)
         self.assertEqual(social.running_apps(proc), {"notes"})
 
-    def test_custom_app_uses_installed_launcher_then_reuses_verified_window(self):
-        self.configure()
-        launcher = self.root / "data/applications/org.example.Notes.desktop"
-        launcher.parent.mkdir(parents=True)
-        launcher.write_text("[Desktop Entry]\nName=Notes\n")
-        saved = records()
-        saved["notes"] = {"running": True, "mode": "windowed", "windows": [placement()]}
-        window = dict(placement(), id=4, app_ids=["notes-window"])
-        shell = {"available": True, "active_workspace": 1,
-                 "workspaces": [{"index": 1, "name": "Work"}],
-                 "monitors": [{"index": 0}], "windows": []}
-        clock = [0.0]
-        with patch.object(social, "capture_shell", return_value=shell), \
-             patch("workspace_state.desktop.remap_workspace", side_effect=lambda value, **kwargs: value), \
-             patch("workspace_state.desktop.remap_monitor", side_effect=lambda value, **_kwargs: value), \
-             patch.object(social, "expect_window", return_value="launch-token") as expect, \
-             patch.object(social, "cancel_expected_window") as cancel, \
-             patch.object(social, "move_window_result") as move, \
-             patch.object(social.time, "monotonic", side_effect=lambda: clock[0]), \
-             patch.object(social.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
-             patch.object(social, "launch_graphical_service", side_effect=lambda *_args: shell["windows"].append(window)) as launch:
-            result = social.restore_social_apps(saved)
-            self.assertEqual(result, 1)
-            launch.assert_called_once_with(["/usr/bin/gtk-launch", "org.example.Notes"], "social-notes")
-            expect.assert_called_once_with("org.example.notes", placement())
-            cancel.assert_called_once_with("launch-token")
-            self.assertEqual(social.restore_social_apps(saved), 1)
-            self.assertEqual(launch.call_count, 1)
-            move.assert_not_called()
-
-    def test_legacy_recipe_stays_valid_and_new_app_without_saved_state_never_launches(self):
-        self.configure()
-        saved = records()
-        before = copy.deepcopy(saved)
-        storage.validate({"sessions": [], "social_apps": saved})
-        progress = []
-        with patch.object(social, "launch_graphical_service") as launch:
-            self.assertEqual(social.restore_social_apps(saved, reporter=lambda *args: progress.append(args)), 0)
-        launch.assert_not_called()
-        self.assertEqual(saved, before)
-        self.assertTrue(any("Notes: no saved state; not launching" in item[1] for item in progress))
-        self.assertEqual(progress[-1][2:], (6, 6))
-
     def test_validation_does_not_depend_on_local_configuration(self):
         saved = records()
         saved["notes"] = {"running": True, "mode": "windowed", "windows": [placement()]}
@@ -129,31 +85,6 @@ class DesktopAppTests(unittest.TestCase):
         saved["../command"] = saved.pop("notes")
         with self.assertRaisesRegex(ValueError, "valid extra app identifiers"):
             social.validate_social_apps(saved)
-
-    def test_unconfigured_saved_app_fails_without_blocking_configured_app(self):
-        self.configure()
-        saved = records()
-        saved["notes"] = {"running": True, "mode": "windowed", "windows": [placement()]}
-        saved["calendar"] = {"running": True, "mode": "windowed", "windows": [placement()]}
-        progress = []
-        with patch.object(social, "capture_shell", return_value={"available": True, "windows": []}), \
-             patch.object(social, "_target", side_effect=lambda value, **kwargs: value), \
-             patch.object(social, "desktop_id", side_effect=lambda app: app.desktop_ids[0]) as desktop, \
-             patch.object(social, "expect_window", return_value=None), \
-             patch.object(social, "_restore_window", return_value=4) as restore, \
-             patch.object(social, "launch_graphical_service") as launch:
-            with self.assertRaisesRegex(social.ProviderRestoreError, "calendar: saved desktop app is not configured") as error:
-                social.restore_social_apps(saved, reporter=lambda *args: progress.append(args))
-        launch.assert_called_once_with(["/usr/bin/gtk-launch", "org.example.Notes"], "social-notes")
-        self.assertEqual(desktop.call_args.args[0].id, "notes")
-        self.assertEqual(restore.call_args.args[0].id, "notes")
-        evidence = {item.item_id: item for item in error.exception.results}
-        self.assertEqual(evidence["calendar"].identity.state, social.EvidenceState.FAILED)
-        self.assertEqual(evidence["notes:1"].identity.state, social.EvidenceState.VERIFIED)
-        self.assertEqual(evidence["notes:1"].placement.state, social.EvidenceState.VERIFIED)
-        self.assertEqual(progress[-1][0], "failed")
-        self.assertEqual(progress[-1][2:], (7, 7))
-        self.assertEqual([item[2] for item in progress], sorted(item[2] for item in progress))
 
     def test_invalid_or_overlapping_configuration_fails_clearly(self):
         cases = {

@@ -355,13 +355,11 @@ class LaunchReceiptTests(unittest.TestCase):
         self.addCleanup(child.kill)
         return child.pid
 
-    def test_only_a_readable_process_without_any_receipt_is_unmarked(self):
+    def test_only_the_process_that_shows_the_receipt_was_launched_here(self):
         token = "0123456789abcdef0123456789abcdef"
         plain = self.spawn()
         marked = self.spawn(**{util.WORKSPACE_LAUNCH_ENV: token})
-        self.assertTrue(util.workspace_launch_unmarked(plain))
-        self.assertFalse(util.workspace_launch_unmarked(marked))
         self.assertTrue(util.workspace_launch_matches(marked, token))
         self.assertFalse(util.workspace_launch_matches(plain, token))
         for pid in (1, 0, -1, None, "123"):
-            self.assertFalse(util.workspace_launch_unmarked(pid))
+            self.assertFalse(util.workspace_launch_matches(pid, token))

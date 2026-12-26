@@ -139,8 +139,7 @@ def coordinator_lock(path: Path) -> Iterator[None]:
 
 
 TRANSITIONS = {
-    "running": {"completed", "failed", "cancelling"},
-    "cancelling": {"cancelled"},
+    "running": {"completed", "failed", "cancelled"},
     "cancelled": set(), "completed": set(), "failed": set(),
 }
 

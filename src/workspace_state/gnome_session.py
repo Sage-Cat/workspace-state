@@ -884,7 +884,7 @@ class GnomeSessionClient:
             try:
                 document = json.loads(status_path().read_text())
                 stopping = (context.matches(document) and
-                            document.get("operation_state") in {"running", "cancelling"} and
+                            document.get("operation_state") == "running" and
                             abort_requested(context))
             except (OSError, ValueError):
                 stopping = False

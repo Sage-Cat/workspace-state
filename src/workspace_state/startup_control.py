@@ -54,44 +54,26 @@ def check_abort(context: operations.OperationContext) -> None:
         raise StartupAborted("Startup restoration was stopped by the user; restored applications are preserved")
 
 
-def require_startup_authority(owner: operations.OperationContext) -> None:
-    """Re-check mutation authority, including suspension, after every blocking reply."""
-    import json
-    from . import login_status
-    owner.check()
-    document = json.loads(login_status.status_path().read_text())
-    if (owner.mode != "startup" or operations.current() != owner or not owner.matches(document)
-            or document.get("operation_state") != "running"):
-        raise operations.StartupAborted("The startup operation no longer owns this restore")
-
-
-def _publish(context, state, message):
-    from . import login_status
-    def update(document):
-        if document.get("operation_state") not in {"running", "cancelling", "cancelled"}:
-            raise ValueError("startup is already terminal")
-        operations.transition(document, state)
-        document["cancelled"] = state == "cancelled"
-        document["overall_message"] = message
-        if state == "cancelled":
-            for stage in document.get("stages", []):
-                if stage.get("state") not in login_status.TERMINAL_STATES:
-                    stage.update(state="degraded", message="Stopped by user; partial restored state preserved")
-                    login_status._record_stage_event(stage, "degraded", stage["message"])
-    return login_status._locked_update(update, context=context, mode="startup", allow_expired=True,
-                                       startup_control=True, event=message)
-
-
 def cancel(context: operations.OperationContext) -> bool:
     from . import login_status
     if not abort_requested(context):
         return False
     document = json.loads(login_status.status_path().read_text())
-    if not context.matches(document) or document.get("operation_state") not in {"running", "cancelling", "cancelled"}:
+    if not context.matches(document) or document.get("operation_state") not in {"running", "cancelled"}:
         return False
     if document.get("operation_state") == "cancelled":
         return True
-    return _publish(context, "cancelled", "Startup restoration stopped; restored applications and saved snapshot are preserved")
+    message = "Startup restoration stopped; restored applications and saved snapshot are preserved"
+
+    def stop(document):
+        operations.transition(document, "cancelled")
+        document.update(cancelled=True, overall_message=message)
+        for stage in document.get("stages", []):
+            if stage.get("state") not in login_status.TERMINAL_STATES:
+                stage.update(state="degraded", message="Stopped by user; partial restored state preserved")
+                login_status._record_stage_event(stage, "degraded", stage["message"])
+    return login_status._locked_update(stop, context=context, mode="startup", allow_expired=True,
+                                       startup_control=True, event=message)
 
 
 def main():

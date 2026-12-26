@@ -3,14 +3,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import hashlib
-import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from workspace_state import cli, native_status_evidence, operations, provider_progress
+from workspace_state import cli, native_status_evidence, operations
 from login_stage import write_status
 
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -107,21 +106,6 @@ class LoginKeyTests(unittest.TestCase):
         self.assertNotEqual(native_status_evidence._scope(), scope)
         self.login(FIRST, session_id="e" * 16)
         self.assertEqual(native_status_evidence._scope(), scope)
-
-    def test_receipt_updates_use_the_login_key_directory_and_the_session_id_context(self):
-        self.login(FIRST)
-        context = self.context()
-        directory = cli._startup_directory()
-        receipt = directory / "browser-reconciliation.json"
-        receipt.write_text(json.dumps({"operation_context": context.to_dict(), "state": "waiting-reuse-only"}))
-        document = {"stages": [{"id": "browsers", "state": "ready", "message": "Restored", "current": 2}]}
-        provider_progress._update_browser_receipt(document, context)
-        self.assertEqual(json.loads(receipt.read_text())["state"], "verified-reuse-only")
-        # A context of another session id never reaches this login's receipt.
-        receipt.write_text(json.dumps({"operation_context": context.to_dict(), "state": "waiting-reuse-only"}))
-        provider_progress._update_browser_receipt(
-            {"stages": [{"id": "browsers", "state": "failed", "message": "x"}]}, self.context("f" * 16))
-        self.assertEqual(json.loads(receipt.read_text())["state"], "waiting-reuse-only")
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ class LifecycleMixin(FakeDesktopMixin):
                 (lifecycle_runtime, "set_weights", lambda *arguments: self.weights.append(arguments))):
             self.enterContext(patch.object(target, name, side_effect=effect))
         self.enterContext(patch.object(desktop, "announced", self.announce))
-        self.enterContext(patch.object(browser, "rows", return_value=[], create=True))
+        self.enterContext(patch.object(browser, "rows", return_value=[]))
         self.enterContext(patch.object(steps, "CLOSE_SECONDS", .03))
         self.enterContext(patch.object(steps, "READ_SECONDS", 1))
         self.enterContext(patch.object(lifecycle, "MONITOR_STABLE_SECONDS", .002))

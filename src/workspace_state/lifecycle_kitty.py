@@ -10,7 +10,6 @@ import copy
 import grp
 import os
 import pwd
-import re
 import shutil
 import time
 import tomllib
@@ -19,11 +18,11 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 
-from . import agent_deck, graphical_stop
+from . import agent_deck
 from .capture import _children_map, _pane_process_chain, _process_identity, _same_foreground_terminal
 from .file_manager import PLACEMENT_KEYS
 from .steps import Desktop, Row
-from .util import (CommandError, WORKSPACE_LAUNCH_ENV, _launch_environment, environment_path,
+from .util import (CommandError, environment_path,
                    launch_graphical_service, workspace_launch_matches)
 
 # Dashboards start short-lived helper processes; a refusal must outlast them.
@@ -237,38 +236,6 @@ def _require_safe_close(shell: dict, window: dict, proc_root: Path) -> None:
         raise CommandError("Kitty process ownership changed before close")
 
 
-def managed_close(shell: dict, window: dict, *, proc_root: Path = Path("/proc")) -> bool:
-    """Authorize the special no-confirm launch, not an ordinary user's Kitty."""
-    if not matches(window):
-        return False
-    pid = window.get("pid")
-    if type(pid) is not int or pid <= 0:
-        return False
-    identity = graphical_stop.process(pid, proc_root)
-    uid = os.getuid()
-    if (identity is None or identity.uid != os.getuid()
-            or not re.fullmatch(rf"/user\.slice/user-{uid}\.slice/user@{uid}\.service/app\.slice/"
-                                r"wsctl-app-kitty-dashboard-[0-9a-f]{8}\.service", identity.group)):
-        return False
-    try:
-        argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
-    if b"confirm_os_window_close=0" not in argv:
-        return False
-    environment = _launch_environment(pid)
-    prefix = f"{WORKSPACE_LAUNCH_ENV}=".encode()
-    tokens = [value[len(prefix):] for value in (environment or []) if value.startswith(prefix)]
-    if (len(tokens) != 1 or not re.fullmatch(rb"[0-9a-f]{32}", tokens[0])
-            or not workspace_launch_matches(pid, tokens[0].decode("ascii"))):
-        return False
-    require_safe_close(shell, window, proc_root=proc_root)
-    if (graphical_stop.process(pid, proc_root) != identity
-            or not workspace_launch_matches(pid, tokens[0].decode("ascii"))):
-        raise CommandError("Managed Kitty process changed before close")
-    return True
-
-
 def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
     """Capture only dashboard recipes; isolate ambiguity from another workspace."""
     for attempt in range(ATTEMPTS):
@@ -303,19 +270,6 @@ def _idle_terminal(shell: dict, window: dict, kitty: Path, children: dict[int, l
         elif not (identity.tty_number == 0 and _same_image(child, kitty.with_name("kitten"), proc_root)):
             return False  # Kitty's own helpers have no terminal.
     return shells > 0
-
-
-def ordinary_terminals(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> frozenset[int]:
-    """Kitty windows that are ordinary idle terminals: never saved, restored or closed."""
-    targets = [window for window in windows.values() if matches(window)]
-    if not targets:
-        return frozenset()
-    try:
-        kitty = _binaries(_configuration())[0]
-        children = _children_map(proc_root)
-    except (OSError, RuntimeError, ValueError):
-        return frozenset()  # They stay unidentified, as before.
-    return frozenset(window["id"] for window in targets if _idle_terminal(shell, window, kitty, children, proc_root))
 
 
 def _capture_once(shell: dict, windows: dict[int, dict], proc_root: Path) -> tuple[dict, dict[int, str]]:

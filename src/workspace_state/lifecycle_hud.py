@@ -125,9 +125,8 @@ class LoginReport(Report):
                 login_status._record_stage_event(row, row["state"], row["message"])
         if self.state != "running" and self._document["operation_state"] == "running":
             cancelled = startup_control.abort_requested(self.context)
-            for step in ("cancelling", "cancelled") if cancelled else (
-                    "failed" if self.state == "failed" else "completed",):
-                operations.transition(self._document, step)
+            operations.transition(self._document, "cancelled" if cancelled else
+                                  "failed" if self.state == "failed" else "completed")
             self._document["cancelled"] = cancelled
         try:
             atomic_json(login_status.status_path(), {

@@ -241,11 +241,6 @@ def dashboard_tabs(session: dict[str, Any], actual_name: str) -> tuple[list[str]
     return missing, seen
 
 
-def dashboard_state(session: dict[str, Any], actual_name: str) -> tuple[int, set[str]]:
-    missing, seen = dashboard_tabs(session, actual_name)
-    return len(missing), seen
-
-
 def _same_tmux_session(
     session: dict[str, Any],
     state: dict[int, dict[str, Any]],

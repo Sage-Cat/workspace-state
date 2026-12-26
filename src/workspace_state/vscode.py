@@ -420,22 +420,6 @@ def _states(deadline: float, *, busy: list[CompanionBusy] | None = None, toleran
     return results
 
 
-def companions_ready(timeout: float) -> bool:
-    """Whether every open VS Code companion answers before the timeout."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            _states(deadline)
-            return True
-        except CompanionBusy:
-            pass
-        except CommandError:
-            return False
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(min(.5, max(0, deadline - time.monotonic())))
-
-
 BLOCKER_KINDS = {"unsaved", "untitled", "terminal"}
 
 

@@ -150,7 +150,6 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual((len(windows), notes), (2, []))
         command, = self.launches
         self.assertEqual(command[-2], "--new-window")
-        self.assertTrue(browser.is_bootstrap_url(command[-1]))
         tokens = [item["token"] for item in self.companion.sent("restore_window")]
         self.assertEqual(sum(command[-1] == browser.bootstrap_url(token) for token in tokens), 1)
 

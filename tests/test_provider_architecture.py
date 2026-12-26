@@ -1,13 +1,10 @@
-import copy
 import socket
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import browser, native_host, restore, social_apps, vscode
-from workspace_state.util import CommandError
-from test_vscode import project, record, PLACEMENT
+from workspace_state import browser, native_host, restore
 
 
 class ProviderArchitectureTests(unittest.TestCase):
@@ -66,78 +63,20 @@ class ProviderArchitectureTests(unittest.TestCase):
                         browser._attach_desktop_placements(profiles, shell, ['One'])
                 self.assertNotIn('workspace_index', saved)
 
-    def test_selected_vscode_bootstrap_profile_is_validated_before_launch(self):
-        items = [project(), project(kind='empty', profile_id='gone', profile_name='Gone')]
-        def verify(item):
-            if item['profile']['id'] == 'gone':
-                raise CommandError('profile missing')
-        with patch.object(vscode, '_wait_for_live_windows', return_value=[]), patch.object(vscode, '_verify_profile', side_effect=verify), patch.object(vscode, '_check_resource'), patch.object(vscode, 'launch_graphical_service') as launch:
-            with self.assertRaises(CommandError):
-                vscode.restore_vscode(record(*items), no_place=True, timeout=.1)
-        launch.assert_not_called()
-
-    def test_missing_dirty_editor_recovery_is_not_verified(self):
-        saved = project(dirty_count=1)
-        saved['editor_uris'] = ['untitled:Missing']
-        current = project()
-        live = {**current, 'instance': 'one', 'endpoint': Path('/tmp/one.sock'), 'shell': {'id': 1, **PLACEMENT}}
-        with patch.object(vscode, '_wait_for_live_windows', return_value=[live]), patch.object(vscode, '_request', side_effect=lambda _, method, **kw: {'ready': True} if method == 'probe' else current):
-            with self.assertRaisesRegex(CommandError, 'recovery|editor'):
-                vscode.restore_vscode(record(saved), no_place=True)
-
-    def test_social_maximized_geometry_uses_compositor_state(self):
-        target = dict(PLACEMENT, state='maximized')
-        window = dict(target, id=1, app_ids=['slack'], geometry={**target['geometry'], 'height': 900})
-        clock = [0.0]
-        with patch.object(social_apps, 'capture_shell', return_value={'available': True, 'windows': [window]}), patch.object(social_apps.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(social_apps.time, 'sleep', side_effect=lambda delta: clock.__setitem__(0, clock[0] + delta)), patch.object(social_apps, '_place_social_window') as move:
-            result = social_apps._restore_window(social_apps.APP_BY_ID['slack'], target, claimed=set(), deadline=.5, no_place=False, settle_seconds=0, notify=lambda _: None)
-        self.assertEqual(result, 1)
-        move.assert_not_called()
-
     def test_inactive_popup_capture_never_focuses_or_mutates_tabs(self):
         with patch.object(browser, 'request_browser', return_value=[{'id': 12, 'focused': False}]) as request:
             with self.assertRaisesRegex(browser.BrowserUnavailable, 'Inactive Chrome popup'):
                 browser._identify_native_window(profile='Default', chrome_window_id=12,
-                                                app_id='google-chrome', window_type='popup', preserve_focus=True)
+                                                app_id='google-chrome', window_type='popup')
         self.assertEqual([call.args[0] for call in request.call_args_list], ['list_windows'])
 
-    def test_shared_evidence_pending_is_not_success_and_serializes(self):
-        from workspace_state.provider_results import EvidenceState as S, PhaseEvidence as E, ProviderItemResult, ProviderCount, placement_accepted
-        result = ProviderItemResult('vscode', '1', E(S.VERIFIED), E(S.VERIFIED), E(S.WAITING, 'deferred', True))
+    def test_shared_evidence_of_a_failure_is_not_success_and_serializes(self):
+        from workspace_state.provider_results import EvidenceState as S, PhaseEvidence as E, ProviderItemResult, ProviderCount
+        result = ProviderItemResult('vscode', '1', E(S.VERIFIED), E(S.VERIFIED), E(S.FAILED, 'no display'))
         self.assertFalse(result.success)
-        self.assertTrue(result.retryable)
-        self.assertEqual(result.to_dict()['placement'], {'state': 'waiting', 'detail': 'deferred', 'retryable': True})
+        self.assertEqual(result.to_dict()['placement'], {'state': 'failed', 'detail': 'no display'})
         self.assertEqual(ProviderCount(0, [result]), 0)
         self.assertEqual(ProviderCount(0, [result]).results, (result,))
-        self.assertTrue(placement_accepted({'status': 'deferred', 'placed': False}))
-
-    def test_shared_placement_observes_state_and_normal_geometry(self):
-        from workspace_state.provider_results import placement_matches
-        target = dict(PLACEMENT, state='fullscreen')
-        window = dict(target, geometry={'x': -100, 'width': 999, 'height': 999})
-        self.assertTrue(placement_matches(window, target))
-        self.assertFalse(placement_matches(dict(window, monitor=99), target))
-        self.assertFalse(placement_matches(dict(window, state='normal'), target))
-        self.assertFalse(placement_matches(dict(window, state='normal'), dict(target, state='normal')))
-
-    def test_social_failure_does_not_skip_later_saved_occurrences(self):
-        from test_social_apps import records, visible, placement
-        from workspace_state.provider_results import ProviderRestoreError
-        saved = records()
-        saved['slack'] = {'running': True, 'mode': 'windowed', 'windows': [placement(), placement()]}
-        observed = {'available': True, 'windows': [visible(window_id=1), visible(window_id=2)]}
-        def item(*args, **kwargs):
-            if not kwargs['claimed']:
-                kwargs['on_selected'](1)
-                raise CommandError('first failed')
-            self.assertEqual(kwargs['claimed'], {1})
-            return 2
-        with patch.object(social_apps, 'capture_shell', return_value=observed), patch.object(social_apps, '_restore_window', side_effect=item) as attempt:
-            with self.assertRaises(ProviderRestoreError) as caught:
-                social_apps.restore_social_apps(saved, no_place=True)
-        self.assertEqual(attempt.call_count, 2)
-        self.assertEqual(len(caught.exception.results), 2)
-        self.assertEqual(sum(result.success for result in caught.exception.results), 1)
 
     def test_partial_chrome_profile_capture_cannot_drop_unobserved_native_window(self):
         profiles = [{'profile': 'Default', 'windows': [{'id': 'one', 'runtime_window_id': 1, 'tabs': []}]}]

@@ -5,13 +5,12 @@ import os
 import hashlib
 import json
 import signal
-import subprocess
 import tempfile
 import time
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from gi.repository import GLib
 
@@ -740,8 +739,8 @@ class GnomeSessionClientTests(unittest.TestCase):
             "available": True,
             "capabilities": [
                 "list_windows", "list_monitors", "list_workspaces",
-                "place_window", "expect_window", "expectation_status",
-                "monitor_recovery", "placement_lifecycle_v2", "staged_placement_handoff",
+                "place_window", "one_way_v1",
+                "monitor_recovery",
             ],
             "monitors": [{"index": 0}],
             "workspaces": [{"index": 0, "name": "Life"}],
@@ -789,8 +788,8 @@ class GnomeSessionClientTests(unittest.TestCase):
             "available": True,
             "capabilities": [
                 "list_windows", "list_monitors", "list_workspaces",
-                "place_window", "expect_window", "expectation_status",
-                "monitor_recovery", "placement_lifecycle_v2", "staged_placement_handoff",
+                "place_window", "one_way_v1",
+                "monitor_recovery",
             ],
             "monitors": [{"index": 0}],
             "workspaces": [{"index": 0, "name": "Life"}],
@@ -814,8 +813,8 @@ class GnomeSessionClientTests(unittest.TestCase):
             "available": True,
             "capabilities": [
                 "list_windows", "list_monitors", "list_workspaces",
-                "place_window", "expect_window", "expectation_status",
-                "monitor_recovery", "placement_lifecycle_v2", "staged_placement_handoff",
+                "place_window", "one_way_v1",
+                "monitor_recovery",
             ],
             "monitors": [{"index": 0}],
             "workspaces": [{"index": 0, "name": "Life"}],
@@ -851,8 +850,8 @@ class GnomeSessionClientTests(unittest.TestCase):
                 "available": True,
                 "capabilities": [
                     "list_windows", "list_monitors", "list_workspaces",
-                    "place_window", "expect_window", "expectation_status",
-                    "monitor_recovery", "placement_lifecycle_v2", "staged_placement_handoff",
+                    "place_window", "one_way_v1",
+                    "monitor_recovery",
                 ],
                 "monitors": [{"index": 0, "connector": connector}],
                 "workspaces": [{"index": 0, "name": "Life"}],
@@ -923,7 +922,6 @@ class GnomeSessionClientTests(unittest.TestCase):
             client.register()
             self.assertEqual(client.wait_for_graphical_environment(), GLib.SOURCE_REMOVE)
             self.assertEqual(client.start_restore(), GLib.SOURCE_REMOVE)
-            client._poll_placement_progress()
         initialize.assert_not_called()
         claim.assert_not_called()
         update.assert_not_called()

@@ -11,16 +11,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workspace_state import cli, desktop, pending, provider_progress as progress
-from workspace_state.provider_results import EvidenceState as S, PhaseEvidence as E, ProviderItemResult
+from workspace_state import cli, desktop, pending
 from workspace_state.steps import NotDone
 from test_pending_items import LATER, NOW, pane, session, snapshot, window
-from test_provider_progress import ProviderProgressTests
 
 PLACEMENT = {"workspace": 1, "workspace_name": "Two", "monitor": 0, "state": "normal", "title": "work"}
 ARGS = Namespace(workspace=None, session=None, select=False, dry_run=False, no_place=False,
                  verify_codex=False, wait=0, login_status=False)
-NATIVE = "native-handoff:token-1"
 
 
 def opened(*_args):
@@ -215,47 +212,6 @@ class UnfinishedTerminalTests(unittest.TestCase):
         self.assertNotIn("pending", current)
         pending.validate(current)
 
-
-class ObserverClearsTerminalTests(ProviderProgressTests):
-    def waiting(self, name="work", token=NATIVE):
-        item = ProviderItemResult("alacritty", f"{name}/1", E(S.VERIFIED), E(S.VERIFIED),
-                                  E(S.WAITING, "awaiting", True, token))
-        self.seed([item], category="terminals")
-
-    def note(self, workspace, request_id):
-        directory = cli._seen_directory(cli._checkpoint_login())
-        self.assertIsNotNone(directory)
-        key = pending.record_unfinished(directory, {"session": "work", "placement": {**PLACEMENT, "workspace_name": workspace}})
-        if request_id:
-            pending.tag_unfinished(directory, key, request_id)
-        return directory
-
-    def observe(self, status):
-        with patch.object(progress, "_query_request", return_value={"token": NATIVE, "status": status}):
-            progress.reconcile_pending()
-
-    def test_observed_placement_removes_the_note_of_that_request(self):
-        directory = self.note("Two", NATIVE)
-        self.waiting()
-        self.observe("verified")
-        self.assertEqual(pending._unfinished(directory), {})
-
-    def test_unverified_placement_keeps_the_note(self):
-        directory = self.note("Two", NATIVE)
-        self.waiting()
-        self.observe("deferred")
-        self.assertEqual(len(pending._unfinished(directory)), 1)
-
-    def test_observer_never_removes_the_note_of_another_window(self):
-        directory = self.note("One", "native-handoff:other")
-        self.note("Two", None)  # a later restore of another window, not yet submitted
-        self.waiting()
-        self.observe("verified")
-        self.assertEqual(sorted(item["record"]["placement"]["workspace_name"]
-                                for item in pending._unfinished(directory).values()), ["One", "Two"])
-
-
-del ProviderProgressTests  # only the subclass runs here
 
 if __name__ == "__main__":
     unittest.main()

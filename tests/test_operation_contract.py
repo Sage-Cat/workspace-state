@@ -1,8 +1,5 @@
-import json
 import os
-from pathlib import Path
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -27,24 +24,20 @@ class OperationContractTests(unittest.TestCase):
         self.assertTrue(all(value == self.startup and error is None for _, value, error in results))
 
     def test_only_a_running_operation_ends_and_an_end_is_final(self):
-        for target in ('completed', 'failed', 'cancelling'):
+        for target in ('completed', 'failed', 'cancelled'):
             status = {'operation_state': 'running'}
             operations.transition(status, target)
             self.assertEqual(status['operation_state'], target)
-        status = {'operation_state': 'cancelling'}
-        operations.transition(status, 'cancelled')
         for state in ('completed', 'failed', 'cancelled'):
             with self.subTest(state=state), self.assertRaises(ValueError):
                 operations.transition({'operation_state': state}, 'running')
-        with self.assertRaises(ValueError):
-            operations.transition({'operation_state': 'running'}, 'cancelled')
 
     def test_removed_states_are_illegal_and_the_flags_stay_false(self):
         for state in ('preparing', 'prepared', 'authorized', 'recovering', 'recovery-failed'):
             with self.subTest(state=state), self.assertRaises(ValueError):
                 operations.transition({'operation_state': 'running'}, state)
         status = {'operation_state': 'running'}
-        operations.transition(status, 'cancelling')
+        operations.transition(status, 'cancelled')
         self.assertFalse(status['recovery_pending'])
         self.assertFalse(status['commit_authorized'])
 

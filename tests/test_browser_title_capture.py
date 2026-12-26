@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 from workspace_state import browser, cli
 from workspace_state.browser import BrowserUnavailable
-from workspace_state.desktop import remap_monitor
 
 
 def chrome_window(runtime_id, active_title, url):
@@ -79,13 +78,7 @@ class TitleCaptureTests(unittest.TestCase):
         self.assertEqual(window["geometry"], observed["geometry"])
         placement = browser.browser_window_placement(window)
         self.assertEqual(placement["monitor_identity"]["connector"], "DP-1")
-        target = remap_monitor(placement, require_identity=True, shell={"monitors": [
-            {"index": 0, "x": 0, "y": 0, "identity": {"connector": "DP-1"}},
-            {"index": 1, "x": 1920, "y": 0, "identity": identity},
-        ]})
-        self.assertEqual(target["monitor"], 1)
-        self.assertEqual(target["geometry"], {**observed["geometry"], "x": 1920})
-        self.assertEqual(target["monitor_intent"], intent)
+        self.assertEqual(placement["monitor_intent"], intent)
 
     def test_capture_and_restore_allow_absent_or_empty_monitor_intent(self):
         for fields in ({}, {"monitor_intent": {}}):

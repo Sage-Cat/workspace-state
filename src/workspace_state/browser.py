@@ -5,7 +5,6 @@ import hashlib
 import itertools
 import json
 import os
-import re
 import shutil
 import socket
 import time
@@ -343,17 +342,9 @@ def _browser_session_signature(windows: Any, profile: str) -> str:
     return json.dumps(identity, sort_keys=True, separators=(",", ":"))
 
 
-BOOTSTRAP_URL = re.compile(r"about:blank#wsctl-bootstrap-([0-9a-f]{32})"
-                           r"|data:text/html,<title>wsctl-bootstrap-([0-9a-f]{32})</title>")
-
-
 def bootstrap_url(token: str) -> str:
     """The page a restored window starts with; its title names the window at once."""
     return f"data:text/html,<title>wsctl-bootstrap-{token}</title>"
-
-
-def is_bootstrap_url(url: object) -> bool:
-    return isinstance(url, str) and BOOTSTRAP_URL.fullmatch(url) is not None
 
 
 def _normalized_app_id(value: str) -> str:

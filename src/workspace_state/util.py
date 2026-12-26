@@ -132,17 +132,6 @@ def workspace_launch_matches(pid: int, token: str) -> bool:
     return values is not None and f"{WORKSPACE_LAUNCH_ENV}={token}".encode() in values
 
 
-def workspace_launch_unmarked(pid: int) -> bool:
-    """True when a readable process of the user shows no launch receipt at all.
-
-    The main process of snap Slack and Discord reads as an empty environment,
-    so the receipt it inherited cannot be seen.
-    """
-    values = _launch_environment(pid)
-    prefix = f"{WORKSPACE_LAUNCH_ENV}=".encode()
-    return values is not None and not any(value.startswith(prefix) for value in values)
-
-
 def run(args: Iterable[str], *, check: bool = True, timeout: float = 10,
         env: dict[str, str] | None = None) -> str:
     command = list(args)

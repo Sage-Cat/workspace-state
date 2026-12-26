@@ -11,15 +11,13 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from workspace_state import (browser_reconciliation as reconciliation, capture, checkpoint, cli,
-                             file_manager, login_status, operations, social_apps, storage, vscode)
+from workspace_state import (capture, checkpoint, cli,
+                             file_manager, login_status, social_apps, storage, vscode)
 from workspace_state.social_apps import APP_BY_ID
 from workspace_state.util import data_home
-from test_browser_reconciliation import fixture, observation
 
 LOGIN = {"boot_id": "b", "login_generation": "a" * 16, "login_key": "d" * 16}
 UNRESOLVED = {"session_id": None, "confidence": "unknown", "pid": 1, "start_ticks": "1",
@@ -397,16 +395,6 @@ class AutoSaveTests(Base):
         record = saved["category_provenance"]["browsers"]
         self.assertEqual((record["source"], record["state"]), ("auto-save", "captured"))
 
-    def test_fresh_chrome_capture_drops_the_retained_observation(self):
-        self.previous = self.witness_previous(valid=True)
-        self.assertIsNotNone(reconciliation.retained_observation(self.previous))
-        with self.real_capture({"return_value": self.chrome("https://example.test/new")}):
-            self.assertEqual(self.run_auto(), 0)
-        saved = storage.load()
-        self.assertNotIn(reconciliation.WITNESS_KEY, saved)
-        self.assertNotIn("latest_observation", saved["browsers"]["google_chrome"])
-        self.assertIsNone(reconciliation.retained_observation(saved))
-
     def test_page_titles_and_focus_alone_do_not_republish(self):
         with self.real_capture({"return_value": self.chrome("https://example.test/new")}):
             self.assertEqual(self.run_auto(), 0)
@@ -494,50 +482,6 @@ class AutoSaveTests(Base):
         saved = storage.load()
         self.assertEqual(saved["sessions"], self.previous["sessions"])
         self.assertEqual(saved["terminals"], self.previous["terminals"])
-
-    def witness_previous(self, *, valid):
-        snapshot, _native = fixture()
-        snapshot.update(version=5, sessions=[], terminals=[], desktop={"shell_companion": True})
-        if not valid:
-            observation(snapshot)["browser_state"]["profiles"][0]["windows"][0]["tabs"][0].update(
-                url="https://example.test/tampered")
-        storage.save(snapshot)
-        return storage.load()
-
-    def auto_witness(self):
-        # The context `_capture_all(browsers=False)` builds: no browser evidence,
-        # so it can never vouch for the carried browser observation by itself.
-        self.captured = {"version": 6, "created_at": "2026-02-01T00:00:00+00:00", "sessions": [],
-                         "terminals": [], "desktop": {"shell_companion": True},
-                         "file_manager": recipe("new")["file_manager"],
-                         "capture_context": {
-                             "schema_version": 2, "topology_signature": "synthetic",
-                             "capture_id": "6f1c2a4e-8d3b-4c5a-9e7f-0a1b2c3d4e5f",
-                             "captured_at": "2026-02-01T00:00:00.100000+00:00",
-                             "completed_at": "2026-02-01T00:00:00.900000+00:00",
-                             "snapshot_created_at": "2026-02-01T00:00:00+00:00",
-                             "provider_evidence": {
-                                 name: {"state": "captured", "detail": "provider capture completed"}
-                                 for name in ("terminals", "social_apps", "file_manager", "vscode")},
-                         }}
-        self.assertEqual(self.run_auto(), 0)
-        self.assertIn("checkpoint saved", self.out.getvalue())
-        return storage.load()
-
-    def test_valid_browser_witness_is_carried_forward(self):
-        previous = self.witness_previous(valid=True)
-        expected = reconciliation.retained_observation(previous)
-        saved = self.auto_witness()
-        self.assertIn(reconciliation.WITNESS_KEY, saved)
-        self.assertEqual(saved["browsers"], previous["browsers"])
-        self.assertEqual(reconciliation.retained_observation(saved), expected)
-
-    def test_unvalidated_browser_observation_gets_no_witness(self):
-        self.witness_previous(valid=False)
-        saved = self.auto_witness()
-        self.assertNotIn(reconciliation.WITNESS_KEY, saved)
-        with self.assertRaises(reconciliation.ReconciliationRequired):
-            reconciliation.retained_observation(saved)
 
     def test_skip_when_another_save_holds_the_lock(self):
         # Only publication takes the state lock; the capture runs regardless.

@@ -450,7 +450,7 @@ def _locked_update(mutator: Any, *, event: str | None = None,
             if owner != authority.to_dict():
                 return False
             if (authority.mode == "startup" and not startup_control
-                    and status.get("operation_state") in {"cancelling", "cancelled"}):
+                    and status.get("operation_state") == "cancelled"):
                 return False
             if not allow_expired:
                 authority.check()

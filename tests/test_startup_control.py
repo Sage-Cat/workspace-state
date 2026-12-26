@@ -63,8 +63,7 @@ class StartupControlTests(unittest.TestCase):
         login_status.update_stage('tmux', 'ready', 'Restored')
         snapshot = Path(self.temp.name)/'user-snapshot.json'; snapshot.write_text('do not replace')
         self.receipt()
-        with patch.object(browser, '_host_paths', return_value=[]):
-            self.assertTrue(startup_control.cancel(self.context))
+        for _ in range(2):
             self.assertTrue(startup_control.cancel(self.context))
         document=json.loads(login_status.status_path().read_text())
         self.assertEqual(document['operation_state'], 'cancelled')
@@ -75,20 +74,6 @@ class StartupControlTests(unittest.TestCase):
         self.assertFalse(login_status.fail_active('Expected stop'))
         self.assertEqual(login_status.status_path().read_bytes(), before)
         self.assertEqual(snapshot.read_text(), 'do not replace')
-
-    def test_unacknowledged_provider_remains_cancelling_then_can_settle(self):
-        self.receipt()
-        with patch.object(browser, '_host_paths', return_value=[Path('/fake')]), \
-             patch.object(browser, '_request_path', side_effect=browser.BrowserUnavailable('disconnected')):
-            self.assertFalse(startup_control.cancel(self.context))
-        document=json.loads(login_status.status_path().read_text())
-        self.assertEqual(document['operation_state'],'cancelling')
-        self.assertNotEqual(document['overall_state'],'ready')
-        response={'aborted':True,'operation_context':self.context.to_dict()}
-        with patch.object(browser, '_host_paths', return_value=[Path('/fake')]), \
-             patch.object(browser, '_request_path', return_value=response) as request:
-            self.assertTrue(startup_control.cancel(self.context))
-        self.assertFalse(request.call_args.kwargs['check_operation'])
 
     def test_slow_native_response_wait_is_interrupted_without_mutating_browser(self):
         path=Path(self.temp.name)/'native.sock'
