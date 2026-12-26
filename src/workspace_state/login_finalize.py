@@ -197,14 +197,10 @@ def _attention_startup_stages() -> list[str]:
         return []
     if not isinstance(status, dict) or status.get("mode") != "startup":
         return []
-    from .provider_progress import item_needs_attention
     return [
         stage["id"] for stage in status.get("stages", [])
         if isinstance(stage, dict)
-        and (stage.get("state") in {"failed", "degraded"}
-             # A waiting stage that already has failed items still needs attention.
-             or stage.get("state") == "waiting" and isinstance(stage.get("provider_results"), list)
-             and any(item_needs_attention(item) for item in stage["provider_results"]))
+        and stage.get("state") in {"failed", "degraded"}
         and stage.get("id") != "login-finalization"
         and isinstance(stage.get("id"), str) and stage["id"]
     ]
@@ -251,7 +247,6 @@ def _finalize() -> int:
         failed.append("vscode")
     if codex_error:
         failed.append("codex")
-    _wait_pending_providers()
     _prune_disabled_workspaces()
     # Refresh provider/workspace aggregates before inspecting prior failures.
     # Our running stage prevents this observation from completing the operation.
@@ -269,16 +264,10 @@ def _finalize() -> int:
     return 0
 
 
-PRUNE_PENDING_WAIT_SECONDS = 30.0
-
-
-def _prune_disabled_workspaces(wait: float = PRUNE_PENDING_WAIT_SECONDS) -> None:
+def _prune_disabled_workspaces() -> None:
     """Drop empty switched-off workspaces that GNOME still lists, best effort.
 
-    Placement requests the compositor still holds may name a workspace by
-    index, so nothing is removed while any provider result is pending; the
-    wait is bounded. Every skip is a diagnostic, and a failure never changes
-    the outcome of the login.
+    Every skip is a diagnostic, and a failure never changes the outcome of the login.
     """
     def say(message: str) -> None:
         try:
@@ -287,42 +276,10 @@ def _prune_disabled_workspaces(wait: float = PRUNE_PENDING_WAIT_SECONDS) -> None
             pass
 
     try:
-        from .provider_progress import has_pending
-        deadline = time.monotonic() + wait
-        while has_pending(json.loads(status_path().read_text())):
-            if time.monotonic() >= deadline:
-                say("cleanup skipped: restoration results are still pending")
-                return
-            time.sleep(1)
         from .workspace_switch import prune_disabled
         prune_disabled(report=say)
     except Exception as error:  # noqa: BLE001 - cleanup must not fail the finalizer
         say(f"{type(error).__name__}: {error}")
-
-
-def _wait_pending_providers() -> None:
-    """Keep startup ownership while exact content/native receipts are genuinely pending."""
-    from .provider_progress import has_pending, reconcile_pending, only_native_handoffs_pending
-    context = operations.current()
-    if context is None:
-        return  # No startup authority can authorize a continuation.
-    while True:
-        _check_operation()
-        document = json.loads(status_path().read_text())
-        if not has_pending(document):
-            return
-        if document.get("operation_state") != "running":
-            return
-        if only_native_handoffs_pending(document):
-            # The compositor already owns every remaining final target. The
-            # coordinator observes those receipts after unlock; keeping this
-            # service alive would turn a long screen lock into a timeout failure.
-            return
-        # This only observes: it never launches Chrome, navigates tabs or retries restore.
-        reconcile_pending(context)
-        if not has_pending(json.loads(status_path().read_text())):
-            return
-        time.sleep(min(.5, context.remaining()))
 
 
 def main() -> int:

@@ -26,33 +26,31 @@ from .browser import (
     BrowserUnavailable,
     browser_windows,
     capture_browser,
-    request_browser,
     runtime_dir,
 )
 from .capture import capture
 from .codex_resume import pending_start_ids, waiting_directory_ids
 from .concurrency import completed_jobs
 from .desktop import (
-    DESKTOP_REQUIRED_CAPABILITIES,
+    MOVER_CAPABILITY,
     desktop_readiness,
     desktop_topology_signature,
     capture_shell,
 )
 from .restore import (ALACRITTY, missing_codex_ids, missing_conversation_ids, open_terminal,
-                      dashboard_state, dashboard_tabs, recreate_tmux, start_terminal, terminal_command)
+                      dashboard_tabs, recreate_tmux, start_terminal, terminal_command)
 from .util import CommandError, atomic_json
 from .conversations import identity as conversation_identity, record as conversation_record, key as conversation_key
 from .storage import load, load_history, save, state_lock
 from . import providers, steps
-from .social_apps import configured_apps, matching_windows as matching_social_windows
+from .social_apps import configured_apps
 from .vscode import UnsafeEditorState
 from .login_status import fail_active, set_overall, status_path, update_stage
 from .login_status import TERMINAL_STATES, publish_provider_results, record_restored_snapshot
 from .provider_results import (EvidenceState, PhaseEvidence, ProviderCount, RECIPE_AGE_ITEM, ADVISORY_PREFIX,
                                ProviderEffectNotStarted, ProviderItemResult, ProviderRestoreError,
-                               blocking_attention, has_advisory,
-                               waiting_only)
-from .stage_state import deferred as stage_deferred, not_failed, placement_pending, stage_state
+                               has_advisory)
+from .stage_state import deferred as stage_deferred, not_failed, stage_state
 from .browser_reconciliation import carry_ambiguous_placements, stale_recipe_message
 from .snapshot_view import (
     BROWSER_KEY, _browser_state, _counts, _named_placement, _placement_workspace,
@@ -535,7 +533,6 @@ def _restorable(snapshot: dict[str, Any]) -> dict[str, Any]:
 def _carry_pending(snapshot: dict[str, Any], previous: dict[str, Any] | None,
                    fresh: Collection[str], *, login: dict[str, str] | None,
                    held: Collection[str] = (), final: bool = False,
-                   required_vscode: Collection[dict] = (),
                    dashboards: list[str] | None = None) -> list[str]:
     """Record what this capture saw live, then keep unseen saved items pending.
 
@@ -562,8 +559,7 @@ def _carry_pending(snapshot: dict[str, Any], previous: dict[str, Any] | None,
         dashboards.extend(carry_dashboards(snapshot, previous, seen))
     observed = pending.observed_terminals(snapshot)
     warnings = pending.carry(snapshot, previous, fresh=fresh, seen=seen,
-                             now=str(snapshot.get("created_at") or snapshot_time()),
-                             required_vscode=required_vscode)
+                             now=str(snapshot.get("created_at") or snapshot_time()))
     if "terminals" in fresh:
         pending.carry_unfinished(snapshot, directory, observed)
     return warnings
@@ -654,7 +650,7 @@ def _graphical_session_ending() -> str | None:
 
 
 def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tuple[int, bool]:
-    from . import pending, placement_guard
+    from . import pending
     from .checkpoint import TopologyChanged, record_provenance, verify_capture_context
     from .storage import current_bytes, load_with_bytes
     try:
@@ -666,7 +662,6 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     gate = _browsers_gate(login) if "browsers" in categories and not final else None
     capture_browsers = gate is not None
     captured = set(categories) - ({"browsers"} if not capture_browsers else set())
-    protection = placement_guard.for_capture(_seen_directory(login), previous, captured)
     live_previous = _browser_state(previous)
     try:
         snapshot = _capture_all(browsers=capture_browsers, browsers_by_title=True, only=captured,
@@ -707,20 +702,9 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     prior_browsers = _browser_state(previous)
     if "browsers" in kept and prior_browsers:
         _set_browser_state(snapshot, copy.deepcopy(prior_browsers))
-    protected, absent_vscode = placement_guard.preserve(protection, snapshot, previous, fresh)
-    if "vscode" in protected:
-        from .vscode import MAX_WINDOWS
-        if len(snapshot["vscode"]["windows"]) + len(absent_vscode) > MAX_WINDOWS:
-            failures = ["unverified VS Code placements would exceed the saved window limit"]
-            problems["vscode"] = failures
-            retained["vscode"] = _retain_last_good(snapshot, previous, "vscode", failures)
-            fresh.remove("vscode")
-            protected.pop("vscode")
-            absent_vscode = []
-    held.update(key for keys in protected.values() for key in keys)
     carried_dashboards: list[str] = []
     warnings = _carry_pending(snapshot, previous, fresh, login=login, held=held, final=final,
-                              required_vscode=absent_vscode, dashboards=carried_dashboards)
+                              dashboards=carried_dashboards)
     try:
         verify_capture_context(snapshot)
     except TopologyChanged as error:
@@ -729,8 +713,6 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
         return skip("login changed during capture")
     record_provenance(snapshot, previous, source="final-save" if final else "auto-save", owner=login,
                       retained=retained, problems=problems, kept=kept)
-    for category, keys in protected.items():
-        snapshot["category_provenance"][category]["retained_placements"] = sorted(keys)
     current = "terminals" in fresh
     # The final save always publishes, so the restored snapshot is the one
     # taken at power-off even on an idle desktop.
@@ -777,7 +759,7 @@ def cmd_save(args: argparse.Namespace) -> int:
     verify_idle_codex = bool(getattr(args, "verify_idle_codex", False))
     if getattr(args, "final", False):
         raise RuntimeError("--final is only valid together with --auto")
-    from . import pending, placement_guard
+    from . import pending
     from .storage import capture_lock
     # A checkpoint holds the capture lock only while it captures.
     with capture_lock(timeout=60), state_lock():
@@ -857,7 +839,6 @@ def cmd_save(args: argparse.Namespace) -> int:
         record_provenance(snapshot, previous, source="manual-save",
                           owner=login, retained=retained, problems=capture_problems)
         path = save(snapshot)
-        placement_guard.accept(_seen_directory(login), fresh)
         if not browser_problems:
             _accept_browsers(login)
     terminals, sessions, codex, chrome_windows, tabs = _counts(snapshot)
@@ -1085,22 +1066,6 @@ def _restore_terminals(
         return _restore_deck_dashboard(snapshot, args)
     sessions = _filtered_terminal_items(snapshot, args)
     from . import agent_deck, agent_deck_restore, tmux_server
-    if getattr(args, "lifecycle", False):
-        # The durable recipe retains native conversation IDs for manual
-        # recovery. The launch copy recreates only shells and dashboards.
-        sessions = copy.deepcopy(sessions)
-        for session in sessions:
-            for window in session.get("windows", []):
-                for pane in window.get("panes", []):
-                    pane.pop("conversation", None)
-                    pane.pop("codex", None)
-        layout_args = argparse.Namespace(**vars(args))
-        layout_args.verify_codex = False
-        deck_managed = "agent_deck" in snapshot or agent_deck.enabled()
-        if deck_managed:
-            with tmux_server.workspace_socket():
-                return _restore_terminal_layout(snapshot, layout_args, sessions, deck_managed=True)
-        return _restore_terminal_layout(snapshot, layout_args, sessions)
     if "agent_deck" not in snapshot and not agent_deck.enabled():
         return _restore_terminal_layout(snapshot, args, sessions)
     report_status = bool(getattr(args, "login_status", False))
@@ -1248,7 +1213,7 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
     failed_windows = 0
     done = 0
 
-    def record_terminal(index, name, *, note="", placed=False, reused=False, window_id=None, error=None):
+    def record_terminal(index, name, *, note="", placed=False, reused=False, error=None):
         nonlocal done, failed_windows
         done += 1
         identity = PhaseEvidence(EvidenceState.VERIFIED, "Exact restored tmux session and terminal occurrence")
@@ -1260,13 +1225,13 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
             failed_windows += 1
             failed_results.append(ProviderItemResult(
                 "alacritty", f"{name}/{index}", identity, content,
-                PhaseEvidence(EvidenceState.FAILED, error, True)))
+                PhaseEvidence(EvidenceState.FAILED, error)))
         else:
             placement_results.append(ProviderItemResult(
                 "alacritty", f"{name}/{index}", identity, content,
                 PhaseEvidence(EvidenceState.VERIFIED, note) if placed else
                 PhaseEvidence(EvidenceState.SKIPPED, "No native placement requested"),
-                reused=reused, native_window_id=window_id))
+                reused=reused))
         if report_status:
             update_stage("terminals", "running", error or note or f"Restored terminal session {name}",
                          current=done, total=total_sessions)
@@ -1386,7 +1351,7 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
         message = note or (f"reuse existing Alacritty for {actual_name}" if reused[0] else f"launched {actual_name}")
         print(message)
         record_terminal(index, actual_name, note=message, placed=bool(row.placement) and not args.no_place,
-                        reused=reused[0], window_id=window_id or None)
+                        reused=reused[0])
     failed_ids = {
         conversation_key(found)
         for session in sessions if session["name"] in failed_sessions
@@ -1547,7 +1512,7 @@ def _targets(category: str | None) -> tuple[str, ...]:
 
 def _restore(snapshot: dict[str, Any], args: argparse.Namespace, *, startup: bool = False) -> dict[str, Any]:
     from .lifecycle_store import configured as lifecycle_configured
-    if lifecycle_configured() and not getattr(args, "lifecycle", False):
+    if lifecycle_configured():
         raise CommandError("legacy restoration is fenced by Workspace Lifecycle Manager")
     if startup and not args.dry_run:
         from . import operations
@@ -1681,7 +1646,6 @@ def _place_attached_terminal(snapshot: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    from . import placement_guard
     with _startup_lock():
         path = getattr(args, "from_history", None)
         snapshot = load_history(path) if path is not None else load()
@@ -1689,16 +1653,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
         if getattr(args, "terminal_placement_only", False):
             return _place_attached_terminal(snapshot, args)
         counts = _restore(snapshot, args)
-        if not any(getattr(args, flag, False) for flag in ("dry_run", "no_place", "from_history", "maximize")):
-            for category in placement_guard.CATEGORIES:
-                results = getattr(counts[category], "results", ())
-                if results:
-                    placement_guard.record(_seen_directory(_checkpoint_login()), category, snapshot, results,
-                                           workspace=getattr(args, "workspace", None), verified_only=True)
-    pending = [item for category in CATEGORIES for item in getattr(counts[category], "results", ())
-               if item.placement.state == EvidenceState.WAITING]
-    if pending:
-        raise ProviderRestoreError("Application content restored; GNOME still owns pending native placement", pending)
     attention = [item for category in CATEGORIES for item in getattr(counts[category], "results", ())
                  if any(phase.state == EvidenceState.FAILED
                         for phase in (item.identity, item.content, item.placement))
@@ -1810,7 +1764,7 @@ def _publish_category_outcome(category: str, snapshot: dict[str, Any], *,
     if results:
         # The document derives the state from the same evidence; so does the caller.
         derived = stage_state([result.to_dict() for result in results],
-                              provider_error=raised and not waiting_only(results))
+                              provider_error=raised)
         state, shown = derived.real, derived.shown
     else:
         # An exception without item evidence is the job's failure.
@@ -1819,14 +1773,9 @@ def _publish_category_outcome(category: str, snapshot: dict[str, Any], *,
     # Advisory notes only add `degraded` to what is shown; the marker and the
     # errors follow the real state (see provider_results).
     message = (str(error) if state == "failed" and error is not None else
-               "Waiting for compositor placement verification" if state == "waiting" else
                _attention_message(results) if shown in {"degraded", "failed"} and results else
                f"Verified {int(count)} {category} item(s)" if count else f"No saved {category} items")
     update_stage(category, shown, message, error=message if state == "failed" else None)
-    from . import operations, placement_guard
-    if category in placement_guard.CATEGORIES and not no_place:
-        placement_guard.record(_seen_directory(_checkpoint_login()), category, snapshot, results,
-                               context=operations.current(), workspace=workspace, failed=raised)
     publish_provider_results(category, results,
                              error=message if error is not None and state == "failed" else None)
     from .pending import restored_keys
@@ -2121,8 +2070,8 @@ def _finish_deferred(provider: providers.Provider) -> bool:
             return state != "failed"
         outcome = counts.get(name, 0)
         state = _publish_category_outcome(name, snapshot, count=outcome)
-        if state in {"waiting", "failed"}:
-            return state != "failed"
+        if state == "failed":
+            return False
         count = int(outcome)
         update_stage(name, "ready" if count else "skipped",
                      f"Restored {count} {provider.noun}(s)" if count else f"No saved {nouns}",
@@ -2182,26 +2131,6 @@ def _wait_for_shell(
         time.sleep(0.1)
 
 
-def _startup_shell_capabilities(
-    snapshot: dict[str, Any],
-    pending: list[str],
-    args: argparse.Namespace,
-) -> set[str]:
-    required = set(DESKTOP_REQUIRED_CAPABILITIES)
-    if args.no_place:
-        return required
-    if "terminals" in pending and any(
-        item.get("launch_terminal", True) and item.get("placement")
-        for item in _filtered_terminal_items(snapshot, args)
-    ):
-        required.update({"list_windows", "place_window"})
-    if "browsers" in pending and _selected_browser_windows(snapshot, args.workspace):
-        required.update({"list_windows", "place_window"})
-    if "vscode" in pending and (snapshot.get("vscode") or {}).get("windows") and not args.no_place:
-        required.update({"list_windows", "place_window"})
-    return required
-
-
 def _startup_workspace_names(
     snapshot: dict[str, Any],
     pending: list[str],
@@ -2236,9 +2165,8 @@ def cmd_startup(args: argparse.Namespace) -> int:
         targets = _targets(args.category)
         stages = _status_stages()
         # A repeated startup reconciles: each category finds what is live and
-        # restores what is missing. A category whose placements the compositor
-        # still owns is left alone, so no second request is queued.
-        pending = [category for category in targets if not placement_pending(stages.get(category))]
+        # restores what is missing.
+        pending = list(targets)
         if "browsers" in pending and (stages.get("browsers") or {}).get("provider_results"):
             # Chrome owns its tabs and this operation already paired and placed
             # its windows; a failed item is retried by `wsctl restore browsers`.
@@ -2266,11 +2194,11 @@ def cmd_startup(args: argparse.Namespace) -> int:
             _publish_workspace_attempt_completion()
             if args.category is None:
                 _publish_workspace_restored()
-            print("Nothing to restore now: every remaining category waits for compositor "
-                  "placements or the cloud drives, or has its Chrome windows already restored.")
+            print("Nothing to restore now: every remaining category waits for the cloud drives "
+                  "or has its Chrome windows already restored.")
             return 0
         update_stage("workspace", "running", "Validating GNOME placement capabilities")
-        required_shell = _startup_shell_capabilities(snapshot, pending, args)
+        required_shell = {MOVER_CAPABILITY}
         try:
             _wait_for_shell(
                 args.wait,
@@ -2644,11 +2572,6 @@ def parser() -> argparse.ArgumentParser:
     tmux_unconfigure.add_argument("--config", help=argparse.SUPPRESS)
     tmux_unconfigure.set_defaults(func=cmd_tmux_unconfigure)
 
-    from .deployment import add_parser as add_deployment_parser
-    from .provider_progress import cmd_placement_progress
-    add_deployment_parser(sub)
-    progress = sub.add_parser("placement-progress", help=argparse.SUPPRESS)
-    progress.set_defaults(func=cmd_placement_progress)
     return result
 
 
@@ -2685,7 +2608,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "tmux":
                 print("wsctl: legacy tmux hooks are disabled by Workspace Lifecycle Manager", file=sys.stderr)
                 return 0
-            if args.command in {"workspace", "save", "restore", "startup", "forget", "browser", "placement-progress"}:
+            if args.command in {"workspace", "save", "restore", "startup", "forget", "browser"}:
                 raise CommandError("legacy command is fenced; use wsctl lifecycle")
         if args.command == "tmux":
             # Compatibility hooks never join or judge an operation, even when
@@ -2693,8 +2616,7 @@ def main(argv: list[str] | None = None) -> int:
             return int(args.func(args))
         inherited = operations.current()
         if inherited is not None:
-            operations.context_from_status(status_path(), inherited.mode, inherited.operation_id,
-                                           allow_expired=args.command == "placement-progress")
+            operations.context_from_status(status_path(), inherited.mode, inherited.operation_id)
         elif args.command == "startup" or getattr(args, "login_status", False):
             if args.command == "startup" and not args.dry_run and (message := _finished_startup()):
                 # A refusal changes nothing, so the status stays as it is.
@@ -2705,11 +2627,5 @@ def main(argv: list[str] | None = None) -> int:
     except (BrowserUnavailable, OSError, ValueError, RuntimeError) as error:
         if args is not None and getattr(args, "command", None) == "startup":
             fail_active(str(error))
-        if getattr(args, "command", None) == "restore" and isinstance(error, ProviderRestoreError):
-            for item in error.results:
-                receipt = item.placement.request_id
-                if receipt and receipt.startswith("native-handoff:"):
-                    print(f"{item.provider}/{item.item_id} placement receipt: "
-                          f"{receipt.removeprefix('native-handoff:')}", file=sys.stderr)
         print(f"wsctl: {error}", file=sys.stderr)
         return 2

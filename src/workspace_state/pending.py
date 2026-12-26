@@ -207,25 +207,9 @@ def record_unfinished(directory: Path | None, record: dict[str, Any]) -> str:
     return key
 
 
-def tag_unfinished(directory: Path | None, key: str, request_id: str) -> bool:
-    """Bind the compositor request of this launch to its note."""
-    def change(windows: dict[str, dict[str, Any]]) -> None:
-        if key in windows:
-            windows[key] = {**windows[key], "request_id": request_id}
-    return _update_unfinished(directory, change)
-
-
-def clear_unfinished(directory: Path | None, keys: Iterable[str] = (), *,
-                     request_ids: Iterable[str] = ()) -> bool:
-    """The placement of exactly these windows was verified.
-
-    A note is removed by its key, or by the request that its launch submitted
-    and an observer verified; nothing else identifies the same window.
-    """
-    keys, request_ids = set(keys), set(request_ids)
-    return _update_unfinished(directory, lambda windows: [
-        windows.pop(key) for key in [key for key, item in windows.items()
-                                     if key in keys or item.get("request_id") in request_ids]])
+def clear_unfinished(directory: Path | None, keys: Iterable[str]) -> bool:
+    """Exactly these windows opened."""
+    return _update_unfinished(directory, lambda windows: [windows.pop(key, None) for key in keys])
 
 
 def clear_unfinished_session(directory: Path | None, name: str) -> bool:
@@ -432,7 +416,7 @@ def _carry_deck(snapshot, previous, seen, entries, since) -> set[str]:
 
 
 def _carry_windows(snapshot, previous, category, make_key, limit, seen, entries, since,
-                   *, unrestorable=None, required=()) -> list[str]:
+                   *, unrestorable=None) -> list[str]:
     field = category.replace("-", "_")
     current = snapshot.get(field)
     saved = (previous.get(field) or {}).get("windows", [])
@@ -440,13 +424,6 @@ def _carry_windows(snapshot, previous, category, make_key, limit, seen, entries,
         return []
     windows = current.setdefault("windows", [])
     live = {make_key(window) for window in windows}
-    # Unresolved placements can share a project identity. Carry each required
-    # destination before ordinary deduplication by identity.
-    for window in required:
-        item = make_key(window)
-        windows.append(deepcopy(window))
-        live.add(item)
-        entries[item] = {"category": category, "since": since(item)}
     dropped = 0
     for window in saved:
         item = make_key(window)
@@ -478,7 +455,7 @@ def _carry_social(snapshot, previous, seen, entries, since) -> None:
 
 
 def carry(snapshot: dict[str, Any], previous: dict[str, Any] | None, *, fresh: Collection[str],
-          seen: set[str], now: str, required_vscode: Collection[dict] = ()) -> list[str]:
+          seen: set[str], now: str) -> list[str]:
     """Carry unseen saved items of freshly captured categories into `snapshot`.
 
     A category that was not freshly captured keeps its previous data, so its
@@ -511,8 +488,7 @@ def carry(snapshot: dict[str, Any], previous: dict[str, Any] | None, *, fresh: C
     if "vscode" in fresh:
         # A folder that a reboot removes cannot be reopened; it is not pending.
         warnings += _carry_windows(snapshot, previous, "vscode", vscode_key, VSCODE_WINDOWS,
-                                   seen, entries, since, unrestorable=volatile_project,
-                                   required=required_vscode)
+                                   seen, entries, since, unrestorable=volatile_project)
     if "file-manager" in fresh:
         warnings += _carry_windows(snapshot, previous, "file-manager", file_manager_key,
                                    FILE_MANAGER_WINDOWS, seen, entries, since)

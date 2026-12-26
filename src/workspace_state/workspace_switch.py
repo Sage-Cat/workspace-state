@@ -17,7 +17,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import desktop, snapshot_view, storage
+from . import desktop, snapshot_view, social_apps, storage
 from .util import CommandError, atomic_json, data_home
 
 CLOSE_WAIT_SECONDS = 5.0
@@ -251,7 +251,7 @@ def _provider_identity(window: dict) -> bool:
 
 
 def _known_identity(cli, apps, window: dict) -> bool:
-    return _provider_identity(window) or any(cli.matching_social_windows(app, {"windows": [window]}) for app in apps)
+    return _provider_identity(window) or any(social_apps.matching_windows(app, {"windows": [window]}) for app in apps)
 
 
 def _family_root(everything: dict[int, dict], wid: int) -> int:
@@ -623,7 +623,7 @@ def _capture_categories(cli, windows: dict[int, dict]) -> set[str]:
         categories.add("file-manager")
     if code_windows(target):
         categories.add("vscode")
-    if any(cli.matching_social_windows(app, target) for app in cli.configured_apps()):
+    if any(social_apps.matching_windows(app, target) for app in cli.configured_apps()):
         categories.add("social-apps")
     return categories
 

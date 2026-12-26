@@ -229,14 +229,14 @@ def restore_rows(provider: str, rows: Iterable[Row], *, dry_run: bool = False, p
         row = rows[int(index)]
         if error is not None and not isinstance(error, NotDone):
             raise error
-        window_id, note = result or (None, str(error))
+        note = result[1] if result else str(error)
         if note:
             problems.append(note)
         done += error is None
         state = EvidenceState.VERIFIED if error is None else EvidenceState.FAILED
         results.append(ProviderItemResult(
             provider, row.identifier, PhaseEvidence(state, note or ""), PhaseEvidence(EvidenceState.SKIPPED),
-            PhaseEvidence(state if place else EvidenceState.SKIPPED, note or ""), native_window_id=window_id))
+            PhaseEvidence(state if place else EvidenceState.SKIPPED, note or "")))
         report("running", note or f"{row.label}: open")
     if done < len(rows):
         report("failed", "; ".join(problems))

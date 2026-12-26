@@ -1,6 +1,9 @@
+import sys
 import unittest
+from pathlib import Path
 
-from workspace_state.provider_results import placement_frame_matches, placement_matches
+sys.path.insert(0, str(Path(__file__).parent / "integration"))
+from placement import placement_frame_matches, placement_matches
 
 
 class PlacementFrameTests(unittest.TestCase):

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 import sys
 
-from .util import checked_component, checked_path, environment_path, runtime_home
+from .util import checked_component, checked_path, runtime_home
 
 
 

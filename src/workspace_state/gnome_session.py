@@ -185,9 +185,6 @@ class GnomeSessionClient:
         self._startup_completed = False
         self._startup_quiescence_pending = False
         self._operation_context: operations.OperationContext | None = None
-        self._placement_progress_pid: int | None = None
-        self._placement_progress_next = 0.0
-        self._placement_progress_finished = False
         self._login_generation: str | None = None
         self._login_key: str | None = None
         self._environment_deadline = time.monotonic() + 120
@@ -329,7 +326,6 @@ class GnomeSessionClient:
         self._operation_context = context
         operations.bind(context)
         self._startup_completed = True
-        self._placement_progress_finished = True
         return True
 
     def _login_process(self, session_manager_owner: str, session_id: str) -> tuple[str, float | None]:
@@ -708,52 +704,6 @@ class GnomeSessionClient:
         except GLib.Error as error:
             print(f"wsctl: could not answer GNOME end-session request: {error}", file=sys.stderr, flush=True)
 
-    def _poll_placement_progress(self) -> None:
-        """Advance owned content-gated handoffs and observe pending receipts.
-
-        Reuse the existing coordinator wakeup, at most once per two seconds
-        while startup can still publish results. The finite child owns the
-        finite native calls, so compositor stalls cannot block cancellation.
-        """
-        context = self._operation_context
-        if (context is None or context.mode != "startup"
-                or self._placement_progress_finished or self._placement_progress_pid is not None
-                or time.monotonic() < self._placement_progress_next):
-            return
-        self._placement_progress_next = time.monotonic() + 2.0
-        try:
-            document = json.loads(status_path().read_text())
-            if not context.matches(document):
-                self._placement_progress_finished = True
-                return
-            if document.get("operation_state") in {"completed", "cancelled", "failed"}:
-                # The child cannot reopen a terminal operation. Stale waiting
-                # evidence must not keep spawning no-op observers until expiry.
-                self._placement_progress_finished = True
-                return
-            from .provider_progress import has_pending
-            pending = has_pending(document)
-            if not pending and context.remaining() > 0:
-                stages = document.get("stages", [])
-                self._placement_progress_finished = bool(stages) and all(
-                    isinstance(stage, dict) and stage.get("state") in {"ready", "failed", "degraded", "skipped"}
-                    for stage in stages)
-                return
-        except (OSError, ValueError, TypeError):
-            return
-
-        def finished(_returncode: int) -> None:
-            self._placement_progress_pid = None
-            if _returncode == 0 and context.remaining() <= 0:
-                from .provider_progress import has_native_handoff
-                try:
-                    self._placement_progress_finished = not has_native_handoff(json.loads(status_path().read_text()))
-                except (OSError, ValueError):
-                    self._placement_progress_finished = True
-
-        self._placement_progress_pid = self._spawn(
-            [str(self.bin_dir / "wsctl"), "placement-progress"], finished)
-
     def _inhibit_delay_seconds(self) -> float:
         """Read logind's InhibitDelayMaxUSec; fall back to the systemd default."""
         connection = self._system_connection
@@ -923,7 +873,7 @@ class GnomeSessionClient:
             self._reset_final_save()
 
     def poll_progress(self) -> bool:
-        """Poll startup abort and placement progress for this login."""
+        """Notice that the user stopped the startup of this login."""
         if self._operation_context is not None:
             operations.bind(self._operation_context)
         if self._startup_quiescence_pending:
@@ -947,8 +897,6 @@ class GnomeSessionClient:
                     self._startup_abort_pid = self._spawn(
                         [str(Path(__file__).resolve().parents[2] / "bin/wsctl-python"),
                          "workspace_state.startup_control"], stopped)
-                return GLib.SOURCE_CONTINUE
-        self._poll_placement_progress()
         return GLib.SOURCE_CONTINUE
 
     def _on_signal(

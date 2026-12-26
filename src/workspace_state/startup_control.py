@@ -91,35 +91,6 @@ def cancel(context: operations.OperationContext) -> bool:
         return False
     if document.get("operation_state") == "cancelled":
         return True
-    if not _publish(context, "cancelling", "Stopping startup restoration; restored applications are preserved"):
-        return False
-    from .browser import _host_paths, _request_path
-    errors = []
-    for path in _host_paths():
-        try:
-            result = _request_path(path, "abort_restore", {"operation_context": context.to_dict()},
-                                   timeout=2, check_operation=False)
-            if not isinstance(result, dict) or result.get("aborted") is not True or result.get("operation_context") != context.to_dict():
-                raise RuntimeError("Chrome did not acknowledge exact cancellation context")
-        except RuntimeError as error:
-            errors.append(str(error))
-    # Revoke only already-issued, owned staging handoffs. This does not close
-    # or move a window that has already completed its placement.
-    from .desktop import _winctl
-    from .stage_state import provider_items
-    from .provider_results import NATIVE_HANDOFF_PREFIX
-    tokens = {str(item.get("placement", {}).get("request_id", ""))[len(NATIVE_HANDOFF_PREFIX):]
-              for _stage, item in provider_items(document)
-              if item.get("placement", {}).get("state") == "waiting"
-              and str(item.get("placement", {}).get("request_id", "")).startswith(NATIVE_HANDOFF_PREFIX)}
-    for token in tokens:
-        try:
-            _winctl(["cancel", token], timeout=2)
-        except (RuntimeError, FileNotFoundError) as error:
-            errors.append(str(error))
-    if errors:
-        _publish(context, "cancelling", "Stop requested; waiting for provider acknowledgement: " + errors[0][:200])
-        return False
     return _publish(context, "cancelled", "Startup restoration stopped; restored applications and saved snapshot are preserved")
 
 

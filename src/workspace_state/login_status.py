@@ -642,24 +642,16 @@ RESTORE_STAGES = frozenset(identifier for identifier, _label in BASE_STAGES) - {
 def fail_unfinished_restore(message: str) -> bool:
     """Close the restore stages of a worker that died without finishing them.
 
-    A stage whose compositor placement request is still owned by GNOME, or that
-    waits for the cloud drives with no results yet, stays for its own owner.
+    A stage that waits for the cloud drives with no results yet stays for its owner.
     Finalizer-owned stages are never touched.
     """
     def mutate(status: dict[str, Any]) -> None:
-        from .stage_state import deferred, placement_pending
+        from .stage_state import deferred
         for stage in status.get("stages", []):
             if (not isinstance(stage, dict) or stage.get("id") not in RESTORE_STAGES
                     or stage.get("state") in TERMINAL_STATES):
                 continue
-            # Nobody owns a wait without a request id, not even in a stage that
-            # GNOME still owns in part: fail those phases, keep the stage for the refresh.
-            for item in stage.get("provider_results") or ():
-                for name in ("identity", "content", "placement"):
-                    phase = item.get(name) if isinstance(item, dict) else None
-                    if isinstance(phase, dict) and phase.get("state") == "waiting" and not phase.get("request_id"):
-                        phase.update(state="failed", detail=message)
-            if placement_pending(stage) or deferred(stage):
+            if deferred(stage):
                 continue
             stage.update({"state": "failed", "message": message, "error": message})
             if isinstance(stage.get("provider_results"), list) and stage["provider_results"]:
@@ -727,9 +719,7 @@ def finish(message: str = "All login systems are ready") -> bool:
         _refresh_provider_placements(status)
         states = [stage.get("state") for stage in status.get("stages", []) if isinstance(stage, dict)]
         if any(state not in TERMINAL_STATES for state in states):
-            from .provider_progress import has_pending
-            status["overall_message"] = ("Waiting for application placement verification" if has_pending(status)
-                                         else "Login initialization is still in progress")
+            status["overall_message"] = "Login initialization is still in progress"
         elif any(state in {"failed", "degraded"} for state in states):
             status["overall_message"] = "Login completed with items needing attention"
         else:
