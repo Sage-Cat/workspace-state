@@ -18,35 +18,6 @@ PLACED = {"workspace_index": 1, "workspace": "Work", "monitor": {"index": 0, "co
 
 
 class AmbiguousPlacementTests(unittest.TestCase):
-    def test_restore_opens_an_unplaced_window_with_its_tabs_and_marks_attention(self):
-        saved = {"profiles": [{"profile": "Default", "windows": [
-            window("window-1", "https://example.test/a", placement_ambiguous=True)]}]}
-
-        def request(action, payload=None, **_kwargs):
-            if action == "recreate_window":
-                return {"window_id": 7, "urls_restored": True, "created": True}
-            return {}
-        with patch.object(browser, "request_browser", side_effect=request) as rpc, \
-                patch.object(browser, "_place_browser_window") as place, \
-                patch.object(browser, "expect_window") as expect:
-            results = browser.restore_browser(saved, place=True, restore_catalog=saved, recreate_window=True)
-        place.assert_not_called()
-        expect.assert_not_called()
-        self.assertIn("recreate_window", [call.args[0] for call in rpc.call_args_list])
-        item, = results
-        self.assertTrue(item.success)  # Advisory attention is not a failure.
-        self.assertIn("placement unknown", item.message)
-        self.assertEqual(item.evidence.placement.state, EvidenceState.SKIPPED)
-        self.assertTrue(item.evidence.attention[0].startswith(ADVISORY_PREFIX))
-        self.assertTrue(has_advisory(item.evidence.to_dict()))
-        self.assertEqual(item.evidence.content.state, EvidenceState.VERIFIED)
-
-    def test_a_window_without_placement_and_without_the_mark_still_is_not_restored(self):
-        saved = {"profiles": [{"profile": "Default", "windows": [window("window-1", "https://example.test/a")]}]}
-        with patch.object(browser, "request_browser", side_effect=AssertionError("companion reached")):
-            item, = browser.restore_browser(saved, place=True, restore_catalog=saved, recreate_window=True)
-        self.assertIn("no desktop placement was saved", item.message)
-
     @staticmethod
     def options(*pairs):
         return [{"native_id": native_id, "fields": deepcopy(fields)} for native_id, fields in pairs]

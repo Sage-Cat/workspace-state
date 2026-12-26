@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, replace as dataclass_replace
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -21,24 +21,13 @@ from collections.abc import Collection
 from typing import Any, Iterator
 
 from . import __version__
+from . import browser
 from .browser import (
-    BROWSER_PROTOCOL_VERSION,
-    BROWSER_REQUIRED_CAPABILITIES,
-    BrowserHostStalled,
-    BrowserProfileConnectionTimeout,
-    BrowserTransportUnavailable,
     BrowserUnavailable,
-    bootstrap_browser_profile,
-    browser_companion_info,
     browser_windows,
     capture_browser,
-    connected_profiles,
-    dispose_browser_bootstrap,
-    ensure_browser_profiles,
     request_browser,
-    restore_browser,
     runtime_dir,
-    wait_for_browser_settle,
 )
 from .capture import capture
 from .codex_resume import pending_start_ids, waiting_directory_ids
@@ -100,43 +89,6 @@ class TerminalRestoreOutcome:
     codex_stopped: int = 0
     codex_note: str = ""
     codex_alert: str = ""
-
-
-def _browser_restore_token_prefix(snapshot: dict[str, Any]) -> str:
-    """Hash restore intent, never capture evidence or recovery observations.
-
-    In particular, a newer observation of a retained recipe must not abandon
-    its live Chrome claims. Runtime IDs and page titles are also observations;
-    Chrome assigns new IDs after restarting and pages update titles freely.
-    """
-    def fields(value: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
-        return {name: value[name] for name in names if name in value}
-
-    profiles = []
-    for profile in _browser_state(snapshot).get("profiles", []):
-        intent = fields(profile, ("profile", "profile_directory", "app_id"))
-        windows = []
-        for window in profile.get("windows", []):
-            saved = fields(window, (
-                "id", "type", "state", "focused", "incognito", "app_id",
-                "bounds", "geometry", "workspace", "workspace_index", "monitor", "placement",
-            ))
-            saved["tabs"] = [
-                fields(tab, ("url", "pinned", "active", "group"))
-                for tab in window.get("tabs", [])
-            ]
-            saved["groups"] = [
-                fields(group, ("id", "title", "color", "collapsed"))
-                for group in window.get("groups", [])
-            ]
-            windows.append(saved)
-        intent["windows"] = windows
-        profiles.append(intent)
-    recipe = json.dumps(
-        {"profiles": profiles}, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(recipe).hexdigest()[:16]
 
 
 def _set_browser_state(snapshot: dict[str, Any], chrome: dict[str, Any]) -> None:
@@ -510,8 +462,7 @@ def _save_auto(args: argparse.Namespace) -> int:
     stay pending. Moments that make the whole desktop unsafe to compare skip
     the checkpoint with exit 0. Chrome is captured by window titles alone, so
     the user's windows are never touched, and only after this login verified
-    its Chrome restore, a manual save accepted the live windows, or the restore
-    placed every paired window and left only unpaired ones (carried). The final
+    its Chrome restore or a manual save accepted the live windows. The final
     save keeps the Chrome recipe, because Chrome closes while it runs.
     """
     for flag in ("allow_partial", "verify_idle_codex"):
@@ -545,10 +496,7 @@ def _browsers_gate(login: dict[str, str] | None) -> str | None:
     """Why a periodic capture may replace the saved Chrome recipe; None while it may not.
 
     "verified": this login restored its Chrome windows. "accepted": the user
-    saved the live windows by hand. "unpaired": this login's Chrome restore
-    ended degraded only because some saved windows stayed unpaired, while every
-    paired window was verified in place; the unpaired ones are carried (see
-    `browser_carry`). A failed restore keeps the recipe frozen.
+    saved the live windows by hand. A failed restore keeps the recipe frozen.
     """
     directory = _seen_directory(login) if login is not None else None
     if directory is None:
@@ -564,37 +512,7 @@ def _browsers_gate(login: dict[str, str] | None) -> str | None:
         accepted = None
     if accepted == {"schema_version": 1, **login}:
         return "accepted"
-    receipt = _unpaired_receipt(login) if stage.get("state") == "degraded" else None
-    if receipt is not None and _only_unpaired_missing(stage, receipt):
-        return "unpaired"
     return None
-
-
-def _only_unpaired_missing(stage: dict[str, Any], receipt: dict[str, Any]) -> bool:
-    """Whether every saved window that paired was verified in place.
-
-    A capture records where the live windows are now. After a restore that
-    could not reach Chrome or place its windows, that is not where they
-    belong, so only the unpaired windows may be missing from the stage count.
-    """
-    current, total = stage.get("current"), stage.get("total")
-    unpaired = sum(len(labels) for labels in receipt["unpaired_windows"].values())
-    return type(current) is int and type(total) is int and total - current == unpaired
-
-
-def _unpaired_receipt(login: dict[str, str]) -> dict[str, Any] | None:
-    """This login's Chrome reconciliation receipt when it lists unpaired saved windows."""
-    directory = _seen_directory(login)
-    try:
-        receipt = json.loads((directory / "browser-reconciliation.json").read_text())
-        context = receipt["operation_context"]
-        listed = receipt["unpaired_windows"]
-        if (context["boot_id"] != login["boot_id"]
-                or context["login_generation"] != login["login_generation"]):
-            return None
-        return receipt if any(labels for labels in listed.values()) else None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
 
 
 def _browsers_capturable(login: dict[str, str] | None) -> bool:
@@ -603,21 +521,15 @@ def _browsers_capturable(login: dict[str, str] | None) -> bool:
     Until this login's Chrome restore settled, saved windows that were not
     restored exist only in the recipe; a capture of the live windows would
     silently drop them. A capture is allowed once this login verified its
-    restore, once the user saved Chrome by hand, or once the restore placed every
-    window it paired and only left saved windows unpaired: the capture then carries those windows, tagged
-    with this login, so they stay in the recipe (and for `wsctl browser
-    reopen`) until the next login drops them. Without it the recipe would stay
-    frozen for the whole session and the next login would find the windows
-    Chrome no longer holds unpaired again.
+    restore or the user saved Chrome by hand.
     """
     return _browsers_gate(login) is not None
 
 
 def _restorable(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """The recipe an ordinary restore reads: switched-off parts and earlier logins' carried windows left out."""
-    from .browser_carry import drop_earlier
+    """The recipe an ordinary restore reads: switched-off parts left out."""
     from .workspace_switch import suppress
-    return drop_earlier(suppress(snapshot), _checkpoint_login())
+    return suppress(snapshot)
 
 
 def _carry_pending(snapshot: dict[str, Any], previous: dict[str, Any] | None,
@@ -755,14 +667,7 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     capture_browsers = gate is not None
     captured = set(categories) - ({"browsers"} if not capture_browsers else set())
     protection = placement_guard.for_capture(_seen_directory(login), previous, captured)
-    # Carried windows are not live: they never take part in matching a capture to the
-    # recipe, and a profile that holds only them is not a profile Chrome failed to show.
-    from .browser_carry import carry, carry_labels, drop_earlier, without_carried
-    from .workspace_switch import suppress
-    receipt = (_unpaired_receipt(login) or {}) if gate == "unpaired" else {}
-    prior = _browser_state(drop_earlier(suppress(copy.deepcopy(previous)), login)) if gate == "unpaired" else {}
-    live_previous = without_carried(_browser_state(previous),
-                                    carry_labels(prior, receipt, login) if gate == "unpaired" else None)
+    live_previous = _browser_state(previous)
     try:
         snapshot = _capture_all(browsers=capture_browsers, browsers_by_title=True, only=captured,
                                 **({"previous_browsers": live_previous} if capture_browsers else {}))
@@ -794,11 +699,6 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
             reason = _retain_last_good(snapshot, previous, category, failures)
             if reason is not None:
                 retained[category] = reason
-    if gate == "unpaired" and "browsers" in fresh:
-        # Saved windows this login left unpaired stay in the recipe, tagged.
-        chrome = _browser_state(snapshot)
-        if carry(chrome, prior, receipt, login):
-            _set_browser_state(snapshot, chrome)
     kept = {*AUTO_CATEGORIES, "browsers"} - captured
     for category in kept - {"browsers"}:
         field = category.replace("-", "_")
@@ -1623,401 +1523,22 @@ def _selected_browser_windows(snapshot: dict[str, Any], workspace: str | None) -
     ]
 
 
-def _restore_browsers(
-    snapshot: dict[str, Any],
-    args: argparse.Namespace,
-    *,
-    start_browser: bool = False,
-) -> int:
+def _restore_browsers(snapshot: dict[str, Any], args: argparse.Namespace, *, start_browser: bool = False) -> int:
     chrome = _browser_state(snapshot)
-    workspace_switch = getattr(args, "workspace_switch", False)
-    lifecycle_scope = workspace_switch and getattr(args, "lifecycle", False) and not start_browser
-    manual_navigation = (not start_browser and not workspace_switch
-                         and not getattr(args, "_restore_all_categories", False)
-                         and getattr(args, "category", None) == "browsers")
-    excluded = snapshot.get("_workspace_switch_exclusions")
-    blocked_profiles = snapshot.get("_workspace_switch_blocked_profiles", ())
-    cold_profiles = snapshot.get("_workspace_switch_cold_profiles", blocked_profiles)
-    if (excluded or not start_browser) and "latest_observation" in chrome:
-        # A filtered login cannot vouch for the full native profile catalog, and
-        # only a startup may prove a retained observation. Any other restore
-        # pairs the recipe like an ordinary one.
-        snapshot = copy.deepcopy(snapshot)
-        chrome = _browser_state(snapshot)
-        chrome.pop("latest_observation")
-    reconciliation = None
-    unpaired_items: list[tuple[str, str]] = []
-    reconciliation_source = snapshot
-    authority_guard = getattr(args, "lifecycle_before_effect", None) if lifecycle_scope else None
-    owner = None
-    def require_reconciliation_owner():
-        nonlocal owner, authority_guard
-        from .browser_reconciliation import reject
-        from . import operations
-        owner = operations.current()
-        if owner is None or owner.mode != "startup":
-            reject("startup operation ownership is unavailable")
-
-        def guard():
-            owner.check()
-            document = json.loads(status_path().read_text())
-            if (operations.current() != owner or not owner.matches(document)
-                    or document.get("operation_state") != "running"):
-                reject("startup operation ownership changed")
-
-        authority_guard = guard
-        guard()
-    if start_browser and not args.dry_run and "latest_observation" in chrome:
-        from .browser_reconciliation import retained_observation, reject
-        retained_observation(snapshot)  # Validate evidence before any native mutation.
-        if args.workspace is not None:
-            reject("a retained browser catalog requires full-profile verification")
-        require_reconciliation_owner()
-    selected = _selected_browser_windows(snapshot, args.workspace)
-    report_status = bool(getattr(args, "login_status", False))
-    total_windows = len(selected)
-    if report_status:
-        update_stage(
-            "browsers", "running" if selected else "skipped",
-            "Restoring Chrome workspaces" if selected else "No saved Chrome windows",
-            current=0, total=total_windows,
-        )
-    if not selected:
-        return 0
-    launched_browsers: list[str] = []
-    blocked_errors = {}
-    bootstrap = None
-    if not args.dry_run:
-        required = {str(profile.get("profile") or "Default") for profile, _window in selected}
-        if start_browser:
-            if authority_guard:
-                authority_guard()
-            def start_each(profiles):
-                # One launch, one deadline; a profile that does not connect fails only its own windows.
-                if not profiles:
-                    return []
-                return ensure_browser_profiles({**chrome, "profiles": list(profiles)}, unavailable=blocked_errors)
-
-            if cold_profiles:
-                active = chrome.get("profiles", [])
-                regular = [profile for profile in active if profile["profile"] not in cold_profiles]
-                scoped = [profile for profile in active if profile["profile"] in cold_profiles]
-                launched_browsers = start_each(regular)
-                for profile in scoped:
-                    name = profile["profile"]
-                    try:
-                        if name not in connected_profiles():
-                            launched_browsers.extend(ensure_browser_profiles(
-                                {**chrome, "profiles": [profile]}, workspace_switch=True))
-                        elif name in blocked_profiles:
-                            # Partially closed windows may still be attached.
-                            # A filtered catalog cannot claim any such window.
-                            windows = request_browser("list_windows", {}, profile=name, timeout=2)
-                            if windows != []:
-                                raise BrowserUnavailable(
-                                    "Finish the interrupted workspace switch before reconciling this live profile")
-                    except BrowserUnavailable as error:
-                        blocked_errors[name] = str(error)
-            else:
-                launched_browsers = start_each(chrome.get("profiles", []))
-            if authority_guard:
-                authority_guard()
-            for browser in launched_browsers:
-                print(f"started {browser} companion")
-        if workspace_switch:
-            try:
-                if authority_guard:
-                    authority_guard()
-                try:
-                    ensure_browser_profiles(chrome, workspace_switch=True)
-                except BrowserProfileConnectionTimeout:
-                    if not lifecycle_scope or len(selected) != 1 or args.no_place:
-                        raise
-                    bootstrap = bootstrap_browser_profile(chrome, authority_guard=authority_guard)
-            except (BrowserUnavailable, ProviderRestoreError) as error:
-                if lifecycle_scope:
-                    # Profile startup suppresses native session replay. No
-                    # restore request for this saved window has been sent.
-                    message = str(error)
-                    if isinstance(error, ProviderRestoreError):
-                        message = ("No saved Chrome window was requested; an empty bootstrap window may remain open: "
-                                   f"{error.__cause__ or error}")
-                    raise ProviderEffectNotStarted(message) from error
-                raise
-        connected = set(connected_profiles())
-        if not start_browser and not workspace_switch:
-            for name in required.intersection(blocked_profiles):
-                blocked_errors[name] = "Finish the interrupted workspace switch before restoring this profile"
-        missing = sorted(required - connected - blocked_errors.keys())
-        if missing and not start_browser:
-            message = "Chrome companion is not connected for profile(s): " + ", ".join(missing)
-            if bootstrap is not None:
-                raise ProviderRestoreError(message + "; inspect the opened Chrome bootstrap window")
-            if lifecycle_scope:
-                raise ProviderEffectNotStarted(message)
-            raise RuntimeError(message)
-        for profile_name in missing:  # At startup only this profile's windows fail.
-            blocked_errors[profile_name] = f"Chrome companion is not connected for profile {profile_name!r}"
-        for profile_name in sorted(required - blocked_errors.keys()):
-            try:
-                info = browser_companion_info(profile_name)
-                capabilities = set(info.get("capabilities", []))
-                if (
-                    int(info.get("protocol_version") or 0) < BROWSER_PROTOCOL_VERSION
-                    or not BROWSER_REQUIRED_CAPABILITIES.issubset(capabilities)
-                ):
-                    raise BrowserUnavailable(
-                        f"Chrome companion for profile {profile_name!r} is outdated; "
-                        "reload the Workspace State Companion before browser restore",
-                    )
-                if bootstrap is not None and "dispose_bootstrap_window" not in capabilities:
-                    raise BrowserUnavailable("Chrome companion lacks safe bootstrap disposal; reload the companion")
-            except BrowserUnavailable as error:
-                if not start_browser:
-                    if bootstrap is not None:
-                        raise ProviderRestoreError(f"{error}; inspect the opened Chrome bootstrap window") from error
-                    if lifecycle_scope:
-                        raise ProviderEffectNotStarted(str(error)) from error
-                    raise
-                blocked_errors[profile_name] = str(error)
-        if start_browser:
-            if report_status:
-                update_stage(
-                    "browsers", "running", "Waiting for Chrome's window and tab list to stabilize",
-                    current=0, total=total_windows,
-                )
-            wait = getattr(args, "wait", 15)
-            regular = required - set(cold_profiles) - blocked_errors.keys()
-            if regular:
-                wait_for_browser_settle(regular, timeout=wait)
-            for profile_name in sorted(required.intersection(cold_profiles) - blocked_errors.keys()):
-                try:
-                    wait_for_browser_settle({profile_name}, timeout=wait)
-                except BrowserUnavailable as error:
-                    blocked_errors[profile_name] = str(error)
-    matched = None
-    if start_browser and not args.dry_run and "latest_observation" in chrome:
-        from .browser_reconciliation import reconcile
-        authority_guard()
-        matched = reconcile(snapshot, {
-            name: request_browser("capture", {}, profile=name)
-            for name in sorted(connected_profiles())
-        })
-    elif not workspace_switch and not args.dry_run and "latest_observation" not in chrome:
-        from .browser_reconciliation import reconcile_navigation
-        # Chrome restored its own session. Pair its windows with the saved
-        # placement; a login with a parked workspace only reads the profiles
-        # of the filtered recipe.
-        saved_profiles = {str(item.get("profile") or "Default") for item in chrome.get("profiles", [])}
-        native = {}
-        for name in sorted(connected_profiles()):
-            if (excluded and name not in saved_profiles) or name in blocked_errors:
-                continue
-            try:
-                native[name] = request_browser("capture", {"runtime_identity": True}, profile=name, timeout=2)
-            except BrowserUnavailable as error:
-                # Only this profile's windows fail; they are never guessed.
-                blocked_errors.setdefault(name, f"Chrome could not be read: {error}")
-        matched = reconcile_navigation(snapshot, native, allow_elimination=start_browser)
-        if start_browser and matched is not None:
-            require_reconciliation_owner()
-    # Bind claims to the saved intent: the reconciled catalog carries live
-    # tabs, so the active tab would otherwise change the token on a re-run.
-    token_prefix = args.switch_token if workspace_switch else _browser_restore_token_prefix(snapshot)
-    if matched is not None:
-        if authority_guard:
-            authority_guard()
-        original_chrome, (chrome, reconciliation) = chrome, matched
-        snapshot = copy.deepcopy(snapshot)
-        _set_browser_state(snapshot, chrome)
-        selected = _selected_browser_windows(snapshot, args.workspace)
-        in_scope = {(str(profile.get("profile") or "Default"), str(window.get("id")))
-                    for profile, window in browser_windows(original_chrome)
-                    if args.workspace is None
-                    or str(window.get("workspace") or "").casefold() == args.workspace.casefold()}
-        unpaired_items = [
-            (str(profile_name), str(label))
-            for profile_name, labels in sorted(reconciliation.get("unpaired_windows", {}).items())
-            for label in labels if (str(profile_name), str(label)) in in_scope
-        ]
-        total_windows = len(selected) + len(unpaired_items)
-        if owner is not None:
-            reconciliation["operation_context"] = owner.to_dict()
-            authority_guard()
-            atomic_json(_startup_directory() / "browser-reconciliation.json", reconciliation)
-        if report_status:
-            update_stage("browsers", "running", "Preserving current Chrome tabs and groups at their saved destinations"
-                         if reconciliation.get("content_basis") == "current-native-session" else
-                         "Verified intact newer Chrome session; reusing original windows and groups",
-                         current=0, total=total_windows)
-    completed = 0
-    failures: list[str] = []
-    evidence: list[ProviderItemResult] = []
-    # A stalled native host answers no window of its profile: one transport failure
-    # fails the rest of that profile without another request, not one deadline each.
-    transport_down: dict[str, str] = {}
-    for profile, window in selected:
-        if authority_guard:
-            authority_guard()
-        profile_name = str(profile.get("profile") or "Default")
-        label = str(window.get("id") or "window")
-        evidence_before = len(evidence)
-        try:
-            if profile_name in blocked_errors:
-                raise BrowserUnavailable(blocked_errors[profile_name])
-            if profile_name in transport_down:
-                raise BrowserHostStalled(transport_down[profile_name])
-            restore_token = f"{token_prefix}:{profile_name}:{label}"
-            restore_catalog = chrome
-            one_window = {
-                **chrome,
-                "profiles": [{**profile, "windows": [window]}],
-            }
-            results = restore_browser(
-                one_window,
-                place=not args.no_place,
-                dry_run=args.dry_run,
-                restore_token_prefix=token_prefix,
-                restore_catalog=restore_catalog,
-                **({"observe_current_placement": True} if manual_navigation else {}),
-                **({"authority_guard": authority_guard} if authority_guard else {}),
-                **({"workspace_switch": True, "workspace": args.workspace} if workspace_switch else {}),
-                **({"allow_root_redirects": True} if lifecycle_scope and workspace_switch else {}),
-            )
-            if authority_guard:
-                authority_guard()
-            for result in results:
-                print(result.message)
-                if result.evidence is not None:
-                    evidence.append(result.evidence)
-            item_evidence = evidence[evidence_before:]
-            unsuccessful = [result for result in results if not result.success]
-            if unsuccessful:
-                if (manual_navigation and waiting_only(item_evidence)
-                        and all(item.content.state != EvidenceState.WAITING for item in item_evidence)):
-                    continue  # Observe the already submitted handoffs as one batch below.
-                raise ProviderRestoreError("; ".join(result.message for result in unsuccessful), item_evidence)
-            if bootstrap is not None:
-                if (len(item_evidence) != 1 or not item_evidence[0].success
-                        or item_evidence[0].placement.state is not EvidenceState.VERIFIED):
-                    raise ProviderRestoreError("Chrome bootstrap replacement was not fully verified", item_evidence)
-                dispose_browser_bootstrap(bootstrap, window, restore_token, authority_guard=authority_guard)
-                bootstrap = None
-            completed += 1
-            if report_status:
-                update_stage(
-                    "browsers", "running", f"Restored Chrome {profile_name}/{label}",
-                    current=completed, total=total_windows,
-                )
-        except (BrowserUnavailable, RuntimeError) as error:
-            if authority_guard:
-                authority_guard()  # Revocation aborts this worker, not just this window.
-            if isinstance(error, BrowserHostStalled):
-                transport_down.setdefault(profile_name, str(error))
-            failures.append(f"{profile_name}/{label}: {error}")
-            if bootstrap is not None:
-                failures.append("Chrome bootstrap window may remain open; inspect it before retrying")
-                for index in range(evidence_before, len(evidence)):
-                    item = evidence[index]
-                    if item.success:
-                        evidence[index] = dataclass_replace(item, attention=(*item.attention,
-                            "Chrome bootstrap cleanup was not verified"))
-            if len(evidence) == evidence_before:
-                evidence.append(ProviderItemResult("chrome", f"{profile_name}/{label}",
-                    PhaseEvidence(EvidenceState.FAILED, str(error), True)))
-            if report_status:
-                update_stage(
-                    "browsers", "running",
-                    f"Chrome {profile_name}/{label} needs attention; continuing other windows: {error}",
-                    current=completed, total=total_windows,
-                )
-    if manual_navigation and not args.dry_run:
-        from .provider_progress import observe_manual_placements
-        observed = observe_manual_placements(evidence)
-        for before, after in zip(evidence, observed):
-            if before.placement.state == EvidenceState.WAITING:
-                if after.success:
-                    completed += 1
-                if after.placement.state == EvidenceState.FAILED:
-                    failures.append(f"{after.item_id}: {after.placement.detail}")
-        evidence = observed
-    if reconciliation is not None:
-        if not failures and selected:
-            try:
-                from .browser_reconciliation import ACTION, preservation_problems, reconcile, reject
-                preserving = reconciliation.get("content_basis") == "current-native-session"
-                native = {name: request_browser("capture", {"runtime_identity": True} if preserving else {}, profile=name)
-                          for name in sorted(connected_profiles())}
-                if preserving:
-                    # Content may change during login; only a missing or retyped
-                    # paired window fails, and only its own item.
-                    try:
-                        problems = preservation_problems(chrome, native)
-                    except (TypeError, ValueError, KeyError, AttributeError):
-                        reject("current native browser state is malformed")
-                    for (profile_name, window_id), problem in sorted(
-                            problems.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))):
-                        label = next((str(item.get("id") or "window") for owner_profile, item in selected
-                                      if str(owner_profile.get("profile") or "Default") == profile_name
-                                      and item.get("_reconcile_window_id") == window_id),
-                                     f"window-{window_id}")
-                        item_id = f"{profile_name}/{label}"
-                        failures.append(f"{item_id}: {ACTION.format(reason=problem)}")
-                        # Fail only this item's evidence so the category is classified per item.
-                        failed = PhaseEvidence(EvidenceState.FAILED, problem, True)
-                        index = next((i for i, item in enumerate(evidence) if item.item_id == item_id), None)
-                        if index is None:
-                            evidence.append(ProviderItemResult("chrome", item_id, placement=failed))
-                        else:
-                            if evidence[index].success:
-                                completed -= 1  # Verified earlier, no longer bound.
-                            evidence[index] = dataclass_replace(evidence[index], placement=failed)
-                else:
-                    _checked, final_evidence = reconcile(reconciliation_source, native)
-                    if final_evidence["native_windows"] != reconciliation["native_windows"]:
-                        reject("native window identities changed during verification")
-            except (BrowserUnavailable, RuntimeError) as error:
-                failures.append(str(error))
-        for profile_name, label in unpaired_items:
-            from .browser_reconciliation import ACTION
-            reason = blocked_errors.get(profile_name) or reconciliation.get("unpaired_reasons", {}).get(profile_name)
-            if reason is None:
-                from .browser_reopen import _ineligible
-                saved_window = next(item for owner_profile, item in browser_windows(original_chrome)
-                                    if str(owner_profile.get("profile") or "Default") == profile_name
-                                    and str(item.get("id")) == label)
-                reason = ("no current native window pairs with its saved tabs unambiguously; "
-                          + (_ineligible(saved_window) or "run `wsctl browser reopen` to open it"))
-            failures.append(f"{profile_name}/{label}: " + ACTION.format(reason=reason))
-            evidence.append(ProviderItemResult("chrome", f"{profile_name}/{label}",
-                placement=PhaseEvidence(EvidenceState.FAILED, reason, True)))
-        reconciliation["state"] = ("waiting-reuse-only" if failures and waiting_only(evidence) else
-                                   "failed" if failures else "verified-reuse-only")
-        reconciliation["verified_windows"] = completed
-        reconciliation["failures"] = failures
-        if owner is not None:
-            authority_guard()
-            atomic_json(_startup_directory() / "browser-reconciliation.json", reconciliation)
-    if manual_navigation and not args.dry_run:
-        for item in evidence:
-            token = f" ({item.placement.request_id})" if item.placement.request_id else ""
-            print(f"Chrome {item.item_id} · identity {item.identity.state.value} · "
-                  f"content {item.content.state.value} · placement {item.placement.state.value}{token}")
-        if evidence:
-            print(f"Verified {completed}/{total_windows} Chrome window(s)")
-    if failures:
-        if manual_navigation and any(
-            item.placement.state == EvidenceState.WAITING
-            or any(phase.state == EvidenceState.FAILED for phase in (item.identity, item.content, item.placement))
-            for item in evidence
-        ):
-            for failure in failures:
-                print(f"Chrome {failure}", file=sys.stderr)
-            return ProviderCount(completed, evidence)
-        raise ProviderRestoreError(
-            f"Restored {completed}/{total_windows} Chrome window(s); " + "; ".join(failures), evidence,
-        )
-    return ProviderCount(len(selected) if args.dry_run else completed, evidence)
+    # At login Chrome brings back its own windows, except in a profile that has
+    # only windows of switched-off workspaces to bring.
+    cold = snapshot.get("_workspace_switch_cold_profiles", snapshot.get("_workspace_switch_blocked_profiles", ()))
+    replay = {str(profile.get("profile") or "Default") for profile in chrome.get("profiles", [])} - set(cold)
+    reporter = None
+    if getattr(args, "login_status", False):
+        def reporter(state: str, message: str, current: int, total: int) -> None:
+            update_stage("browsers", state, message, current=current, total=total)
+    switch_options = ({"workspace_switch": True, "excluded_windows": args.excluded_windows}
+                      if getattr(args, "workspace_switch", False) else {})
+    return steps.restore_rows(
+        "chrome", browser.rows(chrome, workspace=args.workspace, last_session=replay if start_browser else ()),
+        dry_run=args.dry_run, place=not getattr(args, "no_place", False), reporter=reporter,
+        desk=providers.switch_desk(args.workspace, **switch_options))
 
 
 def _targets(category: str | None) -> tuple[str, ...]:
@@ -2675,11 +2196,7 @@ def _startup_shell_capabilities(
     ):
         required.update({"list_windows", "place_window"})
     if "browsers" in pending and _selected_browser_windows(snapshot, args.workspace):
-        required.update({
-            "list_windows", "place_window", "window_state",
-            "expect_window", "expectation_status", "cancel_expectation",
-            "monitor_intent", "monitor_recovery",
-        })
+        required.update({"list_windows", "place_window"})
     if "vscode" in pending and (snapshot.get("vscode") or {}).get("windows") and not args.no_place:
         required.update({"list_windows", "place_window"})
     return required
@@ -3039,8 +2556,6 @@ def parser() -> argparse.ArgumentParser:
     add_alerts_parser(sub)
     from .workspace_switch import add_parser as add_workspace_parser
     add_workspace_parser(sub)
-    from .browser_reopen import add_parser as add_browser_parser
-    add_browser_parser(sub)
     from .lifecycle import add_parser as add_lifecycle_parser
     add_lifecycle_parser(sub)
 

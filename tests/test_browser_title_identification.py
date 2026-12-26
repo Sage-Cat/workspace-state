@@ -1,7 +1,7 @@
-"""A marker tab makes Chrome activate its window, so a unique title comes first."""
+"""A marker tab changes the window, so a unique title comes first."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from workspace_state import browser
 
@@ -43,7 +43,7 @@ class TitleIdentificationTests(unittest.TestCase):
 
     def identify(self, **kwargs):
         return browser._identify_native_window(
-            profile="Default", chrome_window_id=42, app_id="google-chrome", preserve_focus=True, **kwargs)
+            profile="Default", chrome_window_id=42, app_id="google-chrome", **kwargs)
 
     def assert_marker_fallback(self):
         native_id, identification = self.identify(timeout=0.05)
@@ -85,24 +85,8 @@ class TitleIdentificationTests(unittest.TestCase):
                 self.summaries = [[summary(42, "Field notes")], confirmation]
                 self.assert_marker_fallback()
 
-    def test_authority_abort_propagates_without_a_marker(self):
-        for passed_checks in (1, 2, 3, 4):
-            with self.subTest(passed_checks=passed_checks):
-                self.calls.clear()
-                guard = Mock(side_effect=[None] * passed_checks + [RuntimeError("revoked")])
-                with self.assertRaisesRegex(RuntimeError, "revoked"):
-                    self.identify(authority_guard=guard)
-                self.assertNotIn("identify_window", self.calls)
-
     def test_release_of_a_title_match_makes_no_request(self):
         browser._release_window_identification("Default", self.identify()[1])
-        self.assertEqual(self.calls, ["list_windows", "list_windows"])
-
-    def test_placement_moves_a_title_matched_window_without_other_requests(self):
-        with patch.object(browser, "move_window_result", return_value={"status": "verified"}) as move:
-            self.assertTrue(browser._place_browser_window(
-                profile="Default", chrome_window_id=42, app_id="google-chrome", placement={"workspace": 3}))
-        move.assert_called_once_with(9, {"workspace": 3, "stage_before_handoff": True})
         self.assertEqual(self.calls, ["list_windows", "list_windows"])
 
 

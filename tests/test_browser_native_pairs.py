@@ -7,8 +7,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workspace_state import browser
-from workspace_state.browser import BrowserUnavailable
-from workspace_state.provider_results import EvidenceState
 from test_browser_title_capture import chrome_window, native, profile
 
 SCOPE = {"boot_id": "boot-a", "login_generation": "login-a", "login_key": "key-a"}
@@ -70,19 +68,6 @@ class NativePairTests(unittest.TestCase):
         windows, shell = self.twins()
         one, two = self.capture(windows, [shell, shell])
         self.assertEqual((one["workspace_index"], two["workspace_index"]), (2, 0))
-
-    def test_exact_identification_by_a_restore_placement_is_remembered(self):
-        shell = {"active_workspace": 0, "capabilities": ["staged_placement_handoff"]}
-        with patch.object(browser, "_identify_native_window", return_value=(2, {"window_id": 12})), \
-                patch.object(browser, "capture_shell", return_value=shell), \
-                patch.object(browser, "request_browser", return_value={"released": True}), \
-                patch.object(browser, "move_window_result", return_value={"status": "verified"}):
-            browser._place_browser_window(profile="Default", chrome_window_id=12, app_id="google-chrome",
-                                          placement={"workspace": 1})
-        self.assertEqual(self.stored(), [{"profile": "Default", "window": 12, "native": 2}])
-        windows, shell = self.twins()
-        one, two = self.capture(windows, [shell, shell])
-        self.assertEqual((one["workspace_index"], two["workspace_index"]), (0, 2))
 
     def test_exact_identification_by_a_marker_capture_is_remembered(self):
         windows, shell = self.twins()
@@ -180,18 +165,6 @@ class NativePairTests(unittest.TestCase):
                     patch.object(startup, "login_key_file", return_value="key-a"):
                 self.assertIsNone(real())
 
-    def test_a_marker_that_will_not_release_is_retried_and_not_remembered(self):
-        attempts = []
-
-        def release(profile, identification):
-            attempts.append(identification["token"])
-            raise BrowserUnavailable("release timed out")
-        with patch.object(browser, "_release_window_identification", side_effect=release):
-            item, _calls = self.restore(lambda **kwargs: (2, {"window_id": 7, "token": "t"}))
-        self.assertEqual(attempts, ["t", "t"])
-        self.assertEqual(self.stored(), [])
-        self.assertIn("placement unknown", item.message)
-
     def test_the_memory_is_bounded_and_replaces_stale_pairs(self):
         for index in range(browser.NATIVE_PAIR_LIMIT + 5):
             self.remember((index, 1000 + index))
@@ -200,47 +173,6 @@ class NativePairTests(unittest.TestCase):
                                              "native": 1000 + browser.NATIVE_PAIR_LIMIT + 4})
         self.remember((7, 5000), (8, 5000))
         self.assertEqual([p["window"] for p in self.stored() if p["native"] == 5000], [8])
-
-    saved_window = {"id": "window-1", "type": "normal", "incognito": False, "state": "normal", "groups": [],
-                    "placement_ambiguous": True, "_reconcile_window_id": 7,
-                    "tabs": [{"url": "https://example.test/a", "title": "T", "pinned": False,
-                              "active": True, "group": None}]}
-
-    def restore(self, identify):
-        saved = {"profiles": [{"profile": "Default", "windows": [deepcopy(self.saved_window)]}]}
-        calls = []
-
-        def request(action, payload=None, **_kwargs):
-            calls.append(action)
-            if action == "restore_window":
-                return {"window_id": 7, "urls_restored": True, "reused": True, "created": False}
-            return {"released": True}
-        with patch.object(browser, "request_browser", side_effect=request), \
-                patch.object(browser, "_identify_native_window", side_effect=identify), \
-                patch.object(browser, "_place_browser_window", side_effect=AssertionError("moved")), \
-                patch.object(browser, "move_window_result", side_effect=AssertionError("moved")):
-            item, = browser.restore_browser(saved, place=True, restore_catalog=saved)
-        return item, calls
-
-    def test_login_identifies_an_unplaced_window_only_to_remember_it(self):
-        item, calls = self.restore(lambda **kwargs: (2, {"window_id": 7, "token": "t"}))
-        self.assertEqual(self.stored(), [{"profile": "Default", "window": 7, "native": 2}])
-        self.assertEqual(calls, ["restore_window", "release_window_identification"])
-        self.assertEqual(item.evidence.placement.state, EvidenceState.SKIPPED)
-        self.assertIn("placement unknown", item.message)
-
-    def test_a_failed_login_identification_changes_nothing(self):
-        baseline, _ = self.restore(lambda **kwargs: (2, {"window_id": 7, "token": "t"}))
-        for error in (BrowserUnavailable("no map"), OSError("gone"), RuntimeError("odd")):
-            with self.subTest(error=error):
-                self.directory.joinpath(browser.NATIVE_PAIR_FILE).unlink(missing_ok=True)
-
-                def fail(**_kwargs):
-                    raise error
-                item, _calls = self.restore(fail)
-                self.assertEqual((item.message, item.success, item.evidence.to_dict()),
-                                 (baseline.message, baseline.success, baseline.evidence.to_dict()))
-                self.assertEqual(self.stored(), [])
 
 
 if __name__ == "__main__":

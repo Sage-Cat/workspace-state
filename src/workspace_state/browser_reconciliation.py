@@ -1,8 +1,4 @@
-"""Read-only proof for a retained recipe's newer, intact native browser session.
-
-This selects a reuse-only startup input; it never saves/adopts a checkpoint.
-The old recipe remains canonical until a separate successful capture.
-"""
+"""What tells Chrome windows apart, and the evidence a kept capture carries."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -11,26 +7,22 @@ import hashlib
 import json
 import math
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from urllib.parse import unquote_to_bytes, urlsplit
 from uuid import UUID
 
 from .provider_results import ADVISORY_PREFIX
+
+# Pages Chrome does not bring back on its own.
+_BLANK_PAGES = frozenset({"chrome://newtab", "chrome://new-tab-page", "chrome://whats-new"})
 
 
 class ReconciliationRequired(RuntimeError):
     pass
 
 
-ACTION = ("Browser reconciliation needs review: {reason}. Current windows, tabs and groups were "
-          "preserved; no replacement was created. Compare the saved recipe with the current Chrome "
-          "windows, then save the current desktop if it is the wanted baseline.")
-
-
 def reject(reason):
-    error = ReconciliationRequired(ACTION.format(reason=reason))
-    error.reason = reason
-    raise error
+    raise ReconciliationRequired(reason)
 
 
 def _plain(value):
@@ -81,18 +73,6 @@ def window_signature(window, *, ignore_group_collapse=False):
                       separators=(",", ":"), ensure_ascii=False)
 
 
-def navigation_signature(window):
-    """Placement equivalence only: keep every HTTP(S) URL byte before '#'."""
-    value = deepcopy(window)
-    for tab in value.get("tabs", []):
-        url = tab.get("url")
-        if isinstance(url, str):
-            parsed = urlsplit(url)
-            if parsed.scheme in {"http", "https"} and parsed.netloc:
-                tab["url"] = url.partition("#")[0]
-    return window_signature(value)
-
-
 def _form_decode(text):
     if re.search(r"%(?![0-9A-Fa-f]{2})", text):
         return None
@@ -125,8 +105,7 @@ def same_restored_url(saved, found):
     After Chrome opens a saved HTTP(S) address, the server can re-encode the
     query (`%20` as `+`) and a script can rewrite the fragment, reorder the
     parameters or drop those it has used. The scheme, host and path stay byte
-    for byte, and no parameter is new or has another value. The extension's
-    sameRestoredUrl applies the same rule.
+    for byte, and no parameter is new or has another value.
     """
     if saved == found:
         return True
@@ -141,423 +120,6 @@ def same_restored_window(saved, found):
         if same_restored_url(original["url"], tab["url"]):
             tab["url"] = original["url"]
     return window_signature(value) == window_signature(saved)
-
-
-def _same_origin_root_redirect(saved: str, found: str) -> bool:
-    try:
-        before, after = urlsplit(saved), urlsplit(found)
-        def origin(url):
-            return url.scheme, url.hostname, url.port if url.port is not None else (443 if url.scheme == "https" else 80)
-        return (before.scheme in {"http", "https"} and before.hostname is not None
-                and origin(before) == origin(after) and before.path not in {"", "/"}
-                and after.path == "/" and not after.query and not after.fragment
-                and all(url.username is None and url.password is None for url in (before, after)))
-    except ValueError:
-        return False
-
-
-def claimed_redirects(window: dict, values: list) -> tuple:
-    """Validate a companion's exact scoped navigation evidence, never a pairing rule."""
-    if not isinstance(values, list):
-        raise ValueError("Invalid Chrome redirect evidence")
-    if not values:
-        return ()
-    tabs = window["tabs"]
-    result = []
-    for row in values:
-        if (not isinstance(row, dict) or set(row) != {"index", "saved", "found"}
-                or type(row["index"]) is not int or not 0 <= row["index"] < len(tabs)
-                or row["saved"] != tabs[row["index"]]["url"] or not isinstance(row["found"], str)
-                or not _same_origin_root_redirect(row["saved"], row["found"])
-                or any(row["index"] == item[0] for item in result)):
-            raise ValueError("Invalid Chrome redirect evidence")
-        result.append((row["index"], row["saved"], row["found"]))
-    return tuple(result)
-
-
-def same_claimed_redirected_window(saved: dict, found: dict, redirects: tuple) -> bool:
-    """Compare an already identity-bound window using only its proven redirects."""
-    value = deepcopy(found)
-    if len(value["tabs"]) != len(saved["tabs"]):
-        return False
-    for index, expected, actual in redirects:
-        if saved["tabs"][index]["url"] != expected or value["tabs"][index]["url"] != actual:
-            return False
-        value["tabs"][index]["url"] = expected
-    return (same_restored_window(saved, value)
-            and [i for i, tab in enumerate(saved["tabs"]) if tab.get("active")]
-            == [i for i, tab in enumerate(value["tabs"]) if tab.get("active")])
-
-
-# Pages Chrome does not reopen on its own; pairing ignores them when ungrouped and unpinned.
-_UNRESTORED_PAGES = frozenset({"chrome://newtab", "chrome://new-tab-page", "chrome://whats-new"})
-
-
-def _pairing_view(window):
-    """Window as pairing sees it: without loose, unpinned pages Chrome never restores.
-
-    Only for pairing; the original window is what callers keep. A window that
-    would be left without tabs stays as it is.
-    """
-    tabs = window.get("tabs") if isinstance(window, dict) else None
-    if not isinstance(tabs, list):
-        return window
-
-    def ignored(tab):
-        return (isinstance(tab, dict) and isinstance(tab.get("url"), str)
-                and tab.get("group") is None and not tab.get("pinned")
-                and tab["url"].rstrip("/").lower() in _UNRESTORED_PAGES)
-
-    kept = [tab for tab in tabs if not ignored(tab)]
-    if not kept or len(kept) == len(tabs):
-        return window
-    return {**window, "tabs": kept}
-
-
-def _pair_navigation(window):
-    return navigation_signature(_pairing_view(window))
-
-
-def _pair_exact(window):
-    return window_signature(_pairing_view(window))
-
-
-def _placement_signature(window):
-    placement = {key: window.get(key) for key in (
-        "workspace", "workspace_index", "monitor", "geometry", "geometry_relative", "state")}
-    placement["monitor_intent"] = window.get("monitor_intent") or None
-    return digest(placement)
-
-
-def _runtime_identity(window):
-    identity = window.get("runtime_identity")
-    if (type(window.get("runtime_window_id")) is not int or not isinstance(identity, dict)
-            or not isinstance(identity.get("tabs"), list) or not isinstance(identity.get("groups"), list)
-            or len(identity["tabs"]) != len(window["tabs"])
-            or len(identity["groups"]) != len(window["groups"])
-            or any(not isinstance(tab, list) or len(tab) != 2
-                   or any(type(item) is not int for item in tab) for tab in identity["tabs"])
-            or any(type(group) is not int or group < 0 for group in identity["groups"])
-            or len({tab[0] for tab in identity["tabs"]}) != len(identity["tabs"])
-            or len(set(identity["groups"])) != len(identity["groups"])):
-        reject("current tab/group identities are incomplete")
-    return identity
-
-
-def _url_multiset(window):
-    """Tab URLs without HTTP(S) fragments; other schemes stay exact."""
-    urls = Counter()
-    for tab in window.get("tabs", []):
-        url = tab.get("url") if isinstance(tab, dict) else None
-        if isinstance(url, str) and url:
-            parsed = urlsplit(url)
-            web = parsed.scheme in {"http", "https"} and parsed.netloc
-            urls[url.partition("#")[0] if web else url] += 1
-    return urls
-
-
-def _window_kind(window):
-    return window.get("type"), bool(window.get("incognito"))
-
-
-def _by_runtime_id(window):
-    value = window.get("runtime_window_id")
-    return value if type(value) is int else -1
-
-
-def _overlap_pairs(expected, native, *, allow_elimination=True):
-    """Pair saved and native windows whose shared tab URLs single each other out.
-
-    Chrome owns tabs and groups and may restore newer content than the saved
-    recipe. Windows with identical navigation and one saved destination pair
-    first. A remaining pair needs the strictly largest URL overlap from both
-    sides, recomputed after each pairing, and the same window type. Placement
-    is reversible, so the last window left on each side pairs by elimination.
-    Return `(pairs, unpaired_saved, unpaired_native)`: windows that stay
-    ambiguous or unmatched are left over rather than guessed. Pairing ignores
-    loose pages Chrome does not restore (`_pairing_view`). A navigation group whose
-    windows are all exactly equal on both sides is interchangeable, as in
-    `_bucket_pairs`: equal counts pair in stable order even for different
-    destinations; a mixed group is left to the overlap rules. When nothing pairs, or
-    windows that are not exactly equal on both sides (say, native
-    windows that differ only by a fragment) would share two destinations,
-    every window is left over.
-    """
-    old = sorted(expected, key=lambda window: str(window.get("id")))
-    live = sorted(native, key=_by_runtime_id)
-    pairs = []
-    complete = len(old) == len(live)
-    old_buckets, live_buckets = defaultdict(list), defaultdict(list)
-    for window in old:
-        old_buckets[_pair_navigation(window)].append(window)
-    for window in live:
-        live_buckets[_pair_navigation(window)].append(window)
-    exact_pairs = set()
-    for signature, originals in old_buckets.items():
-        current = live_buckets.get(signature, [])
-        if len(current) != len(originals):
-            continue
-        if len({_placement_signature(window) for window in originals}) == 1:
-            pairs += zip(originals, current)
-            continue
-        # Only a bucket whose windows all share one exact signature on both
-        # sides is interchangeable; a mixed bucket goes on to the overlap rules.
-        if len({_pair_exact(window) for window in originals + current}) == 1:
-            matched = list(zip(originals, current))
-            pairs += matched
-            exact_pairs.update((id(saved), id(live)) for saved, live in matched)
-    paired = {id(window) for pair in pairs for window in pair}
-    old = [window for window in old if id(window) not in paired]
-    live = [window for window in live if id(window) not in paired]
-    urls = {id(window): _url_multiset(_pairing_view(window)) for window in old + live}
-
-    def score(saved, current):
-        if _window_kind(saved) != _window_kind(current):
-            return 0
-        return sum((urls[id(saved)] & urls[id(current)]).values())
-
-    navigation = {id(window): _pair_navigation(window) for window in live}
-    while old and live:
-        for saved in old:
-            scores = [(score(saved, current), current) for current in live]
-            best = max(value for value, _current in scores)
-            winners = [current for value, current in scores if value == best]
-            # A tie is harmless only between interchangeable native windows
-            # and between saved windows bound for one destination.
-            if (best == 0 or (not complete and len(winners) != 1)
-                    or len({navigation[id(current)] for current in winners}) != 1):
-                continue
-            if any(score(other, winners[0]) >= best
-                   and (not complete or _placement_signature(other) != _placement_signature(saved))
-                   for other in old if other is not saved):
-                continue
-            pairs.append((saved, winners[0]))
-            old = [window for window in old if window is not saved]
-            live = [window for window in live if window is not winners[0]]
-            break
-        else:
-            break
-    if (allow_elimination and len(old) == 1 and len(live) == 1
-            and _window_kind(old[0]) == _window_kind(live[0])):
-        pairs.append((old[0], live[0]))
-        old, live = [], []
-    destinations = defaultdict(set)
-    for saved, current in pairs:
-        if (id(saved), id(current)) in exact_pairs:
-            continue  # Exactly equal windows on both sides are interchangeable.
-        destinations[_pair_navigation(current)].add(_placement_signature(saved))
-    if not pairs or any(len(places) > 1 for places in destinations.values()):
-        return [], sorted(expected, key=lambda window: str(window.get("id"))), sorted(native, key=_by_runtime_id)
-    return pairs, old, live
-
-
-def _bucket_pairs(old_buckets, live_buckets):
-    """Pair windows whose navigation matches; only exactly equal windows are interchangeable."""
-    pairs, old_left, live_left = [], [], []
-    for signature, originals in old_buckets.items():
-        lives = sorted(live_buckets[signature], key=_by_runtime_id)
-        originals = sorted(originals, key=lambda window: str(window["id"]))
-        if len({_placement_signature(window) for window in originals}) == 1:
-            pairs += zip(originals, lives)
-            continue
-        # Different destinations: windows that differ only by a fragment cannot
-        # be told apart, but exactly equal windows may be assigned in stable order.
-        exact_old, exact_live = defaultdict(list), defaultdict(list)
-        for window in originals:
-            exact_old[_pair_exact(window)].append(window)
-        for window in lives:
-            exact_live[_pair_exact(window)].append(window)
-        for exact, olds in exact_old.items():
-            current = exact_live.pop(exact, [])
-            if len(current) == len(olds):
-                pairs += zip(olds, current)
-            else:
-                old_left += olds
-                live_left += current
-        live_left += [window for rest in exact_live.values() for window in rest]
-    return pairs, old_left, live_left
-
-
-def _pair_profile(expected, native, allow_elimination):
-    """Return the (saved, native) pairs and the saved windows left unpaired."""
-    ids = [window.get("runtime_window_id") for window in native["windows"]]
-    labels = [window.get("id") for window in expected["windows"]]
-    if (any(type(value) is not int for value in ids) or len(set(ids)) != len(ids)
-            or any(not isinstance(label, str) or not label for label in labels)
-            or len(set(labels)) != len(labels)):
-        reject("current placement identities are ambiguous")
-    old_buckets, live_buckets = defaultdict(list), defaultdict(list)
-    for window in expected["windows"]:
-        old_buckets[_pair_navigation(window)].append(window)
-    for window in native["windows"]:
-        live_buckets[_pair_navigation(window)].append(window)
-    if (set(old_buckets) != set(live_buckets) or any(
-            len(old_buckets[key]) != len(live_buckets[key]) for key in old_buckets)):
-        pairs, old_left, _live_left = _overlap_pairs(
-            expected["windows"], native["windows"], allow_elimination=allow_elimination)
-    else:
-        pairs, old_left, _live_left = _bucket_pairs(old_buckets, live_buckets)
-    for _saved, live in pairs:
-        _runtime_identity(live)  # Incomplete evidence of one window fails this profile only.
-    return pairs, old_left
-
-
-def reconcile_navigation(snapshot, native_profiles, *, allow_elimination=True):
-    """Bind a native catalog to saved placement, never to old content.
-
-    A profile whose windows differ only in HTTP(S) fragments, or not at all,
-    pairs by its navigation buckets. Otherwise each native window pairs with the
-    saved window whose tab URLs single it out (see `_overlap_pairs`); this
-    attempt then places the current native tabs and groups at the saved
-    destination. Saved windows that stay unpaired, including every window of a
-    profile where nothing pairs or whose native catalog is unavailable, are
-    listed in the receipt's `unpaired_windows`. Extra native windows are left
-    untouched. Only a retained observation, which keeps its separate exact
-    contract, is not reconciled here.
-    """
-    saved = browser_state(snapshot)
-    if "latest_observation" in saved:
-        return None  # Retained-capture evidence keeps its separate exact contract.
-    profiles = profiles_by_name(saved)
-    result = deepcopy(saved)
-    result_profiles = profiles_by_name(result)
-    mappings = {}
-    unpaired = {}
-    reasons = {}
-    for name, expected in profiles.items():
-        native = native_profiles.get(name)
-        if (not isinstance(native, dict) or any(native.get(key) != expected.get(key)
-                for key in ("profile", "profile_directory", "app_id"))
-                or not isinstance(native.get("windows"), list)):
-            matched, left = [], list(expected["windows"])
-        else:
-            # Evidence that cannot be trusted fails this profile's windows only.
-            try:
-                matched, left = _pair_profile(expected, native, allow_elimination)
-            except ReconciliationRequired as error:
-                matched, left = [], list(expected["windows"])
-                reasons[name] = getattr(error, "reason", str(error))
-        by_label = {window["id"]: window for window in result_profiles[name]["windows"]}
-        mappings[name] = {}
-        if left:
-            gone = {window["id"] for window in left}
-            unpaired[name] = sorted(gone)
-            result_profiles[name]["windows"] = [
-                window for window in result_profiles[name]["windows"] if window["id"] not in gone]
-        for old, live in matched:
-            target = by_label[old["id"]]
-            if navigation_signature(old) != navigation_signature(live):
-                # Only this attempt's catalog carries the current native content;
-                # the canonical recipe stays unchanged.
-                target["tabs"] = deepcopy(live["tabs"])
-                target["groups"] = deepcopy(live["groups"])
-            target["_reconcile_window_id"] = live["runtime_window_id"]
-            target["_preserve_current_content"] = True
-            target["_runtime_identity"] = deepcopy(_runtime_identity(live))
-            mappings[name][old["id"]] = live["runtime_window_id"]
-    # A profile without a paired window has nothing to bind; its saved windows
-    # are reported as unpaired.
-    result["profiles"] = [profile for profile in result["profiles"] if profile["windows"]]
-    return result, {"schema_version": 1, "state": "matched-reuse-only",
-                    "content_basis": "current-native-session",
-                    "source_checkpoint_digest": digest(snapshot),
-                    "source_browser_digest": recipe_digest(saved),
-                    "native_windows": mappings, "unpaired_windows": unpaired,
-                    "unpaired_reasons": reasons, "canonical_checkpoint_changed": False}
-
-
-def can_recreate_ungrouped(saved, pairs_by_profile, native_profiles):
-    """Check that every live window of a saved profile is paired and none shares this slot's URLs."""
-    saved_urls = _url_multiset(saved)
-    if not saved_urls:
-        return False
-    for name, native in native_profiles.items():
-        windows = native["windows"]
-        ids = [window["runtime_window_id"] for window in windows]
-        if name in pairs_by_profile:  # A profile outside the recipe only has to be URL-disjoint.
-            paired_ids = pairs_by_profile[name].values()
-            if len(ids) != len(paired_ids) or set(ids) != set(paired_ids):
-                return False
-        if any(saved_urls & _url_multiset(window) for window in windows):
-            return False
-    return True
-
-
-def same_native_inventory(previous, current):
-    """Verify the capture's profile, window IDs, tab identities and exact content."""
-    if (not isinstance(current, dict) or not isinstance(current.get("windows"), list)
-            or any(previous.get(key) != current.get(key)
-                   for key in ("profile", "profile_directory", "app_id"))):
-        return False
-
-    def inventory(profile):
-        return sorted((
-            window["runtime_window_id"], window_signature(window), digest(_runtime_identity(window)),
-        ) for window in profile["windows"])
-
-    try:
-        return inventory(previous) == inventory(current)
-    except (KeyError, TypeError, ValueError):
-        return False
-
-
-def _window_binding_problem(saved, live_windows):
-    """Return why a paired native window no longer binds, or None.
-
-    Chrome window IDs are unique within a browser session, so after pairing only
-    the ID, type and incognito flag matter; tab content may change freely.
-    """
-    window = next((item for item in live_windows
-                   if isinstance(item, dict) and item.get("runtime_window_id") == saved.get("_reconcile_window_id")), None)
-    if window is None:
-        return "current native window is missing"
-    if _window_kind(window) != _window_kind(saved):
-        return "current native window type changed"
-    return None
-
-
-def preservation_window_problem(catalog, native_profiles, profile_name, window_id):
-    """Return a problem for one preserved window, or None. Other windows are ignored."""
-    expected = profiles_by_name(catalog).get(profile_name)
-    if expected is None:
-        return "current native profile is unknown"
-    actual = native_profiles.get(profile_name)
-    if not isinstance(actual, dict):
-        return "current native profile is unavailable"
-    if any(actual.get(key) != expected.get(key) for key in ("profile", "profile_directory", "app_id")):
-        return "current native profile identity changed"
-    saved = next((item for item in expected["windows"] if item.get("_reconcile_window_id") == window_id), None)
-    if saved is None:
-        return "current native window is not in the preserved catalog"
-    live = actual.get("windows")
-    return _window_binding_problem(saved, live if isinstance(live, list) else [])
-
-
-def preservation_problems(catalog, native_profiles):
-    """Map (profile, native window id) to a problem for every unbound catalog window."""
-    problems = {}
-    for name, expected in profiles_by_name(catalog).items():
-        for saved in expected["windows"]:
-            window_id = saved.get("_reconcile_window_id")
-            problem = preservation_window_problem(catalog, native_profiles, name, window_id)
-            if problem:
-                problems[(name, window_id)] = problem
-    return problems
-
-
-def verify_navigation_reconciliation(catalog, native_profiles, profile_name=None, window_id=None):
-    """Revalidate paired native windows without comparing tab content.
-
-    With `profile_name` and `window_id` only that window is checked; otherwise
-    every catalog window is, and the first problem is rejected.
-    """
-    if profile_name is not None:
-        problem = preservation_window_problem(catalog, native_profiles, profile_name, window_id)
-        if problem:
-            reject(problem)
-        return
-    for problem in preservation_problems(catalog, native_profiles).values():
-        reject(problem)
 
 
 def profiles_by_name(state):
@@ -591,20 +153,6 @@ def recipe_digest(saved):
     return digest(recipe)
 
 
-def capture_observation(snapshot, recipe, observed):
-    """Bind new captures to their own transaction and exact browser payload."""
-    context = snapshot.get("capture_context") or {}
-    if context.get("schema_version") == 2:
-        return {"schema_version": 2, "capture_id": context.get("capture_id"),
-                "captured_at": context.get("completed_at"),
-                "browser_digest": digest(observed), "retained_recipe_digest": recipe_digest(recipe),
-                "browser_state": observed}
-    # Readability for callers replaying a legacy capture; the consumer requires
-    # original shutdown producer evidence, never timestamp proximity alone.
-    return {"schema_version": 1, "captured_at": str(snapshot.get("created_at", "")),
-            "browser_state": observed}
-
-
 def _capture_evidence(snapshot, saved):
     if WITNESS_KEY not in snapshot:
         from .checkpoint import category_digest
@@ -625,6 +173,60 @@ def _capture_evidence(snapshot, saved):
             or not isinstance(witness.get("capture_evidence"), dict)):
         reject("the preserved browser capture witness is invalid or obsolete")
     return witness["capture_evidence"]
+
+
+def _content(urls):
+    return [url for url in urls if url.rstrip("/").lower() not in _BLANK_PAGES] or urls
+
+
+def _shared(saved, found):
+    """How many saved tabs the open ones show."""
+    rest = list(found)
+    count = 0
+    for url in saved:
+        for index, other in enumerate(rest):
+            if same_restored_url(url, other):
+                del rest[index]
+                count += 1
+                break
+    return count
+
+
+def pair_windows(saved, open_windows):
+    """Which open Chrome window each saved one is, as {saved key: window id}.
+
+    `open_windows` is the companion's window list. A window is the saved one when
+    more than half of the tabs of both agree; the closest pairs go first, and
+    windows that look the same are taken in order.
+    """
+    candidates = []
+    for order, (key, window) in enumerate(saved.items()):
+        kind = (window.get("type") or "normal", bool(window.get("incognito")))
+        old = _content([str(tab.get("url") or "") for tab in window.get("tabs") or []])
+        for other in open_windows:
+            if (other.get("type") or "normal", bool(other.get("incognito"))) != kind:
+                continue
+            new = _content(other.get("tabs") or [])
+            count = _shared(old, new)
+            if 2 * count > (total := max(len(old), len(new))):
+                candidates.append((-count / total, -count, order, other["id"], key))
+    result = {}
+    for *_, window_id, key in sorted(candidates, key=lambda item: item[:4]):
+        if key not in result and window_id not in result.values():
+            result[key] = window_id
+    return result
+
+
+def _url_multiset(window):
+    """Tab URLs without HTTP(S) fragments; other schemes stay exact."""
+    urls = Counter()
+    for tab in window.get("tabs", []):
+        url = tab.get("url") if isinstance(tab, dict) else None
+        if isinstance(url, str) and url:
+            parsed = urlsplit(url)
+            web = parsed.scheme in {"http", "https"} and parsed.netloc
+            urls[url.partition("#")[0] if web else url] += 1
+    return urls
 
 
 def _timestamp(value):
@@ -859,15 +461,6 @@ def observation_witness(snapshot):
             "capture_evidence": deepcopy(evidence)}
 
 
-def retained_observation(snapshot):
-    """Return eligible evidence, rejecting stale/unbound observations without mutation."""
-    saved = browser_state(snapshot)
-    if "latest_observation" not in saved:
-        return None
-    evidence = _capture_evidence(snapshot, saved)
-    return _validated_observation(snapshot, evidence)
-
-
 def _validated_observation(snapshot, evidence):
     saved = browser_state(snapshot)
     observation = saved["latest_observation"]
@@ -920,39 +513,3 @@ def _validated_observation(snapshot, evidence):
     return deepcopy(observed)
 
 
-def reconcile(snapshot, native_profiles):
-    """Exact full-catalog bijection; overlap/count/ordinal guesses never authorize reuse."""
-    observed = retained_observation(snapshot)
-    if observed is None:
-        return None
-    profiles = profiles_by_name(observed)
-    if set(native_profiles) != set(profiles):
-        reject("the complete native profile inventory differs")
-    mappings = {}
-    for name, expected in profiles.items():
-        native = native_profiles[name]
-        if any(native.get(key) != expected.get(key) for key in ("profile", "profile_directory", "app_id")):
-            reject("native profile identity differs")
-        live = native.get("windows", [])
-        if len(live) != len(expected["windows"]):
-            reject("native window counts differ from the newer observation")
-        by_signature = {}
-        ids = set()
-        for window in live:
-            signature = window_signature(window)
-            identity = window.get("runtime_window_id")
-            if type(identity) is not int or identity in ids or signature in by_signature:
-                reject("native windows have ambiguous identities")
-            ids.add(identity)
-            by_signature[signature] = identity
-        for window in expected["windows"]:
-            signature = window_signature(window)
-            if signature not in by_signature:
-                reject("native URLs or group structure differ from the newer observation")
-            window["_reconcile_window_id"] = by_signature.pop(signature)
-        mappings[name] = {w["id"]: w["_reconcile_window_id"] for w in expected["windows"]}
-    return observed, {"schema_version": 1, "state": "matched-reuse-only",
-                      "source_checkpoint_digest": digest(snapshot),
-                      "observation_digest": digest(snapshot.get("browsers", {}).get("google_chrome", {}).get("latest_observation")),
-                      "native_windows": mappings,
-                      "canonical_checkpoint_changed": False}
