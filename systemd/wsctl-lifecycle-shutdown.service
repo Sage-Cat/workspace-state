@@ -1,5 +1,5 @@
 [Unit]
-Description=Bounded final lifecycle checkpoint at GNOME session end
+Description=Save the open workspaces when the GNOME session ends
 DefaultDependencies=no
 Requisite=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target
 After=gnome-session-manager.target org.gnome.Shell@wayland.service graphical-session.target

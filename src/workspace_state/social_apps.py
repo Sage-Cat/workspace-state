@@ -172,9 +172,10 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
         if native_window_ids is not None:
             # An updater's window is not the app's; a save keeps the app's previous windows.
             scoped = [window for window in scoped if not updater(app, window)]
-        displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
-        for window in displayed:
+        for window in scoped:
+            if native_window_ids is None and window.get("state") == "minimized":
+                continue  # The older commands save it as an app without a window.
             placement = {key: window.get(key) for key in (
                 "workspace", "monitor", "monitor_identity", "monitor_intent",
                 "monitor_geometry", "geometry", "geometry_relative", "state",
@@ -295,7 +296,7 @@ def validate_social_apps(records: Any) -> None:
             identity = placement.get("monitor_intent") or placement.get("monitor_identity")
             if not isinstance(identity, dict) or not any(identity.get(key) for key in ("edid_hash", "serial", "connector")):
                 raise ValueError(f"Social app window lacks a display identity: {app_id}")
-            if placement.get("state") not in {"normal", "maximized", "fullscreen"}:
+            if placement.get("state") not in {"normal", "minimized", "maximized", "fullscreen"}:
                 raise ValueError(f"Invalid displayed social app window state: {app_id}")
             notebook = placement.get("trilium_dir")
             if notebook is not None and (not isinstance(notebook, str) or not notebook.startswith("/") or "\0" in notebook):

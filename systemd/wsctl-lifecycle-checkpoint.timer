@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically checkpoint enabled workspaces during the graphical session
+Description=Save the open workspaces every five minutes
 DefaultDependencies=no
 PartOf=graphical-session.target
 Requisite=graphical-session.target

@@ -6,9 +6,7 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -141,27 +139,14 @@ class ShutdownClientTests(unittest.TestCase):
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
-        self.controller = types.ModuleType("workspace_state.lifecycle")
-        self.controller.owner_conflicts = Mock(return_value=[])
-        self.enterContext(patch.dict(sys.modules, {"workspace_state.lifecycle": self.controller}))
         self.configured = self.enterContext(patch.object(lifecycle_store, "configured", return_value=True))
         self.run_client = self.enterContext(patch.object(lifecycle_shutdown, "_run_client", return_value=0))
 
-    def test_condition_disabled_does_not_consult_or_start_owner(self):
+    def test_only_an_enabled_lifecycle_registers(self):
+        self.assertEqual(lifecycle_shutdown.main(["--check"]), 0)
         self.configured.return_value = False
         self.assertEqual(lifecycle_shutdown.main(["--check"]), 1)
         self.assertEqual(lifecycle_shutdown.main([]), 0)
-        self.controller.owner_conflicts.assert_not_called()
-        self.run_client.assert_not_called()
-
-    def test_condition_conflict_refuses_registration(self):
-        self.controller.owner_conflicts.return_value = ["legacy startup still enabled"]
-        self.assertEqual(lifecycle_shutdown.main(["--check"]), 1)
-        self.assertEqual(lifecycle_shutdown.main([]), 0)
-        self.run_client.assert_not_called()
-
-    def test_condition_is_read_only_when_enabled_and_conflict_free(self):
-        self.assertEqual(lifecycle_shutdown.main(["--check"]), 0)
         self.run_client.assert_not_called()
 
     def test_malformed_configuration_fails_closed(self):
@@ -197,6 +182,10 @@ class UnitTests(unittest.TestCase):
                 self.assertNotIn(" enable ", data)
         self.assertIn("wsctl lifecycle login", units[SERVICE_NAMES[0]])
         self.assertIn("wsctl lifecycle checkpoint --auto", units[SERVICE_NAMES[1]])
+        # wsctl ends by itself after three minutes; yellow results are no failure.
+        self.assertIn("TimeoutStartSec=4min\n", units[SERVICE_NAMES[0]])
+        self.assertIn("SuccessExitStatus=3\n", units[SERVICE_NAMES[0]])
+        self.assertIn("TimeoutStartSec=1min\n", units[SERVICE_NAMES[1]])
         self.assertIn("OnActiveSec=2min", units[SERVICE_NAMES[2]])
         self.assertIn("OnUnitInactiveSec=5min", units[SERVICE_NAMES[2]])
         self.assertIn("KillMode=mixed", units[SERVICE_NAMES[3]])

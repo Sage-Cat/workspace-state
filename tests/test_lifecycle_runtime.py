@@ -1,228 +1,95 @@
+from __future__ import annotations
+
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
-from unittest.mock import patch, Mock
+import unittest
+from unittest.mock import patch
 
-from workspace_state import lifecycle_runtime as runtime
-from workspace_state.lifecycle_store import Application, Workspace, StateError
+from workspace_state import lifecycle_runtime as runtime, util
+from workspace_state.lifecycle_store import Application, Workspace
+from workspace_state.steps import NotDone
+from workspace_state.util import CommandError
+
+USER = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
 
 
-class RuntimeTests(TestCase):
+class RuntimeTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.root_patch = patch.object(runtime, "CGROUP_ROOT", self.root)
-        self.root_patch.start()
-        self.addCleanup(self.root_patch.stop)
-        self.boot_patch = patch.object(runtime, "boot_id", return_value="boot")
-        self.boot_patch.start()
-        self.addCleanup(self.boot_patch.stop)
-        self.ws = Workspace("writing", "Writing")
-        self.app = Application("worker", self.ws.id, ("/usr/bin/sleep", "10"), stateless=True)
-        self.plan = runtime.prepare_launch(self.ws, self.app)
-        self.group = f"/user.slice/user@1000.service/{self.plan['slice']}/{self.plan['unit']}"
-        self.directory = self.root / self.group.lstrip("/")
-        self.directory.mkdir(parents=True)
-        (self.directory / "cgroup.events").write_text("populated 1\nfrozen 0\n")
-        (self.directory / "memory.current").write_text("16384\n")
-        self.properties = {"LoadState": "loaded", "ActiveState": "active", "InvocationID": "a" * 32,
-                           "ControlGroup": self.group, "Slice": self.plan["slice"], "Transient": "yes",
-                           "SendSIGKILL": "no", "KillMode": "control-group", "Restart": "no", "Type": "exec", "ExitType": "cgroup"}
-        self.receipt = {**self.plan, "state": "running", "invocation_id": "a" * 32, "control_group": self.group}
+        self.workspace = Workspace("writing", "Writing", background_io_weight=30)
+        self.app = Application("worker", "writing", ("/usr/bin/sleep", "10"), True)
+        self.answers = []
+        self.commands = []
+        self.enterContext(patch.object(runtime, "run", side_effect=self.run_command))
 
-    def test_launch_is_exact_unit_with_no_forced_kill(self):
-        before = Mock()
-        with patch.object(runtime, "_show", side_effect=[{"LoadState": "not-found"}, self.properties, self.properties]), \
-                patch.object(runtime, "_command") as command:
-            actual = runtime.launch(self.ws, self.app, self.plan, before_effect=before)
-        self.assertEqual(actual["invocation_id"], "a" * 32)
-        self.assertTrue(actual["measured"]["populated"])
-        argv = command.call_args.args[0]
-        self.assertIn("--property=SendSIGKILL=no", argv)
-        self.assertIn("--expand-environment=no", argv)
-        self.assertEqual(argv[-2:], list(self.app.argv))
-        before.assert_called_once()
+    def run_command(self, command, **_):
+        self.commands.append(list(command))
+        answer = self.answers.pop(0) if self.answers else ""
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-    def test_unconfirmed_launch_refuses_repeat_or_stop(self):
-        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command") as command:
-            with self.assertRaises(StateError):
-                runtime.launch(self.ws, self.app, self.plan, before_effect=lambda: None)
-            with self.assertRaises(StateError):
-                runtime.stop(self.ws, self.app, self.plan, shell_supplier=lambda: {}, before_effect=lambda: None)
-        command.assert_not_called()
+    def test_states_of_the_configured_services(self):
+        other = Application("other", "writing", ("/usr/bin/true",))
+        self.assertEqual({}, runtime.states(self.workspace, []))
+        self.assertEqual([], self.commands)
+        self.answers = ["active\n\ninactive\n", CommandError("no manager")]
+        self.assertEqual({"worker": "running", "other": "stopped"}, runtime.states(self.workspace, [self.app, other]))
+        self.assertEqual({"worker": "unknown"}, runtime.states(self.workspace, [self.app]))
 
-    def test_unconfirmed_absence_on_new_boot_and_explicit_retirement(self):
-        with patch.object(runtime, "_show", return_value={"LoadState": "not-found"}):
-            runtime.verify_absent(self.ws, self.app.id, self.plan)
-            with self.assertRaises(StateError):
-                runtime.observe(self.ws, self.app, self.plan)
-            with patch.object(runtime, "boot_id", return_value="new-boot"):
-                result = runtime.observe(self.ws, self.app, self.plan)
-                self.assertEqual(result["state"], "stopped")
-                self.assertTrue(result["absence_after_boot"])
+    def test_a_service_starts_once_in_the_slice_of_its_workspace(self):
+        self.answers = ["inactive\n"]
+        runtime.start(self.workspace, self.app)
+        command = self.commands[1]
+        self.assertIn(f"--slice={runtime.slice_name(self.workspace)}", command)
+        self.assertEqual(["--", "/usr/bin/sleep", "10"], command[-3:])
+        self.commands.clear()
+        self.answers = ["active\n"]
+        runtime.start(self.workspace, self.app)
+        self.assertEqual(1, len(self.commands))
+        self.answers = ["inactive\n", CommandError("refused")]
+        with self.assertRaisesRegex(NotDone, "worker did not start"):
+            runtime.start(self.workspace, self.app)
 
-    def test_retire_refuses_populated_or_loaded_unit(self):
-        with patch.object(runtime, "_show", return_value=self.properties):
-            with self.assertRaises(StateError):
-                runtime.verify_absent(self.ws, self.app.id, self.receipt)
-        with patch.object(runtime, "_show", return_value={"LoadState": "not-found"}):
-            with self.assertRaises(StateError):
-                runtime.verify_absent(self.ws, self.app.id, self.receipt)
-            with self.assertRaises(StateError):
-                runtime.verify_absent(self.ws, self.app.id, {**self.receipt, "boot_id": "damaged"})
-            (self.directory / "cgroup.events").write_text("populated 0\n")
-            runtime.verify_absent(self.ws, self.app.id, self.receipt)
+    def test_all_services_stop_with_their_slice(self):
+        runtime.stop_all(self.workspace)
+        self.assertEqual([[runtime.SYSTEMCTL, "--user", "stop", runtime.slice_name(self.workspace)]], self.commands)
 
-    def test_stop_rejects_changed_invocation_or_policy_or_window(self):
-        no_effect = Mock()
-        with patch.object(runtime, "_show", return_value={**self.properties, "InvocationID": "b" * 32}), \
-                patch.object(runtime, "_command") as command:
-            with self.assertRaises(StateError):
-                runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
-            command.assert_not_called()
-        with patch.object(runtime, "_show", return_value=self.properties), \
-                patch.object(runtime, "_window_in_group", return_value=True), patch.object(runtime, "_command") as command:
-            with self.assertRaises(StateError):
-                runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
-            command.assert_not_called()
-        manual = Application(self.app.id, self.ws.id, self.app.argv, stateless=False)
-        with self.assertRaises(StateError):
-            runtime.stop(self.ws, manual, self.receipt, shell_supplier=lambda: {}, before_effect=no_effect)
-        no_effect.assert_not_called()
+    def test_only_a_desktop_app_has_a_unit_to_weigh(self):
+        for group, unit in ((f"{USER}/app.slice/app-gnome-fixture-1.scope", "app-gnome-fixture-1.scope"),
+                            (f"{USER}/app.slice/app-chrome.slice/app-chrome-2.scope/tab", "app-chrome-2.scope"),
+                            (f"{USER}/session.slice/org.gnome.Shell@wayland.service", None),
+                            ("/user.slice/user-1.slice/session-2.scope", None), ("/system.slice/x.service", None),
+                            (None, None)):
+            with self.subTest(group):
+                self.assertEqual(unit, runtime.app_unit(group))
 
-    def test_stop_measures_population_before_and_after(self):
-        def command(*args, **kwargs):
-            (self.directory / "cgroup.events").write_text("populated 0\n")
-            (self.directory / "memory.current").write_text("0\n")
-            self.properties["ActiveState"] = "inactive"
-            return ""
-        with patch.object(runtime, "_show", return_value=self.properties), \
-                patch.object(runtime, "_window_in_group", return_value=False), patch.object(runtime, "_command", side_effect=command) as run:
-            result = runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=lambda: None)
-        self.assertEqual(result["state"], "stopped")
-        self.assertFalse(result["measured"]["populated"])
-        self.assertEqual(result["before_stop"]["memory_bytes"], 16384)
-        self.assertEqual(run.call_args.args[0][-2:], ["stop", self.receipt["unit"]])
+    def test_an_app_gets_the_highest_weight_of_its_windows_and_only_a_change_is_sent(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        groups = {10: f"{USER}/app.slice/one.scope", 11: f"{USER}/app.slice/one.scope/child",
+                  12: f"{USER}/app.slice/two.scope", 13: f"{USER}/session.slice/shell.service", 14: None}
+        for name, current in (("app.slice/one.scope", 20), ("app.slice/two.scope", 20),
+                              (runtime.slice_name(self.workspace), 100)):
+            path = root / USER.lstrip("/") / name
+            path.mkdir(parents=True)
+            (path / "cpu.weight").write_text(f"{current}\n")
+            (path / "io.weight").write_text("default 100\n")
+        with patch.object(runtime, "CGROUP_ROOT", root), patch.object(runtime, "cgroup", side_effect=groups.get):
+            runtime.set_weights([(10, 20), (11, 100), (12, 20), (13, 20), (14, 20)], [(self.workspace, "background")])
+        self.assertEqual([["one.scope", "CPUWeight=100"],
+                          [runtime.slice_name(self.workspace), "CPUWeight=20", "IOWeight=30"]],
+                         [command[4:] for command in self.commands])
 
-    def test_nonstateless_stop_requires_explicit_parking_permission(self):
-        manual = Application(self.app.id, self.ws.id, self.app.argv, stateless=False)
-        receipt = {**self.receipt, "argv_digest": runtime._argv_digest(manual)}
-        before_effect = Mock()
+    def test_a_graphical_app_starts_with_the_weight_of_the_step(self):
+        result = type("Result", (), {"returncode": 0})
+        with patch.object(util.subprocess, "run", return_value=result) as start:
+            util.launch_graphical_service(["/usr/bin/true"], "fixture")
+            self.assertNotIn("CPUWeight", " ".join(start.call_args.args[0]))
+            token = util.LAUNCH_CPU_WEIGHT.set(20)
+            self.addCleanup(util.LAUNCH_CPU_WEIGHT.reset, token)
+            util.launch_graphical_service(["/usr/bin/true"], "fixture")
+            self.assertIn("--property=CPUWeight=20", start.call_args.args[0])
 
-        def command(*args, **kwargs):
-            (self.directory / "cgroup.events").write_text("populated 0\n")
-            self.properties["ActiveState"] = "inactive"
-            return ""
 
-        with patch.object(runtime, "_show", return_value=self.properties), \
-                patch.object(runtime, "_window_in_group", return_value=False), \
-                patch.object(runtime, "_command", side_effect=command) as run:
-            with self.assertRaisesRegex(StateError, "not declared safe"):
-                runtime.stop(self.ws, manual, receipt, shell_supplier=lambda: {}, before_effect=before_effect)
-            run.assert_not_called()
-            before_effect.assert_not_called()
-            result = runtime.stop(self.ws, manual, receipt, shell_supplier=lambda: {}, before_effect=before_effect,
-                                  allow_nonstateless=True)
-        self.assertEqual(result["state"], "stopped")
-        self.assertFalse(result["measured"]["populated"])
-        run.assert_called_once_with([runtime.SYSTEMCTL, "--user", "stop", receipt["unit"]], timeout=12)
-        before_effect.assert_called_once()
-
-    def test_parking_escalates_a_refused_stop_only_for_the_verified_unit(self):
-        manual = Application(self.app.id, self.ws.id, self.app.argv, stateless=False)
-        receipt = {**self.receipt, "argv_digest": runtime._argv_digest(manual)}
-        before_effect = Mock()
-
-        def command(argv, **kwargs):
-            if argv[2] == "stop" and self.properties["ActiveState"] == "active":
-                raise StateError("stop timed out")
-            if argv[2] == "kill":
-                self.assertEqual(argv[3:], ["--kill-whom=all", "--signal=SIGKILL", receipt["unit"]])
-                (self.directory / "cgroup.events").write_text("populated 0\n")
-                self.properties["ActiveState"] = "inactive"
-            return ""
-
-        with patch.object(runtime, "_show", return_value=self.properties), \
-                patch.object(runtime, "_window_in_group", return_value=False) as inventory, \
-                patch.object(runtime, "_command", side_effect=command) as run:
-            result = runtime.stop(self.ws, manual, receipt, shell_supplier=lambda: {}, before_effect=before_effect,
-                                  allow_nonstateless=True)
-        self.assertEqual(result["state"], "stopped")
-        self.assertFalse(result["measured"]["populated"])
-        self.assertEqual([call.args[0][2] for call in run.call_args_list], ["stop", "kill", "stop"])
-        self.assertEqual(before_effect.call_count, 3)
-        self.assertEqual(inventory.call_count, 3)
-
-    def test_parking_permission_cannot_authorize_changed_invocation_or_gui_window(self):
-        manual = Application(self.app.id, self.ws.id, self.app.argv, stateless=False)
-        receipt = {**self.receipt, "argv_digest": runtime._argv_digest(manual)}
-        before_effect = Mock()
-        with patch.object(runtime, "_show", return_value={**self.properties, "InvocationID": "b" * 32}), \
-                patch.object(runtime, "_command") as run:
-            with self.assertRaises(StateError):
-                runtime.stop(self.ws, manual, receipt, shell_supplier=lambda: {}, before_effect=before_effect,
-                             allow_nonstateless=True)
-            run.assert_not_called()
-        with patch.object(runtime, "_show", return_value=self.properties), \
-                patch.object(runtime, "_window_in_group", return_value=True), patch.object(runtime, "_command") as run:
-            with self.assertRaises(StateError):
-                runtime.stop(self.ws, manual, receipt, shell_supplier=lambda: {}, before_effect=before_effect,
-                             allow_nonstateless=True)
-            run.assert_not_called()
-        before_effect.assert_not_called()
-
-    def test_parking_rechecks_inventory_and_ownership_before_forced_stop(self):
-        for changed_invocation in (False, True):
-            with self.subTest(changed_invocation=changed_invocation):
-                def command(argv, **kwargs):
-                    self.assertEqual(argv[2:], ["stop", self.receipt["unit"]])
-                    if changed_invocation:
-                        self.properties["InvocationID"] = "b" * 32
-                    raise StateError("stop timed out")
-
-                self.properties["InvocationID"] = "a" * 32
-                before_effect = Mock()
-                with patch.object(runtime, "_show", return_value=self.properties), \
-                        patch.object(runtime, "_window_in_group", side_effect=[False, True]), \
-                        patch.object(runtime, "_command", side_effect=command) as run:
-                    with self.assertRaises(StateError):
-                        runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {},
-                                     before_effect=before_effect, allow_nonstateless=True)
-                run.assert_called_once_with([runtime.SYSTEMCTL, "--user", "stop", self.receipt["unit"]], timeout=12)
-                before_effect.assert_called_once()
-
-    def test_normal_stop_never_escalates_and_park_verifies_empty_cgroup(self):
-        for allow_nonstateless in (False, True):
-            with self.subTest(allow_nonstateless=allow_nonstateless), \
-                    patch.object(runtime, "_show", return_value=self.properties), \
-                    patch.object(runtime, "_window_in_group", return_value=False), \
-                    patch.object(runtime, "_command", return_value="") as run:
-                with self.assertRaisesRegex(StateError, "remains populated"):
-                    runtime.stop(self.ws, self.app, self.receipt, shell_supplier=lambda: {}, before_effect=lambda: None,
-                                 allow_nonstateless=allow_nonstateless)
-                self.assertEqual([call.args[0][2] for call in run.call_args_list],
-                                 ["stop", "kill", "stop"] if allow_nonstateless else ["stop"])
-
-    def test_empty_active_unit_cannot_be_replaced(self):
-        (self.directory / "cgroup.events").write_text("populated 0\n")
-        with patch.object(runtime, "_show", return_value=self.properties):
-            with self.assertRaisesRegex(StateError, "inactive terminal state"):
-                runtime.observe(self.ws, self.app, self.receipt)
-
-    def test_weights_verify_kernel_and_shared_slice_refused(self):
-        parent = self.directory.parent
-        (parent / "cpu.weight").write_text("100\n")
-        def command(*args, **kwargs):
-            self.assertIn("CPUWeight=20", args[0])
-            (parent / "cpu.weight").write_text("20\n")
-            return ""
-        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command", side_effect=command):
-            result = runtime.priorities(self.ws, [(self.app, self.receipt)], "background", before_effect=lambda: None)
-        self.assertEqual(result["cpu"], "verified")
-        self.assertEqual(result["io"], "unsupported")
-        (parent / "unknown.scope").mkdir()
-        with patch.object(runtime, "_show", return_value=self.properties), patch.object(runtime, "_command") as run:
-            with self.assertRaises(StateError):
-                runtime.priorities(self.ws, [(self.app, self.receipt)], "background", before_effect=lambda: None)
-            run.assert_not_called()
+if __name__ == "__main__":
+    unittest.main()

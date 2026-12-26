@@ -1,8 +1,7 @@
-"""Checkpoint-only GNOME session client for the opt-in workspace lifecycle.
+"""GNOME session client that runs the final save of the workspace lifecycle.
 
-Registration does not restore applications, write legacy checkpoint state or
-initialize the legacy startup HUD. The base client provides the one bounded
-final-save process group and the GNOME/logind cancellation protocol.
+The base client provides the one bounded process group of the save and the
+GNOME and logind protocol, including a cancelled power-off.
 """
 from __future__ import annotations
 
@@ -21,23 +20,15 @@ APP_ID = "org.sagecat.WorkspaceState.LifecycleCheckpoint"
 
 def _check_enabled() -> bool:
     """A read-only condition shared by the lifecycle user services."""
-    if not lifecycle_store.configured():
-        print("wsctl: lifecycle mode is disabled", flush=True)
-        return False
-    from .lifecycle import owner_conflicts
-
-    conflicts = owner_conflicts()
-    if conflicts:
-        print("wsctl: lifecycle services refused: " + "; ".join(conflicts),
-              file=sys.stderr, flush=True)
-        return False
-    return True
+    if lifecycle_store.configured():
+        return True
+    print("wsctl: lifecycle mode is disabled", flush=True)
+    return False
 
 
 class LifecycleShutdownClient(session.GnomeSessionClient):
     def register(self) -> None:
-        # The controller's coordinator lock prevents another old or new
-        # session client from owning this marker and delay inhibitor.
+        # The coordinator lock keeps this marker and the delay inhibitor to one client.
         session.clear_marker()
         self._acquire_delay_inhibitor()
         result = self.connection.call_sync(
@@ -89,8 +80,8 @@ def _run_client() -> int:
     )
     try:
         client.register()
-        # Login reconciliation must wait until the previous session marker has
-        # been cleared and final-checkpoint ownership has been registered.
+        # The restore starts after this unit: the marker of the last session is
+        # gone by then, and a power-off during the restore is noticed.
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, client.stop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, client.stop)
         _notify_ready()
@@ -102,7 +93,7 @@ def _run_client() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="check lifecycle ownership without registering")
+    parser.add_argument("--check", action="store_true", help="only tell whether lifecycle mode is enabled")
     args = parser.parse_args(argv)
     try:
         if not _check_enabled():

@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import io
+import json
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from fake_desktop import GAMES, MAIN, STUDY
+from lifecycle_fixture import LifecycleMixin
+from workspace_state import cli, desktop, lifecycle, login_status, session_ending, steps
+from workspace_state.lifecycle_store import StateError
+from workspace_state.util import CommandError
+
+
+class ApplyTests(LifecycleMixin, unittest.TestCase):
+    def test_a_switch_saves_and_closes_one_workspace_and_opens_another(self):
+        self.show(1, "viber", GAMES)
+        self.open_session(games="active")
+        self.store.leave(["games"])
+        self.shell["windows"] = []
+        self.show(7, "slack", STUDY)
+        self.open_session(main="active", study="active")
+        self.edit(self.shell, remove=[GAMES], order=[MAIN, STUDY, GAMES])
+        self.starts["viber"] = [(8, {"workspace": GAMES})]
+
+        report = self.controller.apply(self.config.profiles["play"], "play")
+
+        self.assertEqual(("ready", "Finished", "play"), (report["state"], report["message"], report["profile"]))
+        self.assertEqual({"main": "Background", "study": "Parked", "games": "Open"},
+                         {row["id"]: row["message"] for row in report["rows"]})
+        self.assertEqual([7], self.closed)
+        self.assertEqual([(8, GAMES)], self.moves)
+        self.assertEqual({"slack": 1}, self.saved(self.study))
+        self.assertEqual([MAIN, GAMES], self.names())
+        self.assertEqual({"main": "background", "games": "active"},
+                         {key: item.state for key, item in self.store.opened().items()})
+        self.assertEqual("play", self.controller.list()["current_profile"])
+
+    def test_a_missing_window_is_one_yellow_line_and_the_workspace_still_opens(self):
+        self.show(7, "slack")
+        self.show(8, "viber")
+        self.open_session(study="active")
+        self.new_login()
+        self.store.clear_opened()
+        self.starts["viber"] = [(9, {})]
+        report = self.controller.apply({"study": "active"})
+        row = self.row(report, self.study)
+        self.assertEqual(("degraded", "Open", ["Slack did not open"], 2, 2),
+                         (row["state"], row["message"], row["notes"], row["current"], row["total"]))
+        self.assertEqual("degraded", report["state"])
+        self.assertEqual("active", self.store.opened()["study"].state)
+
+    def test_each_window_is_announced_with_its_key_and_workspace(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        self.store.clear_opened()
+        self.controller.apply({"study": "active"})
+        self.assertEqual([[("study/slack:1", STUDY)]],
+                         [[(item["key"], item["workspace"]) for item in windows] for windows in self.announcements])
+
+    def test_an_app_starts_with_the_weight_of_its_workspace(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        self.new_login()
+        self.store.clear_opened()
+        self.starts["slack"] = [(9, {})]
+        self.controller.apply({"study": "background"})
+        self.assertEqual([20], self.weights_at_start)
+        windows, _ = self.weights[-1]
+        self.assertEqual([(1009, 20)], windows)
+
+    def test_a_change_between_active_and_background_touches_no_window(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        report = self.controller.apply({"study": "background"})
+        self.assertEqual(("ready", "Background"), (report["state"], self.row(report, self.study)["message"]))
+        self.assertEqual(([], [], []), (self.closed, self.moves, self.launched))
+        self.assertEqual("background", self.store.opened()["study"].state)
+        self.assertEqual([(1007, 20)], self.weights[-1][0])
+
+    def test_the_other_open_workspaces_keep_their_windows(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        self.store.leave(["study"])
+        self.edit(self.shell, order=[MAIN, STUDY, GAMES])
+        self.shell["windows"] = []
+        self.show(8, "slack", MAIN)
+        self.open_session(main="active")
+        report = self.controller.apply({"study": "active"})
+        self.assertEqual(["Slack is already open on Main"], self.row(report, self.study)["notes"])
+        self.assertEqual([], self.moves)
+
+    def test_the_last_choice_counts_when_a_switch_waits_for_another(self):
+        self.open_session(main="active")
+        started, go = threading.Event(), threading.Event()
+        run = self.controller._run
+
+        def slow(*arguments, **options):
+            started.set()
+            go.wait(5)
+            run(*arguments, **options)
+
+        answers = {}
+        with patch.object(self.controller, "_run", side_effect=slow):
+            first = threading.Thread(target=lambda: answers.update(first=self.controller.apply({"study": "active"})))
+            first.start()
+            started.wait(5)
+            second = threading.Thread(target=lambda: answers.update(second=self.controller.apply({"games": "active"})))
+            second.start()
+            while self.store.read(self.games)["desired"] != "active":
+                pass
+            go.set()
+            first.join(5)
+            second.join(5)
+        self.assertEqual({"main", "study", "games"}, set(self.store.opened()))
+        self.assertEqual({"ready"}, {answer["state"] for answer in answers.values()})
+
+    def test_a_choice_that_is_already_applied_changes_nothing(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        report = self.controller.apply({"study": "active"})
+        self.assertEqual(("ready", []), (report["state"], report["rows"]))
+        self.assertEqual([], self.launched)
+
+    def test_an_app_that_left_a_workspace_opens_on_the_newest_one(self):
+        self.show(7, "discord", STUDY)
+        self.open_session(study="active")
+        self.store.leave(["study"])
+        with patch("workspace_state.lifecycle_save.snapshot_time", return_value="2030-01-01T00:00:00+00:00"):
+            self.shell["windows"] = []
+            self.show(8, "discord", GAMES)
+            self.open_session(games="active")
+        self.new_login()
+        self.store.clear_opened()
+        self.starts["discord"] = [(9, {})]
+        report = self.controller.apply({"study": "active", "games": "active"})
+        self.assertEqual("ready", report["state"])
+        self.assertEqual([(9, GAMES)], self.moves)
+
+    # Parking
+
+    def test_a_window_that_stays_is_named_and_the_workspace_counts_as_parked(self):
+        self.show(7, "slack", title="Fixture team")
+        self.open_session(main="active", study="active")
+        self.stubborn = {7}
+        report = self.controller.apply({"study": "parked"})
+        row = self.row(report, self.study)
+        self.assertEqual(("degraded", "Parked", ["Slack “Fixture team” stays open"]),
+                         (row["state"], row["message"], row["notes"]))
+        self.assertNotIn("study", self.store.opened())
+        self.assertIn(STUDY, self.names())
+        self.assertEqual(frozenset({7}), self.end_app.call_args.args[2])
+
+    def test_an_app_that_can_be_ended_leaves_no_line(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        self.stubborn = {7}
+        self.end_app.return_value = True
+        self.assertEqual("ready", self.controller.apply({"study": "parked"})["state"])
+
+    def test_a_workspace_that_cannot_be_saved_stays_open(self):
+        self.show(7, "slack")
+        self.open_session(main="active", study="active")
+        path = self.store._state_path(self.study)
+        self.store.choose({self.study: "parked"}, None)
+        with patch.object(self.store, "save", return_value={"study": "the state of Study is damaged"}):
+            report = self.controller.apply({"main": "background"})
+        self.assertTrue(path.exists())
+        self.assertEqual("failed", self.row(report, self.study)["state"])
+        self.assertEqual("ready", self.row(report, self.main)["state"])
+        self.assertEqual([], self.closed)
+        self.assertIn("study", self.store.opened())
+
+    def test_a_half_opened_workspace_is_parked_without_a_save(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        digest = self.store.read(self.study)["checkpoint"]
+        self.store.join(self.study, "opening", {})
+        self.show(8, "viber")
+        self.assertEqual("ready", self.controller.apply({"study": "parked"})["state"])
+        self.assertEqual(digest, self.store.read(self.study)["checkpoint"])
+        self.assertEqual({7, 8}, set(self.closed))
+
+    def test_an_app_opens_elsewhere_only_after_its_window_has_closed(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        self.store.leave(["study"])
+        self.shell["windows"] = []
+        self.show(8, "slack", GAMES)
+        self.open_session(games="active")
+        self.starts["slack"] = [(9, {})]
+        order = []
+        launch, close = self.launch, self.close
+        with patch.object(lifecycle.social_apps, "launch_graphical_service",
+                          side_effect=lambda *a, **k: (order.append("start"), launch(*a, **k))), \
+                patch.object(desktop, "close_window", side_effect=lambda *a, **k: (order.append("close"), close(*a, **k))[1]):
+            report = self.controller.apply({"study": "active", "games": "parked"})
+        self.assertEqual(("ready", ["close", "start"]), (report["state"], order))
+
+    # Critical
+
+    def test_a_silent_window_mover_is_red_and_the_workspace_is_not_saved(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        digest = self.store.read(self.study)["checkpoint"]
+        self.store.clear_opened()
+        with patch.object(desktop, "place", side_effect=CommandError("no answer")):
+            report = self.controller.apply({"study": "active"})
+        self.assertEqual("failed", report["state"])
+        self.assertEqual("opening", self.store.opened()["study"].state)
+        self.shell["windows"] = []
+        self.controller.checkpoint()
+        self.assertEqual(digest, self.store.read(self.study)["checkpoint"])
+        self.show(7, "slack")
+        self.assertEqual("ready", self.controller.apply({"study": "active"})["state"])
+
+    def test_a_silent_shell_a_conflict_and_a_refused_slot_are_red(self):
+        self.open_session(main="active")
+        for target, name, answer in ((desktop, "capture_shell", {"available": False, "windows": [], "workspaces": []}),
+                                     (lifecycle, "owner_conflicts", ["Another tool also restores windows"]),
+                                     (desktop, "edit_workspaces", [{"name": STUDY, "reason": "dynamic_workspaces"}])):
+            with self.subTest(name), patch.object(target, name, return_value=answer), redirect_stderr(io.StringIO()):
+                report = self.controller.apply({"study": "active"})
+                self.assertEqual("failed", report["state"])
+                self.assertTrue(report["message"])
+
+    def test_the_time_limit_is_red(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        self.new_login()
+        self.store.clear_opened()
+        with patch.object(lifecycle, "LIMIT_SECONDS", .02), patch.object(steps, "WINDOW_SECONDS", 5):
+            report = self.controller.apply({"study": "active"})
+        self.assertEqual("failed", report["state"])
+        self.assertIn("Not finished", report["message"])
+
+    def test_a_damaged_state_is_red_and_the_others_still_open(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active", games="active")
+        self.store._state_path(self.games).write_text("{")
+        self.store.clear_opened()
+        report = self.controller.apply({"study": "active"})
+        self.assertEqual({"study": "ready", "games": "failed"}, {row["id"]: row["state"] for row in report["rows"]})
+
+    def test_an_unexpected_error_in_one_step_does_not_stop_the_others(self):
+        self.show(7, "slack")
+        self.show(8, "viber")
+        self.open_session(study="active")
+        self.store.clear_opened()
+        restore = steps.restore
+
+        def broken(row, *arguments, **options):
+            if row.label == "Slack":
+                raise KeyError("surprise")
+            return restore(row, *arguments, **options)
+
+        with patch.object(steps, "restore", side_effect=broken), redirect_stderr(io.StringIO()):
+            report = self.controller.apply({"study": "active"})
+        self.assertEqual("degraded", report["state"])
+        self.assertEqual([(8, STUDY)], self.moves)
+
+
+class LoginTests(LifecycleMixin, unittest.TestCase):
+    def status(self):
+        return json.loads(login_status.status_path().read_text())
+
+    def test_login_opens_every_workspace_that_is_not_parked(self):
+        self.show(7, "slack", STUDY)
+        self.show(8, "viber", MAIN)
+        self.show(9, "telegramdesktop", GAMES)
+        self.open_session(main="active", study="background", games="active")
+        self.store.choose({self.games: "parked"}, None)
+        self.new_login()
+        self.starts = {"slack": [(1, {"workspace": MAIN})], "viber": [(2, {"workspace": MAIN})]}
+        report = self.controller.login()
+        self.assertEqual("ready", report["state"])
+        self.assertEqual({(1, STUDY), (2, MAIN)}, set(self.moves))
+        self.assertEqual([MAIN, STUDY], self.names())
+        document = self.status()
+        self.assertEqual(("ready", "completed", ["main", "study"]), (
+            document["overall_state"], document["operation_state"], [row["id"] for row in document["stages"]]))
+        self.assertEqual({"main": {2: 0}, "study": {1: 0}},
+                         {key: item.windows for key, item in self.store.opened().items()})
+
+    def test_login_finishes_an_interrupted_switch(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        self.store.choose({self.study: "parked", self.games: "active"}, "play")
+        self.new_login()
+        self.assertEqual("ready", self.controller.login()["state"])
+        self.assertEqual(["games"], [*self.store.opened()])
+        self.assertEqual([], self.launched)
+
+    def test_login_shows_what_the_last_save_could_not_do(self):
+        self.store.write_last_save(["Study: Viber: 1 window was not saved"])
+        self.assertEqual("degraded", self.controller.login()["state"])
+        self.assertEqual([("last-save", "degraded", ["Study: Viber: 1 window was not saved"])],
+                         [(row["id"], row["state"], row["notes"]) for row in self.status()["stages"]])
+        self.store.write_last_save([], "disk is full")
+        self.assertEqual("failed", self.controller.login()["state"])
+
+    def test_login_waits_a_little_for_a_saved_monitor_and_goes_on_without_it(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        self.new_login()
+        self.starts = {"slack": [(1, {})]}
+        self.shell["monitors"] = []
+        with patch.object(desktop, "place", return_value={"status": "displaced"}):
+            self.controller.login()
+        self.assertEqual(["Slack waits for monitor Left"], self.status()["stages"][0]["notes"])
+
+    def test_a_window_mover_of_another_version_is_red(self):
+        self.shell["capabilities"] = []
+        self.open_session(main="active")
+        self.assertEqual("failed", self.controller.login()["state"])
+        self.assertIn("log out", self.status()["overall_message"])
+
+    def test_the_end_of_the_session_stops_new_steps_and_changes_no_list(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        self.new_login()
+        with patch.object(lifecycle, "marker_active", side_effect=[None] * 6 + ["shutdown"] * 1000):
+            self.assertNotEqual("failed", self.controller.login()["state"])
+        self.assertNotEqual("active", getattr(self.store.opened().get("study"), "state", None))
+
+    def test_the_hud_can_stop_the_restore(self):
+        self.open_session(main="active")
+        with patch.object(lifecycle.startup_control, "abort_requested", return_value=True), \
+                patch("workspace_state.lifecycle_hud.startup_control.abort_requested", return_value=True):
+            self.controller.login()
+        document = self.status()
+        self.assertEqual((True, "cancelled"), (document["cancelled"], document["operation_state"]))
+
+
+class SaveTests(LifecycleMixin, unittest.TestCase):
+    def test_a_save_covers_exactly_the_open_workspaces(self):
+        self.show(7, "slack", STUDY)
+        self.show(8, "viber", GAMES)
+        self.open_session(study="active")
+        self.assertEqual({"slack": 1}, self.saved(self.study))
+        self.assertIsNone(self.store.read(self.games)["checkpoint"])
+
+    def test_a_save_records_the_running_services(self):
+        app = lifecycle.state_store.Application("worker", "study", ("/usr/bin/sleep", "9"), True)
+        self.config.applications["worker"] = app
+        with patch.object(lifecycle.runtime, "states", return_value={"worker": "running"}):
+            self.open_session(study="active")
+        self.assertEqual(["worker"], self.store.read(self.study)["services"])
+        self.store.clear_opened()
+        with patch.object(lifecycle.runtime, "states", return_value={"worker": "stopped"}), \
+                patch.object(lifecycle.runtime, "start") as start, patch.object(lifecycle.runtime, "stop_all") as stop:
+            self.controller.apply({"study": "active"})
+            self.assertEqual([(self.study, app)], [call.args for call in start.call_args_list])
+            self.controller.apply({"study": "parked"})
+            stop.assert_called_once_with(self.study)
+
+    def test_a_failed_save_is_kept_for_the_next_login(self):
+        self.open_session(study="active")
+        with patch.object(self.store, "save", side_effect=OSError("disk is full")):
+            self.assertEqual("disk is full", self.controller.checkpoint(final=True)["error"])
+        self.assertEqual("disk is full", self.store.last_save()["error"])
+
+    def test_the_periodic_save_gives_way_to_the_final_one(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        digest = self.store.read(self.study)["checkpoint"]
+        self.show(8, "viber", STUDY)
+        with patch.object(lifecycle, "marker_active", return_value="shutdown"):
+            self.assertIn("skipped", self.controller.checkpoint())
+            self.assertEqual(digest, self.store.read(self.study)["checkpoint"])
+            self.assertIsNone(self.controller.checkpoint(final=True)["error"])
+        self.assertEqual({"slack": 1, "viber": 1}, self.saved(self.study))
+
+    def test_one_workspace_can_be_saved_and_a_closed_one_not(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active", main="active")
+        before = self.store.last_save()
+        self.assertIsNone(self.controller.checkpoint(workspace_id="study")["error"])
+        self.assertEqual("Games is not open", self.controller.checkpoint(workspace_id="games")["error"])
+        self.assertEqual(before, self.store.last_save())
+
+
+class CommandTests(LifecycleMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(lifecycle.state_store, "load_config", return_value=self.config))
+        self.enterContext(patch.object(lifecycle.state_store, "config_path", return_value=Path(__file__)))
+        self.enterContext(patch.object(lifecycle, "Store", return_value=self.store))
+
+    def run_command(self, *arguments):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(io.StringIO()):
+            code = lifecycle.cmd_lifecycle(cli.parser().parse_args(["lifecycle", *arguments]))
+        return code, json.loads(output.getvalue())
+
+    def test_apply_takes_a_profile_or_states_and_answers_with_its_result(self):
+        self.assertEqual("work", self.run_command("apply", "--profile", "work")[1]["profile"])
+        code, report = self.run_command("apply", "study=parked", "games=background")
+        self.assertEqual((0, None, {"study", "games"}), (code, report["profile"], {row["id"] for row in report["rows"]}))
+        self.assertEqual("ready", self.run_command("set", "games", "active")[1]["state"])
+        self.assertEqual("play", self.run_command("profile", "play")[1]["profile"])
+        for wrong in (["apply"], ["apply", "study=open"], ["apply", "--profile", "work", "study=active"]):
+            with self.subTest(wrong), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_command(*wrong)
+        with self.assertRaisesRegex(StateError, "unknown profile"):
+            self.run_command("apply", "--profile", "missing")
+
+    def test_the_exit_code_tells_yellow_from_red(self):
+        for state, code in (("ready", 0), ("degraded", 3), ("failed", 1)):
+            with patch.object(lifecycle.Controller, "apply", return_value={"state": state}):
+                self.assertEqual(code, self.run_command("set", "main", "active")[0])
+
+    def test_the_periodic_save_skips_while_a_switch_runs_and_the_final_one_does_not(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        with lifecycle.procedure_lock(0):
+            code, result = self.run_command("checkpoint", "--auto")
+            self.assertEqual((0, True), (code, "skipped" in result))
+            self.show(8, "viber", STUDY)
+            self.assertEqual(0, self.run_command("checkpoint", "--auto", "--final")[0])
+        self.assertEqual({"slack": 1, "viber": 1}, self.saved(self.study))
+
+    def test_list_answers_for_the_dialog(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        document = self.run_command("list", "--json")[1]
+        self.assertEqual((2, True, False, True, ["work", "play"]), tuple(document[key] for key in (
+            "version", "enabled", "busy", "compact_workspaces", "profiles")))
+        self.assertEqual({"id": "study", "name": STUDY, "desired": "active", "open": True, "windows": 1,
+                          "runtime": [], "checkpoint": True}, document["workspaces"][1])
+        self.assertEqual(["main", "study"], document["profile_workspaces"]["work"])
+        self.store._state_path(self.study).write_text("{")
+        self.assertEqual("unknown", self.run_command("list")[1]["workspaces"][1]["desired"])
+
+    def test_recover_goes_back_to_an_older_save(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        old = self.store.read(self.study)["checkpoint"]
+        self.shell["windows"] = []
+        self.controller.checkpoint()
+        self.assertEqual({}, self.saved(self.study))
+        self.starts["slack"] = [(9, {})]
+        history = self.run_command("history", "study")[1]["generations"]
+        self.assertEqual({old}, {row["digest"] for row in history if not row["current"]})
+        self.assertEqual(0, self.run_command("recover", "study", old)[0])
+        self.assertEqual([(9, STUDY)], self.moves)
+
+    def test_a_service_starts_only_in_an_open_workspace(self):
+        app = lifecycle.state_store.Application("worker", "study", ("/usr/bin/sleep", "9"))
+        self.config.applications["worker"] = app
+        with patch.object(lifecycle.runtime, "start") as start, \
+                patch.object(lifecycle.runtime, "states", return_value={"worker": "running"}):
+            with self.assertRaisesRegex(StateError, "parked"):
+                self.run_command("launch", "study", "worker")
+            self.store.choose({self.study: "active"}, None)
+            self.assertEqual({"application": "worker", "state": "running"},
+                             self.run_command("launch", "study", "worker")[1])
+            start.assert_called_once_with(self.study, app)
+        self.assertEqual(["worker"], self.store.read(self.study)["services"])
+
+
+if __name__ == "__main__":
+    unittest.main()

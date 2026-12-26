@@ -219,16 +219,14 @@ def _merge(snapshot: dict[str, Any], other: dict[str, Any]) -> None:
 
 def _place(key: Key, record: dict[str, Any], window: dict[str, Any], names: list[str]) -> None:
     """The place is GNOME's to tell, also for content from the previous save."""
-    placement = {item: copy.deepcopy(window[item]) for item in PLACEMENT_KEYS if item in window}
-    placement["workspace_name"] = names[window["workspace"]]
     if key[0] == "browsers":
         record.pop("monitor_intent", None)
         record.update(browser._placement_fields(window, names))
-    elif key[0] == "social_apps":
-        record.pop("monitor_intent", None)
-        record.update(placement)
-    else:
-        record["placement"] = placement
+        return
+    placement = record if key[0] == "social_apps" else record.setdefault("placement", {})
+    placement.pop("monitor_intent", None)
+    placement.update({item: copy.deepcopy(window[item]) for item in PLACEMENT_KEYS if window.get(item) not in (None, {})},
+                     workspace_name=names[window["workspace"]])
 
 
 def _sentences(count: Counter, one: str, many: str) -> Iterable[str]:
