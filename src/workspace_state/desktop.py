@@ -494,6 +494,66 @@ def _place_result(selector: dict[str, Any], placement: dict[str, Any],
     return result if isinstance(result, dict) else {"placed": False, "status": "invalid"}
 
 
+def monitor_label(placement: dict[str, Any]) -> str:
+    """How the user knows the monitor of a saved window."""
+    identity = placement.get("monitor_intent") or placement.get("monitor_identity") or {}
+    return str(identity.get("product") or identity.get("connector") or "of the save")
+
+
+def move_target(placement: dict[str, Any], *, key: str | None = None) -> dict[str, Any]:
+    """One saved place as the window mover takes it: names instead of numbers, relative to the monitor."""
+    target = {"workspace": placement["workspace_name"]}
+    if identity := placement.get("monitor_intent") or placement.get("monitor_identity"):
+        target["monitor"] = identity
+    geometry, origin = placement.get("geometry"), placement.get("monitor_geometry") or {}
+    if geometry:
+        target["geometry"] = {**{side: int(geometry[side]) for side in ("width", "height")},
+                              **{axis: int(geometry[axis]) - int(origin.get(axis, 0)) for axis in ("x", "y")}}
+    if placement.get("state"):
+        target["state"] = placement["state"]
+    if key:
+        target["key"] = key
+    return target
+
+
+def place(window_id: int, placement: dict[str, Any], *, key: str | None = None) -> dict[str, Any]:
+    """Ask the window mover for one move; it answers at once and never reports where the window ended."""
+    return _winctl(["place", "--selector-json", json.dumps({"id": int(window_id)}),
+                    "--target-json", json.dumps(move_target(placement, key=key))])
+
+
+@contextmanager
+def announced(windows: Iterable[dict[str, Any]], *, seconds: int, label: str = "restore") -> Iterator[None]:
+    """Tell the window mover which windows will open, each `{"key", "app_ids", "workspace"}`.
+
+    It gives each of them its workspace before GNOME shows it, and keeps them
+    from asking for attention. The announcement lapses by itself.
+    """
+    windows = list(windows)
+    token = f"{label}-{uuid.uuid4().hex[:12]}"
+    app_ids = sorted({app_id for window in windows for app_id in window["app_ids"]})
+    _winctl(["quiet", "--token", token, "--seconds", str(seconds),
+             *(argument for app_id in app_ids for argument in ("--app-id", app_id)),
+             "--windows-json", json.dumps(windows)])
+    try:
+        yield
+    finally:
+        try:
+            _winctl(["quiet", "--token", token, "--seconds", "0"])
+        except (CommandError, FileNotFoundError) as error:
+            print(f"wsctl: the window announcement lapses by itself: {error}", file=sys.stderr, flush=True)
+
+
+def edit_workspaces(shell: dict[str, Any], *, insert: Iterable[str] = (), remove: Iterable[str] = (),
+                    order: Iterable[str] = ()) -> list[dict[str, str]]:
+    """Add and remove workspace slots in one call; return the refused ones as `{"name", "reason"}`."""
+    request = {"insert": list(insert), "remove": list(remove), "order": list(order)}
+    if not request["insert"] and not request["remove"]:
+        return []
+    return _winctl(["workspaces-edit", "--epoch", shell["enable_epoch"],
+                    "--request-json", json.dumps(request)])["refused"]
+
+
 def _place(selector: dict[str, Any], placement: dict[str, Any]) -> bool:
     return bool(_place_result(selector, placement).get("placed"))
 

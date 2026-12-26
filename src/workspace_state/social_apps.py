@@ -5,24 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
-import uuid
-import time
 import tomllib
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .desktop import (
-    cancel_expected_window, capture_shell, expect_window, move_window_result,
-    resolve_placement_target, wait_for_scoped_handoff,
-)
-from .concurrency import completed_jobs
-from .util import CommandError, launch_graphical_service, run, workspace_launch_matches, workspace_launch_unmarked
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
-                               ProviderRestoreError, ProviderEffectNotStarted, placement_accepted, PlacementPending)
-from .provider_results import waiting_only, placement_frame_matches as _placement_matches
-from .provider_results import native_handoff_token
+from . import discord_tray
+from .steps import Desktop, NotDone, Row
+from .util import CommandError, launch_graphical_service, run
 
 
 @dataclass(frozen=True)
@@ -39,7 +32,6 @@ class App:
 
 TELEGRAM_SNAP_LAUNCHER = "telegram-desktop_telegram-desktop"
 SNAP_REFRESH_WAIT = 15
-SNAP_LAUNCH_GRACE = 2
 SNAP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 SNAP_DESKTOP_ROOT = Path("/var/lib/snapd/desktop")
 STEAM_UPDATE_UI = b"-child-update-ui"
@@ -61,7 +53,6 @@ APPS = (
 TRILIUM = App("trilium", "Trilium Desktop", ("trilium",), ("trilium",), ("trilium",), independent_windows=True)
 DEFAULT_APPS = (TRILIUM,)
 APP_BY_ID = {app.id: app for app in APPS}
-Reporter = Callable[[str, str, int, int], None]
 MAX_WINDOWS = 16
 APP_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 DESKTOP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
@@ -149,16 +140,6 @@ def _steam_game(app: App, window: dict[str, Any], proc_root: Path = Path("/proc"
         return False
 
 
-def scoped_reusable_windows(app: App, existing: list[dict[str, Any]], workspace: int,
-                            excluded: frozenset[int]) -> frozenset[int]:
-    reusable = frozenset(window["id"] for window in existing
-                         if window["workspace"] == workspace and window["id"] not in excluded
-                         and not window.get("sticky"))
-    if not reusable and existing:
-        raise ProviderEffectNotStarted(f"{app.label}: no independent launch is available while another window is open")
-    return reusable
-
-
 def running_apps(proc_root: Path = Path("/proc"), *, apps: tuple[App, ...] | None = None) -> set[str]:
     """Inspect exact executable names for this user, not arbitrary argv text."""
     apps = configured_apps() if apps is None else apps
@@ -188,10 +169,10 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
         windows = matching_windows(app, shell)
         scoped = (windows if native_window_ids is None else
                   [window for window in windows if window["id"] in native_window_ids])
-        if native_window_ids is not None and any(_discord_updater(app, window) for window in scoped):
-            raise CommandError("Discord Updater is present; cannot verify the scoped main window")
-        if native_window_ids is not None and app.id == "steam" and any(map(_steam_updater, scoped)):
-            raise CommandError("Steam is installing an update; cannot verify the scoped main window")
+        if native_window_ids is not None:
+            # An updater's window is not the app's; a save keeps the app's previous windows.
+            scoped = [window for window in scoped if not _discord_updater(app, window)
+                      and not (app.id == "steam" and _steam_updater(window))]
         displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
         for window in displayed:
@@ -339,10 +320,6 @@ def desktop_id(app: App) -> str:
     raise CommandError(f"{app.label}: no installed desktop launcher found")
 
 
-def _target(placement: dict[str, Any]) -> dict[str, Any]:
-    return resolve_placement_target(placement, provider="social app", shell=capture_shell())
-
-
 def _snap_name(identifier: str) -> str | None:
     """The snap that owns a launcher installed by snapd, else None.
 
@@ -378,59 +355,6 @@ def _snap_refresh_active(snap: str, timeout: float) -> bool | None:
                for change in changes)
 
 
-def _wait_for_snap_refresh(snap: str, label: str, deadline: float, notify: Callable[[str], None],
-                           already_started: Callable[[], bool]) -> bool:
-    """Wait for a confirmed refresh and detect an independent start of the app."""
-    waiting = False
-    while (remaining := deadline - time.monotonic()) > 0:
-        active = _snap_refresh_active(snap, min(1, remaining))
-        if already_started():
-            return True
-        if active is True and not waiting:
-            notify(f"{label}: waiting for the in-progress snap refresh")
-            waiting = True
-        if active is False or not waiting:
-            return False
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
-    if not waiting:
-        return False
-    if already_started():
-        return True
-    raise ProviderEffectNotStarted(f"{label}: snap refresh did not finish within the launch wait budget")
-
-
-def _refresh_interrupted_launch(snap: str, label: str, deadline: float, notify: Callable[[str], None],
-                                window_present: Callable[[], bool]) -> bool:
-    """After a launch that shows nothing, wait out a refresh; True means launch once more."""
-    grace = min(deadline, time.monotonic() + SNAP_LAUNCH_GRACE)
-    while time.monotonic() < grace:
-        if window_present():
-            return False
-        time.sleep(.2)
-    if window_present() or _snap_refresh_active(snap, max(.1, min(1, deadline - time.monotonic()))) is not True:
-        return False
-    notify(f"{label}: waiting for the in-progress snap refresh")
-    end = min(deadline, time.monotonic() + SNAP_REFRESH_WAIT)
-    while _snap_refresh_active(snap, max(.1, min(1, end - time.monotonic()))) is True:
-        if time.monotonic() >= end:
-            raise CommandError(f"{label}: snap refresh did not finish within the launch wait budget")
-        time.sleep(min(1, max(0, end - time.monotonic())))
-    return not window_present()
-
-
-def _launched_by(pid: Any, tokens: str | tuple[str, ...] | None) -> bool:
-    """True when the process carries the receipt of one of this restore's launches."""
-    if not tokens:
-        return False
-    return any(workspace_launch_matches(pid, token) for token in ((tokens,) if isinstance(tokens, str) else tokens))
-
-
-def _is_saved_steam_window(window: dict[str, Any], target: dict[str, Any]) -> bool:
-    """A recorded title must still name the window; older recipes have none."""
-    title = target.get("steam_title")
-    return not (isinstance(title, str) and title) or window.get("title") == title
-
-
 def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> bool:
     """Whether Steam's update process, not the client, draws this window.
 
@@ -449,532 +373,88 @@ def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> b
         return False
 
 
-def _matches_steam_frame(window: dict[str, Any], target: dict[str, Any]) -> bool:
-    # Older checkpoints store placement alone. Width and height can identify
-    # Steam's normal windows before they reach the saved workspace or display.
-    if not _is_saved_steam_window(window, target) or _steam_updater(window):
-        return False
-    if target.get("steam_main") is True:
-        return window.get("title") == "Steam"
-    if (target.get("_legacy_main_candidate") and window.get("title") == "Steam"
-            and window.get("state") == "normal"):
-        return True
-    if window.get("state") != target["state"]:
-        return False
-    if target["state"] != "normal":
-        return True
-    geometry = window.get("geometry") or {}
-    return all(type(geometry.get(key)) is int and abs(geometry[key] - target["geometry"][key]) <= 3
-               for key in ("width", "height"))
-
-
 def _discord_updater(app: App, window: dict[str, Any]) -> bool:
     # The updater is a real, sometimes long-lived NORMAL window. It is not
     # evidence that the Discord main window has appeared.
     return app.id == "discord" and window.get("title") == "Discord Updater"
 
 
-def _restore_window(app: App, target: dict[str, Any], *, claimed: set[int],
-                    deadline: float, no_place: bool, settle_seconds: float,
-                    notify: Callable[[str], None],
-                    on_selected: Callable[[int], None] | None = None,
-                    scoped: bool = False, reusable: frozenset[int] = frozenset(),
-                    launch_token: str | tuple[str, ...] | None = None,
-                    unmarked_ok: bool = False,
-                    excluded_windows: frozenset[int] = frozenset(),
-                    allow_tray: bool = True,
-                    accept: Callable[[dict[str, Any]], bool] | None = None) -> int:
-    """Follow a launcher's window replacement without extending its deadline.
+def _saved_window(app: App, target: dict[str, Any], window: dict[str, Any]) -> bool:
+    """Whether this is the saved window: by its app, title or notebook, never by its size."""
+    if not matching_windows(app, {"windows": [window]}) or _discord_updater(app, window):
+        return False
+    if app.id == "steam":
+        title = target.get("steam_title") or ("Steam" if target.get("steam_main") else None)
+        return title in {None, window.get("title")} and not _steam_updater(window)
+    return not app.independent_windows or trilium_notebook(window.get("pid")) == target.get("trilium_dir")
 
-    Discord's updater is a NORMAL window too. Its ID must not stay pinned after
-    it disappears, and a newly launched splash must not immediately count as a
-    restored main window. Claim only the final, continuously verified window.
 
-    With unmarked_ok, a scoped launch also owns a window whose process carries
-    no launch receipt: the caller saw no window of the app before launching.
-    """
-    window_id = None
-    pending = False
-    stable_since = None
-    last_move = float("-inf")
-    detail = "no matching window appeared"
-    steam = app.id == "steam"
-    candidate_since = 0.0
-    tray_open_requested = False
-    tray_check_at = 0.0
+def _launch(app: App, desk: Desktop) -> None:
+    """Start an installed app once. snapd refuses to start a snap that it is refreshing."""
+    launcher = desktop_id(app)
+    snap = _snap_name(launcher)
+    if snap and desk.wait(lambda: None if _snap_refresh_active(snap, 1) else True, SNAP_REFRESH_WAIT) is None:
+        raise NotDone(f"{app.label} did not open: snap is still updating it")
+    desk.check()
+    launch_graphical_service(["/usr/bin/gtk-launch", launcher], f"social-{app.id}")
 
-    def eligible_windows(shell: dict[str, Any]) -> list[dict[str, Any]]:
-        return [item for item in matching_windows(app, shell)
-                if item["id"] not in claimed and item["id"] not in excluded_windows and
-                (not scoped or (item["id"] in reusable and item["workspace"] == target["workspace"]
-                 and not item.get("sticky"))
-                 or _launched_by(item["pid"], launch_token)
-                 or (unmarked_ok and workspace_launch_unmarked(item["pid"])))
-                and (accept is None or accept(item))]
 
-    def no_app_window(shell: dict[str, Any]) -> bool:
-        if (not shell.get("available") or not shell.get("enable_epoch")
-                or not isinstance(shell.get("windows"), list) or not isinstance(shell.get("other_windows"), list)):
-            return False
-        windows = shell["windows"] + shell["other_windows"]
-        if any(not isinstance(window, dict) or type(window.get("id")) is not int or window["id"] <= 0
-               for window in windows):
-            return False
-        return (len({window["id"] for window in windows}) == len(windows)
-                and not matching_windows(app, {"windows": windows}))
+def _open_notebook(app: App, notebook: str, desk: Desktop) -> None:
+    """Trilium runs once per notebook; a running one opens a further window only when asked to."""
+    running = any(trilium_notebook(window.get("pid")) == notebook for window in matching_windows(app, desk.shell()))
+    launch_graphical_service([str(trilium_wrapper()), notebook], f"social-{app.id}", graceful=True,
+                             environment={"TRILIUM_ELECTRON_FLAGS": TRILIUM_NEW_WINDOW_FLAGS} if running else None)
 
-    while time.monotonic() < deadline:
-        shell = capture_shell()
-        if not shell.get("available"):
-            raise CommandError(f"{app.label}: GNOME window state became unavailable")
-        if time.monotonic() >= deadline:
-            break
-        candidates = eligible_windows(shell)
-        if (allow_tray and scoped and app.id == "discord" and launch_token and not candidates
-                and not tray_open_requested and time.monotonic() >= tray_check_at
-                and no_app_window(shell)):
-            from . import discord_tray
 
-            epoch = shell["enable_epoch"]
-
-            def can_open_tray(pid: int) -> bool:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not (_launched_by(pid, launch_token)
-                                          or (unmarked_ok and workspace_launch_unmarked(pid))):
-                    return False
-                fresh = capture_shell(timeout=min(1, remaining))
-                return fresh.get("enable_epoch") == epoch and no_app_window(fresh)
-
-            tray_open_requested = discord_tray.show_window(deadline=deadline, before_effect=can_open_tray)
-            tray_check_at = time.monotonic() + 1
-            if tray_open_requested:
-                notify(f"{app.label}: requested the existing tray window")
-                continue
-        if steam and (not pending or all(item["id"] != window_id for item in candidates)):
-            matches = [item for item in candidates if _matches_steam_frame(item, target)
-                       or (item["id"] == window_id and _is_saved_steam_window(item, target)
-                           and _placement_matches(item, target))]
-            if candidates and not matches:
-                detail = "no Steam window matches the saved frame"
-            elif len(matches) > 1:
-                detail = "more than one Steam window matches the saved frame"
-            candidates = matches if len(matches) == 1 else []
-        elif (scoped and not steam and not app.independent_windows and
-              (len(candidates) > 1 or (len(candidates) == 1 and _discord_updater(app, candidates[0])))):
-            # An updater and its main window can briefly coexist after the
-            # same launch. Wait within the original deadline without choosing
-            # either; ambiguity interrupts the continuous verification period.
-            detail = ("more than one window matches the scoped launch" if len(candidates) > 1 else
-                      "only the Discord Updater window has appeared")
-            stable_since = None
-            if window_id is not None and all(item["id"] != window_id for item in candidates):
-                window_id = None
-                pending = False
-                last_move = float("-inf")
-            time.sleep(.2)
-            continue
-        window = next((item for item in candidates if item["id"] == window_id), None)
-        if window is None:
-            pending = False
-            stable_since = None
-            last_move = float("-inf")
-            if window_id is not None:
-                detail = f"window {window_id} disappeared; waiting for a replacement"
-                notify(f"{app.label}: {detail}")
-                window_id = None
-            candidates.sort(key=lambda item: (
-                item.get("workspace") != target["workspace"],
-                item.get("monitor") != target["monitor"],
-            ))
-            window = candidates[0] if candidates else None
-        if window and not _window_frame_ready(window):
-            # A Wayland client can exist before it has a usable native frame.
-            # Do not select or relocate it until both rectangles are valid.
-            detail = f"window {window['id']} has no valid frame yet"
-            stable_since = None
-            candidate_since = time.monotonic()
-            time.sleep(.2)
-            continue
-        if window and window_id is None:
-            window_id = window["id"]
-            candidate_since = time.monotonic()
-            if on_selected and not steam:
-                on_selected(window_id)
-            notify(f"{app.label}: verifying window {window_id}")
-        if window and steam:
-            if time.monotonic() - candidate_since < settle_seconds:
-                time.sleep(.2)
-                continue
-            if on_selected:
-                on_selected(window_id)
-        if window and (no_place or _placement_matches(window, target)):
-            detail = f"window {window_id} has the saved placement but is still settling"
-            now = time.monotonic()
-            if stable_since is None:
-                stable_since = now
-            if now - stable_since >= settle_seconds or (steam and last_move == float("-inf")):
-                return window_id
+def _open(app: App, target: dict[str, Any], desk: Desktop) -> int:
+    matches = partial(_saved_window, app, target)
+    notebook = target.get("trilium_dir") if app.independent_windows else None
+    with desk.turn((app.id, notebook)) if notebook else nullcontext():
+        if (window_id := desk.take(matches)) is not None:
+            return window_id
+        if notebook:
+            _open_notebook(app, notebook, desk)
+        elif other := desk.elsewhere(matches if app.independent_windows else
+                                     lambda window: bool(matching_windows(app, {"windows": [window]}))):
+            raise NotDone(f"{app.label} is already open on {other}")
         else:
-            stable_since = None
-            # One receipt owns this window's final placement, including a
-            # lock delay. Retrying it can lose that receipt when a later read
-            # crosses the caller deadline. Only a replacement window needs a
-            # new submission; continue observing this one until we hand off.
-            if window and not pending and time.monotonic() - last_move >= 1:
-                detail = (
-                    f"window {window_id}: expected workspace {target['workspace_name']} "
-                    f"({target['workspace']}), display {target['monitor']}, {target['state']}, "
-                    f"geometry {target['geometry']}; observed workspace {window.get('workspace')}, "
-                    f"display {window.get('monitor')}, {window.get('state')}, "
-                    f"geometry {window.get('geometry')}"
-                )
-                active = shell.get("active_workspace")
-                pending = _place_social_window(app, window_id, target, active, deadline=deadline,
-                                               **({"require_local": window_id in reusable, "scoped": True,
-                                                   "eligible_windows": eligible_windows,
-                                                   "expected_pid": window["pid"]} if scoped else {}))
-                last_move = time.monotonic()
-        time.sleep(.2)
-    if pending:
-        raise PlacementPending(f"{app.label}: placement accepted; awaiting compositor verification — {detail}",
-                               pending if isinstance(pending, str) else None)
-    raise CommandError(f"{app.label}: restoration timed out — {detail}")
+            desk.once(app.id, lambda: _launch(app, desk))
+        return desk.wait_window(_discord_window(app, matches, desk) if app.id == "discord"
+                                else lambda: desk.take(matches), app.label)
 
 
-def _place_social_window(app: App, window_id: int, target: dict[str, Any], active: Any,
-                         *, deadline: float, require_local: bool = False, scoped: bool = False,
-                         eligible_windows: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
-                         expected_pid: int | None = None) -> str | bool:
-    # The native owner serializes configure work after this exact submission.
-    shell = capture_shell()
-    if not shell.get("available"):
-        raise CommandError(f"{app.label}: GNOME window state became unavailable")
-    window = next((item for item in matching_windows(app, shell) if item["id"] == window_id), None)
-    if (window is None or (scoped and _discord_updater(app, window))
-            or not _window_frame_ready(window) or _placement_matches(window, target)
-            or (app.id == "steam" and not _matches_steam_frame(window, target))):
-        return False
-    if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):
-        raise CommandError(f"{app.label}: the window moved before scoped placement")
-    if scoped and app.id != "steam" and not app.independent_windows:
-        # A sibling from the same scoped launch may have appeared after the
-        # outer selection. Reapply the same identity and ownership policy to
-        # this fresh observation before making any native move.
-        if eligible_windows is None:
-            return False
-        candidates = eligible_windows(shell)
-        if (len(candidates) != 1 or candidates[0]["id"] != window_id or
-                candidates[0]["pid"] != expected_pid or _discord_updater(app, candidates[0])):
-            return False
-    if time.monotonic() >= deadline:
-        raise CommandError(f"{app.label}: placement deadline elapsed before submission")
-    if "staged_placement_handoff" not in shell.get("capabilities", []):
-        raise CommandError("GNOME staged placement handoff capability is unavailable")
-    result = move_window_result(window_id, dict(target, stage_before_handoff=True))
-    if not placement_accepted(result):
-        if not any(item["id"] == window_id for item in matching_windows(app, capture_shell())):
-            return False
-        reason = result.get("message")
-        message = f"{app.label}: GNOME rejected the final saved placement"
-        raise CommandError(f"{message} ({reason})" if reason else message)
-    if result.get("status") == "verified":
-        return False
-    token = native_handoff_token(result)
-    if not token:
-        raise CommandError(f"{app.label}: GNOME did not retain the final workspace handoff")
-    if scoped and wait_for_scoped_handoff(token, deadline):
-        return False
-    return token
+def _discord_window(app: App, matches: Callable[[dict[str, Any]], bool], desk: Desktop) -> Callable[[], int | None]:
+    """Discord can start in the tray; its menu then opens the window."""
+    asked = False
+
+    def find() -> int | None:
+        nonlocal asked
+        if (window_id := desk.take(matches)) is not None:
+            return window_id
+        if not asked and not matching_windows(app, desk.shell()):
+            asked = discord_tray.show_window()
+        return None
+    return find
 
 
-def restore_social_apps(records: dict[str, Any] | None, *, dry_run: bool = False,
-                        no_place: bool = False, workspace: str | None = None,
-                        reporter: Reporter | None = None, timeout: float = 30,
-                        workspace_switch: bool = False, excluded_windows: frozenset[int] = frozenset(),
-                        lifecycle: bool = False, allow_discord_tray: bool = True) -> int:
-    apps = configured_apps()
-    app_by_id = {app.id: app for app in apps}
-    progress_lock = threading.Lock()
-    completed = 0
-    total = len(apps)
-    evidence_results = []
-    errors = {}
-    no_effect_errors = set()
-
-    def report(state: str, message: str, current: int) -> None:
-        with progress_lock:
-            current = max(current, completed)
-            print(message, flush=True)
-            if reporter:
-                reporter(state, message, current, total)
+def rows(records: dict[str, Any] | None, *, workspace: str | None = None) -> list[Row]:
+    """The saved windows of the desktop apps; apps without a visible window are never started."""
     if records is None:
-        report("skipped", "No social app checkpoint; nothing will be launched", len(apps))
-        return 0
+        return []
     validate_social_apps(records)
-    missing = sorted(set(records) - set(app_by_id))
-    total += len(missing)
-    for identifier in missing:
-        message = f"{identifier}: saved desktop app is not configured"
-        errors[identifier] = message
-        evidence_results.append(ProviderItemResult("social-apps", identifier,
-            PhaseEvidence(EvidenceState.FAILED, message), PhaseEvidence(EvidenceState.SKIPPED),
-            PhaseEvidence(EvidenceState.SKIPPED), attention=(message,)))
-        completed += 1
-        report("running", message + "; not launching", completed)
-    def restore_independent(app: App, targets: list[dict[str, Any]]) -> int:
-        """Restore windows that each belong to a process of their own, one after another.
+    apps = {app.id: app for app in configured_apps()}
+    result = []
+    for identifier, record in records.items():
+        for index, target in enumerate(record["windows"], 1):
+            if workspace and target["workspace_name"] != workspace:
+                continue
+            app = apps.get(identifier)
+            result.append(Row(
+                f"{identifier}:{index}", app.label if app else identifier,
+                (*app.aliases, *map(str.lower, app.desktop_ids)) if app else (), target,
+                partial(_open, app, target) if app else partial(_not_configured, identifier)))
+    return result
 
-        A window is taken only if it did not exist before its launch and is a
-        window of the target's notebook; an existing window of another
-        workspace is never selected, moved or closed.
-        """
-        claimed: set[int] = set()
-        item_errors = []
-        restored = 0
-        for index, target in enumerate(targets):
-            notebook = target.get("trilium_dir")
-            notebooks: dict[int, str | None] = {}
 
-            def notebook_of(window: dict[str, Any]) -> str | None:
-                # A new window may show before its process opens the database: only a found notebook is kept.
-                if notebooks.get(window["id"]) is None:
-                    notebooks[window["id"]] = trilium_notebook(window.get("pid"))
-                return notebooks[window["id"]]
-
-            windows = matching_windows(app, capture_shell())
-            before = frozenset(window["id"] for window in windows)
-            same = [window for window in windows if notebook_of(window) == notebook]
-            reuse = next((window for window in same if window["id"] not in claimed
-                          and window["id"] not in excluded_windows and not window.get("sticky")
-                          and window["workspace"] == target["workspace"]), None)
-            selected_ids: list[int] = []
-            try:
-                if reuse is None and not notebook and same:
-                    if lifecycle and len(targets) == 1:
-                        raise ProviderEffectNotStarted(f"{app.label}: a Trilium without a saved notebook is already running")
-                    report("running", f"{app.label}: window {index + 1}: a Trilium without a saved notebook is "
-                           "already running; not launching another", completed)
-                    continue
-                if reuse is None:
-                    try:
-                        command = [str(trilium_wrapper()), notebook] if notebook else ["/usr/bin/gtk-launch", desktop_id(app)]
-                    except (CommandError, OSError, ValueError) as error:
-                        if lifecycle and len(targets) == 1:
-                            raise ProviderEffectNotStarted(str(error)) from error
-                        raise
-                    token = uuid.uuid4().hex
-                    # A running process of this notebook hands a second launch to itself and
-                    # opens a window only when asked to.
-                    options = {"environment": {"TRILIUM_ELECTRON_FLAGS": TRILIUM_NEW_WINDOW_FLAGS}} \
-                        if notebook and same else {}
-                    launch_graphical_service(command, f"social-{app.id}", workspace_launch=token,
-                                             graceful=True, **options)
-                    report("running", f"{app.label}: launched window {index + 1} of {len(targets)}", completed)
-                    accept = lambda window: window["id"] not in before and notebook_of(window) == notebook
-                else:
-                    accept = lambda window, wanted=reuse["id"]: window["id"] == wanted
-                window_id = _restore_window(
-                    app, target, claimed=claimed, deadline=time.monotonic() + timeout,
-                    no_place=no_place, settle_seconds=1 if reuse else 3,
-                    notify=lambda message: report("running", message, completed),
-                    on_selected=selected_ids.append, accept=accept)
-                claimed.add(window_id)
-                restored += 1
-                evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
-                    PhaseEvidence(EvidenceState.VERIFIED, f"Observed app window {window_id}"),
-                    PhaseEvidence(EvidenceState.SKIPPED, "App content recovery is owned by the application"),
-                    PhaseEvidence(EvidenceState.SKIPPED if no_place else EvidenceState.VERIFIED),
-                    reused=reuse is not None, native_window_id=window_id)
-            except ProviderEffectNotStarted:
-                raise
-            except (CommandError, OSError, ValueError) as error:
-                claimed.update(selected_ids)
-                item_errors.append(f"window {index + 1}: {error}")
-                evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
-                    identity=PhaseEvidence(EvidenceState.VERIFIED if selected_ids else EvidenceState.FAILED,
-                                           "Exact app window selected" if selected_ids else str(error)),
-                    content=PhaseEvidence(EvidenceState.SKIPPED),
-                    placement=PhaseEvidence(EvidenceState.WAITING if isinstance(error, PlacementPending) else EvidenceState.FAILED,
-                                            str(error), True, getattr(error, "request_id", None)))
-            with progress_lock:
-                evidence_results.append(evidence)
-        if item_errors:
-            raise ProviderRestoreError("; ".join(item_errors))
-        report("running", f"{app.label}: restored {restored} window(s)", completed)
-        return restored
-
-    def restore_app(app: App) -> int:
-        record = records.get(app.id)
-        if record is None:
-            report("running", f"{app.label}: no saved state; not launching", completed)
-            return 0
-        placements = [item for item in record["windows"] if not workspace or item["workspace_name"] == workspace]
-        if record["mode"] != "windowed" or not placements:
-            report("running", f"{app.label}: {record['mode']}; not launching" if not workspace else f"{app.label}: no saved windows selected; not launching", completed)
-            return 0
-        if dry_run:
-            report("running", f"{app.label}: would restore {len(placements)} saved window(s)", completed)
-            return len(placements)
-        tokens = []
-        try:
-            targets = [dict(placement) if no_place else _target(placement) for placement in placements]
-            if app.id == "steam" and sum(item["state"] == "maximized" for item in record["windows"]) == 1:
-                for target in targets:
-                    if target["state"] == "maximized" and "steam_main" not in target:
-                        target["_legacy_main_candidate"] = True
-            report("running", f"{app.label}: checking {len(targets)} saved window(s)", completed)
-            if app.independent_windows:
-                return restore_independent(app, targets)
-            existing = matching_windows(app, capture_shell())
-            reusable = (scoped_reusable_windows(app, existing, targets[0]["workspace"], excluded_windows)
-                        if workspace_switch else frozenset())
-            launched = (len(reusable) if workspace_switch else len(existing)) < len(targets)
-            launch_token = None
-            # The main process of snap Slack and Discord reads as an empty
-            # environment, so its launch receipt cannot be seen. With no window
-            # of the app before the launch, a window without any receipt can
-            # only be this launch's.
-            sole_launch = False
-            deadline = None
-            snap_started = None
-            snap = None
-            if launched:
-                try:
-                    launcher = desktop_id(app)
-                except CommandError as error:
-                    raise ProviderEffectNotStarted(str(error)) from error
-                snap = _snap_name(launcher)
-                if snap is not None:
-                    started = time.monotonic()
-                    deadline = started + timeout
-                    baseline = 0 if workspace_switch else len(existing)
-                    was_running = app.id in running_apps(apps=(app,))
-
-                    def snap_started() -> bool:
-                        nonlocal existing
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return False
-                        shell = capture_shell(timeout=min(1, remaining))
-                        if not shell.get("available"):
-                            raise CommandError(f"{app.label}: GNOME window state became unavailable")
-                        if workspace_switch:
-                            return False  # A scoped launch owns its own window.
-                        existing = matching_windows(app, shell)
-                        return len(existing) > baseline or (not was_running and app.id in running_apps(apps=(app,)))
-
-                    launched = not _wait_for_snap_refresh(
-                        snap, app.label, min(deadline, started + SNAP_REFRESH_WAIT),
-                        lambda message: report("running", message, completed), snap_started,
-                    )
-                    if launched and time.monotonic() >= deadline:
-                        raise ProviderEffectNotStarted(f"{app.label}: restoration deadline elapsed before launch")
-            if launched:
-                # An app-wide expectation would move a sibling window before
-                # the restore loop could identify the saved one.
-                if not no_place and not workspace_switch and app.id != "steam" and len(record["windows"]) == 1:
-                    token = expect_window(app.aliases[0], targets[0])
-                    if token:
-                        tokens.append(token)
-                    if snap_started is not None:
-                        launched = not snap_started()
-            if launched:
-                launch_token = uuid.uuid4().hex if workspace_switch else None
-                sole_launch = workspace_switch and not existing
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise ProviderEffectNotStarted(f"{app.label}: restoration deadline elapsed before launch")
-                launch_options = {"workspace_launch": launch_token} if launch_token else {}
-                launch_graphical_service(["/usr/bin/gtk-launch", launcher], f"social-{app.id}", **launch_options)
-                report("running", f"{app.label}: launched; waiting for its window", completed)
-                def launch_visible() -> bool:
-                    if not workspace_switch:
-                        return snap_started()
-                    # A scoped launch is shown by a window of its own process tree.
-                    shell = capture_shell(timeout=1)
-                    return shell.get("available") is True and any(
-                        _launched_by(item["pid"], launch_token)
-                        or (sole_launch and workspace_launch_unmarked(item["pid"]))
-                        for item in matching_windows(app, shell))
-
-                if snap_started is not None and _refresh_interrupted_launch(
-                        snap, app.label, deadline, lambda message: report("running", message, completed),
-                        launch_visible):
-                    # snapd began refreshing between the probe and the launch;
-                    # the launch is retried once, after the change finished.
-                    launch_graphical_service(["/usr/bin/gtk-launch", launcher], f"social-{app.id}",
-                                             **launch_options)
-                    report("running", f"{app.label}: launched again after the snap refresh", completed)
-            if deadline is None:
-                deadline = time.monotonic() + timeout
-            claimed: set[int] = set()
-            item_errors = []
-            for index, target in enumerate(targets):
-                selected_ids = []
-                try:
-                    window_id = _restore_window(
-                        app, target, claimed=claimed, deadline=deadline,
-                        no_place=no_place, settle_seconds=3 if launched else 1,
-                        notify=lambda message: report("running", message, completed),
-                        on_selected=selected_ids.append,
-                        scoped=workspace_switch, reusable=reusable, launch_token=launch_token,
-                        unmarked_ok=sole_launch, excluded_windows=excluded_windows if workspace_switch else frozenset(),
-                        allow_tray=allow_discord_tray and len(targets) == 1,
-                    )
-                    claimed.add(window_id)
-                    evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
-                        PhaseEvidence(EvidenceState.VERIFIED, f"Observed app window {window_id}"),
-                        PhaseEvidence(EvidenceState.SKIPPED, "App content recovery is owned by the application"),
-                        PhaseEvidence(EvidenceState.SKIPPED if no_place else EvidenceState.VERIFIED),
-                        reused=window_id in {window["id"] for window in existing}, native_window_id=window_id)
-                except (CommandError, OSError, ValueError) as error:
-                    claimed.update(selected_ids)
-                    item_errors.append(f"window {index + 1}: {error}")
-                    evidence = ProviderItemResult("social-apps", f"{app.id}:{index + 1}",
-                        identity=PhaseEvidence(EvidenceState.VERIFIED if selected_ids else EvidenceState.FAILED,
-                                               "Exact app window selected" if selected_ids else str(error)),
-                        content=PhaseEvidence(EvidenceState.SKIPPED),
-                        placement=PhaseEvidence(EvidenceState.WAITING if isinstance(error, PlacementPending) else EvidenceState.FAILED,
-                                                str(error), True, getattr(error, "request_id", None)))
-                with progress_lock:
-                    evidence_results.append(evidence)
-            if item_errors:
-                raise ProviderRestoreError("; ".join(item_errors))
-            report("running", f"{app.label}: restored {len(targets)} window(s)" + (" (placement disabled)" if no_place else " on their saved workspace/display"), completed)
-            return len(targets)
-        except (CommandError, OSError, ValueError) as error:
-            if not isinstance(error, ProviderRestoreError) or isinstance(error, ProviderEffectNotStarted):
-                with progress_lock:
-                    evidence_results.append(ProviderItemResult("social-apps", app.id,
-                        PhaseEvidence(EvidenceState.UNKNOWN), PhaseEvidence(EvidenceState.SKIPPED),
-                        PhaseEvidence(EvidenceState.FAILED, str(error), True), attention=(str(error),)))
-            report("running", f"{app.label}: failed — {error}", completed)
-            raise
-        finally:
-            for token in tokens:
-                cancel_expected_window(token)
-
-    restored = 0
-    jobs = {app.id: (lambda app=app: restore_app(app)) for app in apps}
-    for name, result, error in completed_jobs(jobs, serial=dry_run):
-        with progress_lock:
-            completed += 1
-            current = completed
-        if error:
-            errors[name] = f"{app_by_id[name].label}: {error}"
-            if isinstance(error, ProviderEffectNotStarted):
-                no_effect_errors.add(name)
-        else:
-            restored += int(result or 0)
-        report("running", f"{app_by_id[name].label}: completed", current)
-    if errors:
-        message = "; ".join(errors[identifier] for identifier in (*app_by_id, *missing) if identifier in errors)
-        report("waiting" if waiting_only(evidence_results) else "failed", message, total)
-        if (workspace_switch and not restored and len(errors) == 1
-                and set(errors) == no_effect_errors
-                and sum(1 for record in records.values() if record["mode"] == "windowed"
-                        for item in record["windows"] if not workspace or item["workspace_name"] == workspace) == 1):
-            raise ProviderEffectNotStarted(message, evidence_results)
-        raise ProviderRestoreError(message, evidence_results)
-    verb = "Would restore" if dry_run else "Restored"
-    report("ready" if restored else "skipped", f"{verb} {restored} social app window(s); background/stopped apps were not launched", total)
-    return ProviderCount(restored, evidence_results)
+def _not_configured(identifier: str, _desk: Desktop) -> int:
+    raise NotDone(f"{identifier} did not open: it is missing from desktop-apps.toml")

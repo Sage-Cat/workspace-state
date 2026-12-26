@@ -10,7 +10,7 @@ import argparse
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import file_manager, social_apps, vscode
+from . import desktop, file_manager, social_apps, steps, vscode
 
 
 @dataclass(frozen=True)
@@ -33,11 +33,20 @@ def _capture_social(shell, exact_ids, scoped_ids):
 
 
 def _restore_social(snapshot, args, reporter, switch_options):
-    return social_apps.restore_social_apps(
-        snapshot.get("social_apps"), dry_run=args.dry_run,
-        no_place=args.no_place, workspace=args.workspace, reporter=reporter, **switch_options,
-        **({"lifecycle": True, "allow_discord_tray": getattr(args, "allow_discord_tray", True)}
-           if getattr(args, "lifecycle", False) else {}))
+    return steps.restore_rows("social-apps", social_apps.rows(snapshot.get("social_apps"), workspace=args.workspace),
+                              dry_run=args.dry_run, place=not args.no_place, reporter=reporter,
+                              desk=switch_desk(args.workspace, **switch_options))
+
+
+def switch_desk(workspace: str | None, *, workspace_switch: bool = False,
+                excluded_windows: frozenset[int] = frozenset()) -> steps.Desktop | None:
+    """The desktop of an older `wsctl workspace on`: windows of the other workspaces are not its own."""
+    if not workspace_switch:
+        return None
+    desk = steps.Desktop(others={name for name in desktop.workspace_names() if name != workspace})
+    for window_id in excluded_windows:
+        desk.claim(window_id)
+    return desk
 
 
 def _capture_file_manager(shell, exact_ids, scoped_ids):

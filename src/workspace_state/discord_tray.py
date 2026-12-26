@@ -7,9 +7,6 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable
-
-from .util import CommandError
 
 _BUS = "org.freedesktop.DBus"
 _BUS_PATH = "/org/freedesktop/DBus"
@@ -159,40 +156,24 @@ def _open_item(bus, owner: str) -> tuple[int, int] | None:
     return (revision, matches[0]) if len(matches) == 1 else None
 
 
-def show_window(*, deadline: float, before_effect: Callable[[int], bool]) -> bool:
-    """Try one exact native Open Discord action, without launching or stopping an app.
+def show_window(*, seconds: float = 3) -> bool:
+    """Choose Open Discord in the tray menu of the one running Discord; False if there is none yet.
 
-    The caller must authorize the selected PID against its launch policy and
-    fresh native window inventory. False means no activation was submitted.
-    An uncertain submission raises so callers cannot issue another action.
+    The caller has seen no Discord window. An uncertain request counts as made,
+    so nobody makes a second one.
     """
-    deadline = min(deadline, time.monotonic() + 5)
-    if time.monotonic() >= deadline:
-        return False
     try:
-        bus = _SessionBus(deadline)
+        bus = _SessionBus(time.monotonic() + seconds)
         candidate = _find_owner(bus)
-        if candidate is None:
-            return False
-        owner, pid = candidate
-        item = _open_item(bus, owner)
-        if item is None:
+        item = candidate and _open_item(bus, candidate[0])
+        # Item numbers change with the menu, so its revision and owner are read again just before the request.
+        if (not item or _find_owner(bus) != candidate or not _owner_is_discord(bus, *candidate)
+                or _open_item(bus, candidate[0]) != item):
             return False
     except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError):
         return False
-
     try:
-        # Item IDs can change when the menu changes. Verify the exact menu
-        # revision and unique bus owner before the caller's native guard.
-        if (_find_owner(bus) != candidate or not _owner_is_discord(bus, owner, pid) or _open_item(bus, owner) != item
-                or time.monotonic() >= deadline):
-            return False
+        bus.activate(candidate[0], item[1])
     except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return False
-    if before_effect(pid) is not True or time.monotonic() >= deadline:
-        return False
-    try:
-        bus.activate(owner, item[1])
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
-        raise CommandError("Discord tray activation outcome could not be confirmed") from error
+        pass
     return True
