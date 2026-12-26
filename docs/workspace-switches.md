@@ -19,23 +19,18 @@ off` refuses it before any change ("NAME is the primary workspace and always
 stays on"), `list --json` marks its row with `"primary": true`, and no cleanup
 ever removes it. The last workspace cannot be switched off either. Login does not create the workspaces that are
 off. Windows of other workspaces are bound by their workspace name, so the
-index shifts of a removal or insertion change nothing for them. A removal or
-insertion waits while another workspace has an unfinished switch, because its
-retry compares window indices.
+index shifts of a removal or insertion change nothing for them, also while
+another workspace has an unfinished switch.
 
 Removal and insertion need the `edit_workspaces` capability of gnome-winctl.
 Without it a switched-off workspace stays in GNOME, as before. An older
 release left switched-off workspaces in GNOME: repeating `off` removes such an
 empty workspace, and so does any other Off or On while it holds its
 locks. The end of the next login does so for all of them: it waits up to 30
-seconds for the locks and for pending restoration results, and writes a
-diagnostic for everything it skips. GNOME refuses to edit workspaces while
-window placements are pending (`placements_pending`, printed as JSON with exit
-code 1). The edit a command exists for is retried for up to 20 seconds, then
-the command ends with exit code 3 and asks to retry. The cleanup of other
-workspaces and the login cleanup make one attempt and stop with a diagnostic. The cleanup runs once in every run of the login finalizer, also when the
-restoration has already ended the operation, writes a diagnostic for what it
-removed or skipped and never changes the login result. `wsctl workspace forget --yes`
+seconds for the locks and writes a diagnostic for everything it skips. Each
+edit is asked for once; when GNOME refuses it, repeat the command. The cleanup
+runs once in every run of the login finalizer and never changes the login
+result. `wsctl workspace forget --yes`
 of a removed workspace puts an empty one back first.
 
 Turning off captures the workspace, checks that every known window has a
@@ -91,16 +86,14 @@ archive keeps the list of the closed applications for reference only.
 Trilium Desktop is known, and each of its windows is a separate recipe that
 remembers the notebook directory of its process (from the open
 `.trilium/data/document.db`, else `TRILIUM_DATA_DIR`, the only variable read).
-Windows are started one after another, each with
-`trilium-repo DIR`, or the plain launcher when no directory was saved and no
-such Trilium runs (otherwise it is skipped with a note). A second window of a
-notebook that already runs is started with `--new-window`, because Trilium
-otherwise only focuses the running one. Each window is bound to the saved
-target only if it did not exist before the launch and its process shows the
-same notebook; an existing window is never moved. The launch unit stops
-gracefully at logout (SIGTERM to the whole group, SIGKILL only after 30
-seconds). Turning on restores Trilium after the workspace is on, and a Trilium
-that cannot be restored is a note, never a workspace left in `opening`.
+Turning on takes an open window of the saved notebook or starts
+`trilium-repo DIR` once, or the plain launcher when no directory was saved.
+Windows of one notebook are started one after another, and a further window of a
+running notebook is started with `--new-window`, because Trilium otherwise only
+focuses the running one. A window on another workspace is never taken or moved.
+The launch unit stops gracefully at logout (SIGTERM to the whole group, SIGKILL
+only after 30 seconds). A Trilium that cannot be restored is a note, never a
+workspace left in `opening`.
 
 Any other known desktop app (Telegram, Viber, Slack) has one main window. When
 that window is already open on another workspace, turning on leaves it there,
@@ -138,7 +131,7 @@ windows yourself; `forget` ends the pause but does not prevent a replay.
 reopen the windows saved in it, and items the ordinary checkpoint still lists as
 pending are no longer hidden, so they return at the next login unless dropped
 with `wsctl forget KEY`. Without `--yes` the command only says what it would
-discard. A partial transition retains the archive and its retry
+discard. An interrupted or blocked Off retains the archive and its retry
 direction. Save or cancel application prompts yourself. To reverse an
 interrupted close, choose **Keep … on and restore closed windows**. When the
 screen is unlocked, monitor recovery continues to use the existing GNOME
@@ -147,17 +140,20 @@ window controller.
 When an archived workspace shares a Chrome profile or VS Code data directory
 with an active workspace, cold startup opens only the active recipes. For
 Chrome, the profile starts with its own session restore, which holds only the
-windows of workspaces that are on, and Workspace State places those windows at
+windows of workspaces that are on, and Workspace State moves those windows to
 their saved workspace and display instead of rebuilding them from URLs. A
 profile that has no window of an enabled workspace, or whose switch did not
 finish, starts without a startup window so Chrome cannot replay a closed
-window; its windows stay in the archive. A native window that cannot be paired
-with the saved placement fails only its own item: it is never rebuilt from URLs
-or closed, and `wsctl browser reopen` can open a saved regular window that is
-missing. If VS
-Code's `window.restoreWindows` is `preserve`, it can reopen parked projects on
-its own. Workspace State defers a cold launch in this configuration and shows
-the reason.
+window; its windows stay in the archive. If VS Code's `window.restoreWindows`
+is `preserve`, it can reopen parked projects on its own.
+
+## Turning on
+
+Each archived window is opened once: an open window is taken, a missing one is
+started, and the window mover gets one move for it. Nothing is verified
+afterwards. A window that does not open is a note, and the workspace is on. A
+window that an interrupted Off left open stays where it is. A single-window app
+that is open on another workspace stays there.
 
 ## VS Code
 
@@ -166,34 +162,13 @@ a terminal with a running command. Diff and preview editors, settings, chat and
 other webviews do not block; they are closed with the window and VS Code is
 free to restore them or not.
 
-Turning on a window that shows a folder starts VS Code with `--user-data-dir`,
-`--profile` when it is not the default, and `--new-window --folder-uri <folder>`,
-with no file argument, so VS Code restores that window's own editors, including
-diffs and Markdown previews (webview state may be lost). Workspace State accepts
-only a window that did not exist before the launch and shows exactly that
-folder. It does not launch when the folder is already open in another window,
-because `code` would focus that window and the switch would move it, or when
-GNOME cannot list the current windows; the item needs attention. Closing that
-window fixes it; moving it to the target workspace helps only when it shows
-exactly the saved tabs and has no unsaved work. After a short quiet period it
-reopens only plain text files that VS Code did not restore, so no tab is opened
-twice.
-
-The launched window is noted in a private file in the runtime launch directory,
-keyed by the switch token and the saved window, as soon as the window is
-identified. If that On then does not finish (failed placement or tab reopening,
-or a deadline after the window was identified), a retry takes the same window
-back while it still exists with the same window ID and companion instance,
-instead of treating it as someone else's; the note is removed when the window
-is verified. If the deadline passes before the window or its companion shows
-up, nothing is noted and a retry reports the folder as already open. Apart from
-the noted window, only a window on the target workspace that shows exactly the
-saved tabs and has no unsaved work is reused; any other window with the folder
-is refused.
-
-Windows without a folder, and `.code-workspace` windows, still start with a
-scoped launch marker file that is closed afterwards. Login restore never uses a
-marker.
+Turning on takes an open window with the same project, or starts the editor
+once with `--user-data-dir`, `--profile` when it is not the default, and
+`--new-window --folder-uri <folder>`, so VS Code restores that window's own
+editors (webview state may be lost). A folder or workspace that is already open
+on another workspace is not launched, because `code` would focus that window.
+Plain text files that VS Code did not restore are asked for once. A window
+without a folder is started with a marker file that is closed afterwards.
 
 A local terminal blocks when its root process is not an interactive shell
 (`ssh`, `python`, a task), when a shell integration command is running, or when
@@ -213,33 +188,13 @@ keeps its stricter rule (any unsaved edit or non-file editor blocks).
 
 ## Chrome
 
-The companion marks each selected regular Chrome window immediately before it
-closes. On return it finds that exact window in Chrome's recently closed list
-and asks Chrome to reopen it. A window on a different workspace can contain
-identical URLs and still remain independent. The companion needs the Chrome
-`sessions` permission for this operation. If Chrome asks for approval after
-updating, open `chrome://extensions` and enable **Workspace State Companion**
-in the affected profile. Run `wsctl deployment doctor` to compare the
-installed and running versions.
-
-Chrome exposes up to 25 recently closed entries per profile. If the marked
-window is no longer available, Workspace State rebuilds its tabs and groups in a new
-window from the archive. Archived URLs, order, pinning, selected tab, group
-membership, names, colors and collapsed state are recoverable. Browser-generated
-group IDs may change. Page history, form state, and in-page application memory are not part
-of the URL archive. Even native window restore may omit the Back history of a
-tab in a saved Chrome group. Private windows require separate handling and
-are left open.
-
-Turning on checks each reopened tab against its archived URL. A page may
-rewrite its own address once it loads: the server can re-encode the query
-(`%20` as `+`) and a script can change the fragment, reorder the parameters or
-drop those it has used. Such a tab still counts as restored when the scheme,
-host and path are the same byte for byte and every decoded query parameter was
-in the archived address with that value; the fragment is not compared. Tab
-groups are compared by the same rule. A redirect to another host or path, such
-as a login page, still fails verification, and the window stays open for
-inspection.
+The companion captures each selected window's tabs and groups, and GNOME closes
+the window. Turning on takes an open window that shows more than half of the
+saved tabs, or creates a new window with the saved URLs, order, pinning,
+selected tab and groups (names, colors and collapsed state). Page history, form
+state and in-page application memory are not part of the URL archive. Group IDs
+may change. Private windows are not reopened. Turning on does not check the
+pages afterwards.
 
 Turning off needs every tab to be reopenable by its URL: `http:`, `https:`,
 `file:`, `about:blank` and `chrome://` pages (settings, extensions, history and
@@ -247,5 +202,3 @@ the like) qualify. `data:`, `blob:`, `devtools:`, `view-source:`,
 `chrome-extension:` and similar pages, and `chrome://` pages that act on the
 browser (`crash`, `kill`, `quit`, `restart`, `hang`), do not; the message names
 their schemes so you can close those tabs first.
-
-[Chrome sessions API](https://developer.chrome.com/docs/extensions/reference/api/sessions)

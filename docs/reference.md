@@ -63,14 +63,10 @@ are never rewritten automatically.
 
 The fixed unpacked-extension ID is `gnccboicpdhhhpdcogeleiegokieocmn`.
 
-Ordinary login restoration reuses native tab groups. Explicitly [reopening a parked workspace](workspace-switches.md) can reconstruct groups from its archive.
-Groups are recognized by their member tabs, so unnamed groups with the same color
-remain separate. Retries preserve their existing group IDs.
-
-Chrome's extension API cannot reopen closed saved groups from the bookmarks bar.
-If Chrome has not restored an original group, its tabs can be restored ungrouped;
-the HUD reports the missing group for manual reopening. No duplicate saved group
-is created. Group membership and names are left as Chrome restored them.
+Restore leaves the tab groups of an open Chrome window as they are. A window that
+wsctl creates again gets its saved groups. A group that Chrome refuses is left
+out and its tabs stay. Chrome's extension API cannot reopen a saved group from
+the bookmarks bar.
 See the [Chrome tab-group API](https://developer.chrome.com/docs/extensions/reference/api/tabGroups).
 
 `make install` also installs the Alacritty startup wrappers. Both the desktop
@@ -184,7 +180,7 @@ the live system. They are not installed by default.
 
 ```sh
 wsctl save                 # replace the one saved state
-wsctl save --auto          # periodic checkpoint; reads Chrome by window titles after a verified restore
+wsctl save --auto          # periodic checkpoint; reads Chrome by window titles after a restore or a save
 wsctl save --auto --final  # the bounded final save the session agent runs at power-off
 wsctl show --details       # inspect it, including pending items
 wsctl forget KEY...        # drop pending items that should not be restored
@@ -207,12 +203,6 @@ and names each kept category; exit status 0 means every category was captured
 completely. `--allow-partial` is not a complete-save verification. Without a
 last good state, an incomplete category is published, marked failed in its
 provenance and not accepted.
-
-While a login restore leaves a VS Code or desktop app window's placement
-unverified, periodic checkpoints keep its saved destination rather than where
-the window stands now; a successful `wsctl save` accepts the live placement. A
-desktop app whose windows all stand at their saved destinations again is saved
-as observed, with what only the live window knows, such as a Trilium notebook.
 
 For unresolved older native clients, `wsctl save --verify-idle-codex` explicitly
 allows a bounded `/status` query in each affected pane. The client must be idle
@@ -264,23 +254,17 @@ in the canonical order, so the name is not lost; if GNOME cannot insert it
 `$XDG_RUNTIME_DIR/workspace-state/startup-<boot-id>-<login-id>/`; the session
 agent's restore and a manual `wsctl startup` are serialized by the startup
 lock. A repeated run in the same login is a reconcile: each category finds what
-is live and restores what is missing, and a conversation that is live is never
-marked failed. It leaves alone a category whose placements the compositor still
-owns, and skips Chrome once this operation restored its windows. It may return
-a window that the user moved to its saved place. After the operation ended or
-expired the command is refused (use `wsctl restore`). `--force` is accepted and
-ignored.
+is live and opens what is missing, and a conversation that is live is never
+marked failed. It skips Chrome once this operation restored its windows. It may
+ask for a window that the user moved to go back to its saved place. After the
+operation ended or expired the command is refused (use `wsctl restore`).
+`--force` is accepted and ignored.
 
-New and reused Alacritty windows share the same verified placement path. For an
-inactive destination workspace, the exact window is first placed on the current
-workspace, its monitor/state/frame are allowed to settle, and only then is it
-sent to the saved workspace. A GNOME `placed: true, deferred: true` response is
-not proof of completion: the observed final workspace, display and state must
-remain correct for one second before the HUD counts that terminal as restored.
-Each window has a bounded 12-second placement wait with expected/observed details
-on failure. A known but disconnected saved display is an error, not silent
-success on the primary monitor. Already-correct windows are verified without
-moving them, and this procedure never restarts tmux or its panes.
+Restore opens each missing window once, or takes the open one, and asks the
+window mover for one move to the saved workspace, display, state and frame. It
+does not check where the window landed. A window that did not open or could not
+be moved is one failed item; a window whose display is absent is moved when the
+display returns, and its line says so. Restore never restarts tmux or its panes.
 
 `save` keeps the last good recipe of a category whose capture is incomplete:
 the GNOME or Chrome companion is unavailable, a window lacks placement, a live
@@ -340,10 +324,9 @@ saves the pane as unresolved and keeps the saved conversation pending.
 `save --auto` writes a periodic checkpoint. `wsctl-checkpoint.timer` runs it two
 minutes after login and then five minutes after each run ends, while the
 graphical session is active. It captures every category. Chrome windows are
-identified by their titles alone, so the capture never activates a tab or marks
-or focuses a window; a title that is ambiguous or changes during the capture
-keeps the previous Chrome recipe. Page titles, focus and the active tab alone do
-not republish. The final save keeps the Chrome recipe of the last periodic
+identified by their titles, so the capture never activates, marks or focuses a
+window. A Chrome window whose GNOME window cannot be found keeps the previous
+Chrome recipe. Page titles, focus and the active tab alone do not republish. The final save keeps the Chrome recipe of the last periodic
 checkpoint, because Chrome closes while it runs. An unresolved conversation pane
 is saved as unresolved while its saved identity stays pending; any other
 terminal problem keeps the whole terminal recipe. It publishes only when a
@@ -385,7 +368,7 @@ visibility and placement as part of the durable workspace save.
 Each app records whether its process was running and one of three modes:
 
 - `windowed`: at least one non-minimized normal GNOME window, on any workspace.
-  Launch only if needed; reuse existing windows and restore their named workspace,
+  Launch only if needed; reuse existing windows and ask for their named workspace,
   physical display, geometry and window state. Windows on an inactive workspace
   still count; a window need not be focused or unobscured.
 - `background`: running with no such window (including tray-only/minimized apps).
@@ -394,18 +377,16 @@ Each app records whether its process was running and one of three modes:
 
 Restore never kills an independently running app and never sends messages.
 It uses installed desktop launchers and independent graphical service ownership.
-If a launcher replaces its splash/updater window (as Discord does), restoration
-follows the replacement instead of waiting on the vanished window ID. Steam's
-update window, also titled Steam, never counts as its main window. Newly
-launched windows must keep their verified placement for three seconds; retries
-share the original per-app deadline and never relaunch the app. Activity logs
-identify window replacements and report the observed placement on timeout.
-One app's failure remains visible in the HUD but does not skip the other apps or
-block the subsequent drive handoff. An absent saved monitor/workspace or missing
-secondary app window is an explicit failure, not a guessed new destination or
-false success. Unsupported app-specific pop-out creation is not fabricated.
-Old checkpoints without `social_apps` launch none of these apps until a full
-save records their actual state. Terminal-only autosave preserves this recipe.
+It takes an open window of the app or starts the app once, waits up to 60 s for
+the window and asks the mover for one move. A snap that is being refreshed is
+waited for up to 15 s. Discord that started in the tray is asked once to show its
+window. Steam's update window, also titled Steam, never counts as its main
+window. A single-window app that is open on another open workspace is not moved.
+One app's failure stays visible in the HUD and does not skip the other apps or
+block the drive handoff. Unsupported app-specific pop-out creation is not
+fabricated. Old checkpoints without `social_apps` launch none of these apps
+until a full save records their actual state. Terminal-only autosave preserves
+this recipe.
 
 For a non-disruptive inspection or isolated reconciliation (no host power action):
 
@@ -434,11 +415,10 @@ or application credentials belong in this file.
 
 **Trilium Desktop** is registered by default (window class `trilium`, launcher
 `trilium.desktop`, executable `trilium`), so it needs no entry and no old
-checkpoint has to mention it. Each saved window is restored by a launch of its
-own, one after another, at login and by Workspace On, and is placed on its
-saved workspace and display by name; a window is taken only if it did not
-exist before its launch and shows the saved notebook, and a window of another
-workspace is never taken, moved or closed. Turning a workspace off needs no single-window check for it.
+checkpoint has to mention it. Each saved window takes an open window of its
+notebook or gets one launch of its own; launches of one notebook go one after
+another. A window on another open workspace is never taken, moved or closed.
+Turning a workspace off needs no single-window check for it.
 The save takes the notebook from the database the process holds open
 (`DIR/.trilium/data/document.db`; databases of two notebooks name none), since
 Chromium overwrites the process's environment area with its title; only then
@@ -448,8 +428,8 @@ the environment. The directory DIR is kept, and the restore starts
 starts a plain Trilium, which decides which notes it opens, unless one without
 a notebook already runs. A further window of a running notebook is launched
 with `--new-window` (`TRILIUM_ELECTRON_FLAGS`), since Trilium only focuses the
-running one otherwise. A failure degrades its item and never stops the login
-or leaves a workspace in `opening`. Its launch unit stops gracefully at logout.
+running one otherwise. A failure is a note on its item and never stops the
+login. Its launch unit stops gracefully at logout.
 
 The next save captures these windows using the same visibility and placement
 rules. Adding an entry alone does not launch it: an older checkpoint with no
@@ -581,7 +561,7 @@ category whose job raised publishes `failed`. Either way `wsctl startup` exits 0
 and the other categories continue. Only an orchestration failure exits non-zero:
 an unreadable snapshot, the startup lock, unavailable GNOME shell or placement
 capabilities, a failed `workspace` stage, or a cancelled or expired operation.
-A repeated startup reconciles the categories again; the status document, not a marker, tells which stage is waiting for the compositor.
+A repeated startup reconciles the categories again; the status document, not a marker, tells which stage is waiting.
 A manual `wsctl restore` exits 0 when everything selected was restored, 1 when
 nothing matched the selection, 2 on an error, and 3 when some item needs
 attention and stays pending (the same code as a partial `save`).
@@ -653,120 +633,50 @@ private rolling copy at
 
 Chrome communicates through a native-messaging host and a private Unix socket
 under `$XDG_RUNTIME_DIR/workspace-state/`; wsctl does not parse Chrome's private
-session files. After the one-time companion installation, startup launches each
-missing saved profile with its exact `--profile-directory`,
-`--restore-last-session` and `--hide-crash-restore-bubble`, then waits until
-Chrome's own window set settles. The paired switches request one native recovery
-for an owned startup, including a profile whose previous process crashed. Chrome
-restores its own tabs, session data and groups before wsctl begins placement;
-wsctl does not edit profile exit flags or run a browser restart loop.
-The settle check tracks window IDs and ordered tab identities; page titles,
-loading flags, focus, and geometry cannot prolong this structural wait.
+session files.
 
-Startup never creates, closes, navigates or regroups a Chrome tab or window.
-Chrome's own session restore brings the windows back; wsctl reads them
-(`capture` with transient tab and group IDs) and pairs each native window with a
-saved window by an overlapping multiset of tab URLs. Windows with the same
-navigation and one saved destination pair first; otherwise a pair needs the
-strictly largest overlap from both sides, and the last window left on each side
-pairs by elimination. Each paired window is placed, with its current tabs and
-groups, at the saved workspace, physical monitor, geometry and state. A page
-that loads, redirects or opens tabs during the restore does not block placement.
-Only a native window that disappears or changes type or incognito state fails,
-and only its own item.
+**Restore.** A profile that is not connected is started once with its
+`--profile-directory` and `--hide-crash-restore-bubble`. At login startup it also
+gets `--restore-last-session`, and wsctl waits until Chrome's window list stays
+unchanged for two seconds; in other procedures it starts with one marker window
+that the first saved window takes. The companion must connect within 60 s and
+report protocol version 3 with `list_windows`, `restore_window`, `finish_window`
+and `exact_capture_identity`.
 
-Saved windows that stay unpaired, every window of a profile where nothing
-pairs, and every window of a profile whose companion is not connected or is
-outdated fail only their own items; the others are placed. Native windows
-without a pair are left as they are. The HUD reports the verified count and
-keeps each failure. To obtain the exact stable `gnome-winctl` ID of a normal
-window, `wsctl` first matches its active tab title, when no other window of the
-profile shows that title and exactly one native window does. Only otherwise it
-temporarily activates a private marker tab in the Chrome window and observes the
-marker-titled native window: a marker tab makes Chrome activate its window,
-which can switch the workspace. Popups are focused and matched by title, never
-marked. The existing window is moved and verified against the saved destination.
+A saved window and an open one are the same when more than half of the tabs of
+both agree. An open window is taken as it is: restore does not navigate, regroup
+or close it. A saved window with no open one is created once. `restore_window`
+makes an unfocused window with a marker page and the saved tabs and groups, and
+answers without waiting for the pages. wsctl finds the GNOME window by the marker
+title, and `finish_window` selects the saved tab and removes the marker. Then the
+mover gets one move. Restore does not compare tabs afterwards. An incognito
+window, a window type other than normal or popup, and a window without tabs
+cannot be reopened; each window that fails is a note of its own.
 
-`wsctl browser reopen [--profile NAME] [--window ID ...] [--dry-run]` is the
-only way to rebuild a missing window, and only a user starts it. It reads the
-saved recipe and the live windows, and offers the saved regular windows that no
-live window pairs with. It refuses at once, without waiting, while a restore
-holds the restore lock; it never starts Chrome (open it first so that it
-restores its own windows); it refuses a grouped window with "Open it in Chrome;
-grouped windows are not reopened automatically", a window whose tabs overlap a
-live window or when a live window of a saved profile has no pair, because it may
-already be open, a window that holds a live claim, and a profile with an
-interrupted workspace switch. Before creating a window
-it rereads every live profile. A new window opens through the companion's
-`recreate_window` action, is placed through the expectation mechanism, and stays
-open if placement fails. The command changes neither the checkpoint nor the
-login status document. `--dry-run` only names what would be reopened. Exit
-status is 3 when any selected window could not be reopened.
+`wsctl restore browsers` repeats this: it takes open windows and creates the
+missing ones.
 
-`wsctl restore browsers` retries the pairing and placement with an already
-connected companion and can place the paired windows again; it never creates a
-window. Limit: the claim token derives from the saved tabs, so after a periodic
-checkpoint changes them, an earlier claim on a window carries another token and a
-manual restore of that window fails with "another token claims" until Chrome is
-restarted or the claim is forgotten. A retry in the same Chrome session with an
-unchanged recipe reuses an earlier placement claim,
-including the claim of a window that `wsctl browser reopen` opened (it binds to
-the native window ID and saved destination). Content a user changed in a paired
-window after the login never blocks reopening another window. A retained
-observation recipe is paired like an ordinary one outside startup.
+**Capture.** Every connected profile is asked once, side by side. A window that
+still shows a marker page is skipped. Each Chrome window is matched to a GNOME
+window without touching either:
 
-The CLI requires companion protocol version 2 and the focus, identification,
-`exact_url_restore` and `lazy_tab_restore` capabilities before it starts
-placement. Companion 0.7.0 no longer has the manual `repair_restored_tabs`,
-`inspect_original_window`, `recover_original_window` and `close_restored_window`
-actions; an older companion that still has them works with this CLI, which never
-calls them. Per-window login journals make a partial browser retry idempotent.
-Periodic checkpoints capture Chrome read-only by window title once the login
-verified its Chrome restore, a manual save accepted the live windows, or the
-restore verified every window it paired and only left saved windows unpaired; a
-window that cannot be told apart from another by
-title keeps its tabs and is marked placement-unknown. Within one login, `wsctl`
-remembers (in `chrome-native-pairs.json` in its runtime directory, at most 256
-pairs, bound to the boot, session id and login key, and never used without a
-login key) which native window each Chrome window was proven to be: by exact
-identification when a restore or reopen places it, by a marker capture, when a
-restore leaves a normal window with unknown saved placement where it is (it is
-identified, never moved; popups are not), or when its title alone allowed one
-native window. The checkpoint uses this only to tell apart windows whose titles
-collide; equal placement, size and focus are never remembered. Each pair also
-records the GNOME Shell session that proved it, and a lifecycle checkpoint,
-which needs exact native identities, uses only pairs of the current Shell
-session: two windows that once had different titles stay told apart when they
-later show the same page. When a category's capture is
-incomplete, the checkpoint keeps that category's last-good data and reports the
-retention as partial state on stderr. A successful startup or explicit acceptance
-of a complete capture in the same login permits later intentional closes to be
-saved normally.
+1. A title that only one Chrome window shows tells the pair.
+2. Pairs proven earlier in this login are reused. They are kept in
+   `chrome-native-pairs.json` in the runtime directory, bound to the boot and
+   login, and are never used without a login key.
+3. Windows with the same title are paired in the order of their IDs.
 
-When this login's Chrome restore ended degraded only because its receipt lists
-unpaired saved windows (every paired window was verified in place), periodic
-checkpoints capture live Chrome as well, so a window the user
-closes during the day is not resurrected by the next login. The unpaired saved
-windows stay in the recipe for the rest of the login, each tagged with that
-login in `carried_unpaired`, and `wsctl browser reopen` can still open them.
-They are found by the tag, not by their label. A carried window whose tab URLs
-equal a live window's (it was reopened) is not carried again. The first capture
-takes the windows from the recipe the receipt describes (the receipt's
-`source_browser_digest` must equal the recipe's digest; otherwise nothing is
-carried). The next login drops every window tagged by an earlier login before it
-reconciles, and neither reconciles nor reports it. While the browsers stage is
-still running or waiting, when no window is unpaired, and when the restore
-failed or left paired windows unverified (their live placement is not the saved
-one), the recipe stays frozen. A manual `wsctl save` captures only live windows.
-A profile whose windows are all carried (Chrome did not show it at login) does
-not count as a profile the capture missed. Carried windows are never archived
-by Workspace Off (it archives from a live capture): a carried window whose
-workspace is switched off is no longer carried from the next checkpoint on.
+A window without a GNOME window is left out and counted as an error. When a
+category's capture is incomplete, the checkpoint keeps that category's last-good
+data and reports the retention as partial state on stderr. Periodic checkpoints
+capture Chrome once the login verified its Chrome restore or a manual save
+accepted the live windows.
+
 Full saves and tmux autosaves also refuse to replace a saved physical-monitor
 layout with an explicit fallback output such as `None-1`; the existing checkpoint
 remains available until the display driver recovers.
 
-`gnome-winctl` exports window capture, stable-window placement, and sequential
-expectation/status methods at `org.sagecat.GnomeWinCtl1`. `wsctl` uses its JSON
-CLI as the integration boundary so the placement service remains independently
-useful to other tools.
+`gnome-winctl` exports window capture and one-shot placement at
+`org.sagecat.GnomeWinCtl1`; wsctl needs its `one_way_v1` capability. `wsctl` uses
+its JSON CLI as the integration boundary so the placement service remains
+independently useful to other tools.

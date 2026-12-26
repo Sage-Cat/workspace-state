@@ -49,10 +49,10 @@ for the full UI capture procedure and additional views.
 | Result | Meaning | Next step |
 |---|---|---|
 | Running | A bounded operation is still executing | Expand its progress or wait for its deadline |
-| Waiting | Content or placement is accepted but unverified | Inspect provider evidence; a deferred placement can await workspace activation |
+| Waiting | A category waits, for example for cloud drives | Wait for the drives or the login finalizer |
 | Ready | The reported work completed | Check application-specific content guarantees if needed |
 | Degraded | The producer retained a safe fallback | Read the row's details before replacing saved state |
-| Failed | A required step could not be proved | Repair the named companion or dependency; preserve the last good checkpoint |
+| Failed | A required step was not done | Repair the named companion or dependency; preserve the last good checkpoint |
 
 Avoid repeatedly launching a restore to clear a waiting row. Placement queries
 observe the original request token and do not need a second application launch.

@@ -19,9 +19,10 @@ The opt-in lifecycle mode keeps stable workspace identities and independent
 workspace checkpoints. It supports permanent slots or removing verified parked
 slots from GNOME, Active, Background and Parked states,
 profiles, explicit resource ownership, and a Login HUD management panel.
-Providers verify content and window placement before reporting success. Shared
-processes and applications with unverified or unsaved work require manual
-resolution. The lifecycle owner restores layouts without replaying agent tasks.
+Each procedure runs once. A window that does not open or cannot be moved is a
+yellow note on its workspace; a failure of the desktop itself stops the
+operation in red. The lifecycle owner restores layouts without replaying agent
+tasks.
 
 - [Architecture and ownership](docs/lifecycle-manager/architecture.md)
 - [Configuration, lifecycle commands and recovery](docs/lifecycle-manager/configuration.md)
@@ -67,26 +68,18 @@ last-good data. With Agent Deck configured, wsctl restores its dashboard scopes
 and asks Agent Deck to resume open conversations by exact UUID. Missing,
 ambiguous and changed records stay pending. See
 [Agent Deck requirements and migration](docs/terminal-restoration.md#agent-deck).
-Chrome reuse requires an exact, complete catalog with matching placement.
-
-A waiting placement is not a completed restore. Check the HUD details before
-retrying or replacing a saved checkpoint.
+Restore opens each missing window once and asks the window mover for one move.
+A window that is already open is used where it is found.
 
 During login restoration, **Run in background** hides the HUD while work
 continues. Reopen it from the top-bar status indicator. Tab and Enter navigate
 the bounded panel without grabbing the desktop.
 
 **Abort restoration** requests a cooperative stop for the current startup.
-Already restored applications and the saved checkpoint stay intact. Chrome
-acknowledges the exact startup context; pending native placements and queued
-conversation launches stop, while already running clients remain open. The
-HUD reports a stopped, partial restoration rather than completion. Items it
-did not restore stay pending in later checkpoints.
-
-Chrome returns window claims promptly and verifies tab URLs and groups
-asynchronously from one native sample. Identification leases keep temporary
-mapping markers isolated from content verification and competing activation.
-Read-only observations remain available for later checkpoint and shutdown work.
+Already restored applications and the saved checkpoint stay intact. Queued
+conversation launches stop, while already running clients remain open. The HUD
+reports a stopped, partial restoration rather than completion. Items it did not
+restore stay pending in later checkpoints.
 
 ## Turn a workspace off or on
 
@@ -107,10 +100,10 @@ wsctl workspace on -- "Writing"
 wsctl workspace forget --yes -- "Writing"   # discard its archive
 ```
 
-A partial operation keeps its archive. Finish any application save prompt and
-retry from the menu, or choose **Keep … on and restore closed windows** to undo
-an interrupted close. See [workspace switches](docs/workspace-switches.md) for
-supported windows and browser recovery.
+Turning a workspace off stops and keeps it partial if a window does not close
+or its content changed; finish any save prompt and retry. Turning it on opens
+each window once, and a window that does not open is a note. See
+[workspace switches](docs/workspace-switches.md) for supported windows.
 
 ## Repositories
 
