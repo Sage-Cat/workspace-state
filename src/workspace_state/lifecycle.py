@@ -25,7 +25,7 @@ from typing import Any
 from . import (browser, desktop, lifecycle_external, lifecycle_force, lifecycle_runtime as runtime, lifecycle_save,
                lifecycle_store as state_store, login_status, social_apps, startup_control, steps, storage,
                workspace_switch)
-from .lifecycle_hud import LoginReport, Report, SwitchReport, switch_path
+from .lifecycle_hud import LoginReport, Report, SwitchReport, shown, switch_path
 from .lifecycle_store import STATES, Configuration, StateError, Store, Workspace
 from .session_ending import marker_active
 from .steps import Critical, NotDone, Stopped
@@ -140,6 +140,18 @@ def _require_owner(config: Configuration, seconds: float = 0) -> None:
         raise Critical("; ".join(conflicts))
 
 
+def _on(shell: dict, workspace: Workspace) -> list[dict]:
+    """The windows on a workspace, without those that GNOME shows on all."""
+    slots = {slot["index"] for slot in shell["workspaces"] if slot["name"] == workspace.name}
+    return [window for window in shell["windows"] if window["workspace"] in slots and not window.get("sticky")]
+
+
+def _leaving(shell: dict, workspace: Workspace) -> dict[int, dict]:
+    """The windows that parking a workspace closes; an external app closes only through its helper."""
+    return {window["id"]: window for window in _on(shell, workspace)
+            if not lifecycle_save.external(workspace, window) or lifecycle_external.helper(workspace, window)}
+
+
 class Controller:
     def __init__(self, config: Configuration, store: Store):
         self.config = config
@@ -191,13 +203,16 @@ class Controller:
                 raise StateError(f"{self.config.workspace(workspace_id).name} is not open")
             found, errors = self._save(workspaces, (lambda: None) if final else _check_session, final=final)
             notes = [f"{workspace.name}: {note}" for workspace in workspaces for note in found[workspace.id]]
+            notes += [f"{workspace.name} was not fully open, so its previous save is kept"
+                      for key, workspace in self.config.workspaces.items()
+                      if key in opened and opened[key].state == "opening" and not workspace_id]
             failure = "; ".join(f"{self.config.workspaces[key].name}: {text}" for key, text in errors.items()) or None
         except Stopped as error:
             return {"notes": [], "error": None, "skipped": str(error)}  # The final save takes over.
         except (OSError, RuntimeError, ValueError) as error:
             failure = str(error)
         if workspace_id is None:
-            self.store.write_last_save(notes, failure)
+            self.store.write_last_save(shown(notes), failure)
         return {"notes": notes, "error": failure}
 
     # Restore and switch
@@ -270,13 +285,14 @@ class Controller:
         deadline = time.monotonic() + LIMIT_SECONDS
 
         def stop() -> str | None:
-            if reason := _session_ending():
-                return reason
-            if aborted():
-                return "You stopped the restore"
-            if time.monotonic() >= deadline:
-                raise Critical(f"Not finished within {LIMIT_SECONDS // 60} minutes")
-            return None
+            while True:
+                if aborted():
+                    return "You stopped the restore"
+                if time.monotonic() >= deadline:
+                    raise Critical(f"Not finished within {LIMIT_SECONDS // 60} minutes")
+                if not _session_ending():
+                    return None
+                time.sleep(steps.POLL_SECONDS)  # No step begins now; a cancelled log-out lets the rest go on.
 
         park, start, weigh, damaged = self._work()
         for workspace, message in ((workspace, message) for group, message in (
@@ -289,22 +305,41 @@ class Controller:
         touched = {workspace.name for workspace in (*park, *start)}
         names = {key: workspace.name for key, workspace in self.config.workspaces.items()}
         desk = steps.Desktop(others={names[key] for key in self.store.opened() if key in names} - touched, stop=stop)
-        if login:
-            _wait_for_shell(desk)
-        if park or start or weigh:
-            _require_owner(self.config, OWNER_PROBE_SECONDS if login else 0)
-        saves = self._saves_to_open(report, start)
-        if login:
-            _wait_for_monitors(desk, saves.values())
-        self._save_and_leave(report, park, desk)
-        self._add_slots(desk, saves)
-        self._open_and_close(report, desk, park, {workspace: (start[workspace], saves[workspace]) for workspace in saves})
+        windows: dict[Workspace, dict[int, int]] = {workspace: {} for workspace in start}
+        try:
+            if login:
+                _wait_for_shell(desk)
+            if park or start or weigh:
+                _require_owner(self.config, OWNER_PROBE_SECONDS if login else 0)
+            saves = self._saves_to_open(report, start)
+            if login:
+                _wait_for_monitors(desk, saves.values())
+            self._save_and_leave(report, park, desk)
+            self._add_slots(desk, saves)
+            self._open_and_close(
+                report, desk, park, {workspace: (start[workspace], saves[workspace]) for workspace in saves}, windows)
+        except Stopped:
+            self._stay_as_they_are(start, windows)
+            raise
         for workspace, state in weigh.items():
             self.store.join(workspace, state)
             report.update(workspace.id, state="ready", message=state.capitalize())
         self._set_weights()
         self._remove_slots()
         report.end("Finished")
+
+    def _stay_as_they_are(self, start: dict[Workspace, str], windows: dict[Workspace, dict[int, int]]) -> None:
+        """You stopped the restore: from now on a workspace is what is open on it, and its last save is history."""
+        opened = self.store.opened()
+        for workspace, state in start.items():
+            if workspace.id not in opened:
+                try:
+                    self.store.start_opening(workspace)
+                except StateError:
+                    continue
+            elif opened[workspace.id].state != "opening":
+                continue
+            self.store.join(workspace, state, windows[workspace])
 
     def _saves_to_open(self, report: Report, start: Collection[Workspace]) -> dict[Workspace, dict]:
         """The save of each workspace to open. Its opening has begun, so the autosave leaves it alone."""
@@ -317,9 +352,9 @@ class Controller:
                 report.update(workspace.id, state="failed", message=str(error))
                 continue
             self.store.join(workspace, "opening", {})
-        return self._one_window_apps(saves)
+        return saves
 
-    def _one_window_apps(self, saves: dict[Workspace, dict]) -> dict[Workspace, dict]:
+    def _left(self, saves: dict[Workspace, dict]) -> set[tuple[Workspace, str]]:
         """An app such as Discord has one window, but an older save may still show it on a workspace it has left."""
         apps = {app.id for app in social_apps.configured_apps() if not app.independent_windows}
         saved_at = {workspace: self.store.read(workspace)["saved_at"] or "" for workspace in saves}
@@ -328,14 +363,14 @@ class Controller:
             for app, record in (snapshot.get("social_apps") or {}).items():
                 if record["windows"]:
                     newest[app] = max(newest.get(app, ""), saved_at[workspace])
-        for workspace, snapshot in saves.items():
-            for app, record in (snapshot.get("social_apps") or {}).items():
-                if app in apps and record["windows"] and saved_at[workspace] < newest[app]:
-                    record.update(windows=[], running=False, mode="stopped")
-        return saves
+        return {(workspace, app) for workspace, snapshot in saves.items() for app in snapshot.get("social_apps") or ()
+                if app in apps and saved_at[workspace] < newest.get(app, "")}
 
     def _save_and_leave(self, report: Report, park: dict[Workspace, str], desk: steps.Desktop) -> None:
         """Save what is about to close. A workspace that could not be saved keeps its windows."""
+        for workspace, state in park.items():
+            if state == "opening":
+                report.update(workspace.id, note="It was not fully open, so its previous save is kept")
         if whole := [workspace for workspace, state in park.items() if state != "opening"]:
             notes, errors = self._save(whole, desk.check)
             for workspace in whole:
@@ -364,36 +399,39 @@ class Controller:
             item.name for key, item in self.config.workspaces.items() if key not in opened and item.name in present])
 
     def _open_and_close(self, report: Report, desk: steps.Desktop, park: Collection[Workspace],
-                        start: dict[Workspace, tuple[str, dict]]) -> None:
+                        start: dict[Workspace, tuple[str, dict]], windows: dict[Workspace, dict[int, int]]) -> None:
         """Every window is a job of its own, and all of them run at the same time."""
-        shell = desk.shell()
-        slots = {slot["index"]: slot["name"] for slot in shell["workspaces"]}
-        parked = {workspace.name: workspace for workspace in park}
-        closing = {window["id"]: window for window in shell["windows"]
-                   if slots.get(window["workspace"]) in parked and not window.get("sticky")}
-        for window_id in closing:
+        shell, jobs, rows = desk.shell(), {}, []
+        leaving = {window_id: (workspace, window) for workspace in park
+                   for window_id, window in _leaving(shell, workspace).items()}
+        closing = {window_id: window for window_id, (_, window) in leaving.items()}
+        for window_id, (workspace, window) in leaving.items():
             desk.claim(window_id)
-        ids, jobs, rows = frozenset(closing), {}, []
-        for window_id, window in list(closing.items()):
-            workspace = parked[slots[window["workspace"]]]
             jobs[workspace, "close", window_id] = partial(
-                self._close, workspace, window, desk, closing, ids, shell["enable_epoch"])
+                self._close, workspace, window, desk, closing, park, shell["enable_epoch"])
+        for workspace in park:
+            for window in _on(shell, workspace):
+                if window["id"] not in leaving:
+                    report.update(workspace.id, note=f"{lifecycle_save.label(window)} stays open: "
+                                                     "external_app_ids excludes it")
         for workspace in park:
             if self._applications(workspace):
                 jobs[workspace, "stop", None] = partial(runtime.stop_all, workspace)
+        left_apps = self._left({workspace: snapshot for workspace, (_, snapshot) in start.items()})
         together = [snapshot for _, snapshot in start.values()]
         for workspace, (state, snapshot) in start.items():
             services = self.store.read(workspace)["services"]
             for app in self._applications(workspace):
                 if app.stateless and app.id in services:
                     jobs[workspace, "start", app.id] = partial(runtime.start, workspace, app)
-            for position, _, row in lifecycle_save.rows(snapshot, together):
+            for position, (_, app), row in lifecycle_save.rows(snapshot, together):
+                if (workspace, app) in left_apps:
+                    continue
                 rows.append(replace(row, identifier=f"{workspace.id}/{row.identifier}",
                                     placement={**(row.placement or {}), "workspace_name": workspace.name}))
                 jobs[workspace, "open", position] = partial(
                     self._open, rows[-1], desk, closing, workspace.cpu_weight(state))
         left = Counter(workspace for workspace, _, _ in jobs)
-        windows: dict[Workspace, dict[int, int]] = {workspace: {} for workspace in start}
 
         def finish(workspace: Workspace) -> None:
             if workspace in start:
@@ -435,7 +473,7 @@ class Controller:
         return steps.restore(row, desk)
 
     def _close(self, workspace: Workspace, window: dict, desk: steps.Desktop, closing: dict[int, dict],
-               ids: frozenset[int], epoch: str) -> None:
+               park: Collection[Workspace], epoch: str) -> None:
         label = lifecycle_save.label(window)
         if title := window.get("title"):
             label = f"{label} “{title[:60]}”"
@@ -452,11 +490,17 @@ class Controller:
                 refused = desktop.close_window(window, workspace=workspace.name, epoch=epoch)
             except CommandError as error:
                 raise Critical(f"the window mover does not respond: {error}") from error
-            if ((refused or not desk.wait(gone, steps.CLOSE_SECONDS))
-                    # The windows of one app share its end.
-                    and not desk.once(("end", window["pid"]), lambda: lifecycle_force.end_app(
-                        window, desk.shell()["windows"], ids))):
-                raise NotDone(f"{label} stays open" + (f": {refused}" if refused else ""))
+            if refused:  # The app was not asked, for example because you have just moved its window.
+                raise NotDone(f"{label} stays open: {refused}")
+
+            def end() -> bool:
+                shell = desk.shell()
+                return lifecycle_force.end_app(window, shell["windows"], {
+                    window_id for other in park for window_id in _leaving(shell, other)})
+
+            # The windows of one app share its end.
+            if not desk.wait(gone, steps.CLOSE_SECONDS) and not desk.once(("end", window["pid"]), end):
+                raise NotDone(f"{label} stays open")
         finally:
             closing.pop(window["id"], None)
 
@@ -541,11 +585,11 @@ class Controller:
 
 
 def _finished_since(chosen_at: str) -> dict | None:
-    """The result of the last switch, if it started after this choice."""
+    """The result of the last switch, if it ended after this choice."""
     try:
         document = json.loads(switch_path().read_text())
         if (document["state"] != "running"
-                and datetime.fromisoformat(document["started_at"]) >= datetime.fromisoformat(chosen_at)):
+                and datetime.fromisoformat(document["updated_at"]) >= datetime.fromisoformat(chosen_at)):
             return document
     except (OSError, KeyError, TypeError, ValueError):
         pass

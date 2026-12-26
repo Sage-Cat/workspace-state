@@ -97,6 +97,7 @@ class ReportTests(unittest.TestCase):
             report.update("main", note=f"{number} " + "x" * 300)
         notes = self.document()["stages"][0]["notes"]
         self.assertEqual((20, 200, "…"), (len(notes), len(notes[0]), notes[0][-1]))
+        self.assertRegex(notes[-1], r"^and \d+ more$")
 
     def test_the_last_save_is_a_row_of_its_own_only_if_it_has_something_to_say(self):
         report = self.login()

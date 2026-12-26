@@ -284,7 +284,7 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
         if keep:
             _merge(snapshot, _only(old, keep))
         for window_id, key in windows.items():
-            if key and window_id not in reported | keep | empty and not _external(workspace, native[window_id]):
+            if key and window_id not in reported | keep | empty and not external(workspace, native[window_id]):
                 unsaved[key] += 1
         saved = {record["_native_id"]: position for position, (_, record) in enumerate(records(snapshot))}
         result[workspace.id] = Saved(snapshot, saved, [
@@ -296,6 +296,6 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
     return result
 
 
-def _external(workspace: Workspace, window: dict[str, Any]) -> bool:
+def external(workspace: Workspace, window: dict[str, Any]) -> bool:
     """An app that the configuration leaves out of saves on purpose."""
     return any(str(window.get(key) or "").casefold() in workspace.external_app_ids for key in ("app_id", "wm_class"))

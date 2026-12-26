@@ -26,6 +26,12 @@ def switch_path():
     return login_status.runtime_root() / "switch-status.json"
 
 
+def shown(notes: list[str]) -> list[str]:
+    """What fits; the last line counts the rest."""
+    left = len(notes) - MAX_NOTES + 1
+    return notes if left < 2 else [*notes[:MAX_NOTES - 1], f"and {left} more"]
+
+
 class Report:
     """The rows of one procedure. Jobs of several threads report into it."""
 
@@ -38,6 +44,9 @@ class Report:
 
     def _publish(self, event: str | None = None) -> None:
         """Write the file of this kind of procedure."""
+
+    def _rows(self) -> list[dict[str, Any]]:
+        return [{**row, "notes": shown(row["notes"])} for row in self.rows]
 
     def add(self, identifier: str, label: str, total: int = 0, message: str = "") -> None:
         """A workspace takes part; its row starts running."""
@@ -55,7 +64,7 @@ class Report:
             if note:
                 line = note if len(note) <= MAX_NOTE else note[:MAX_NOTE - 1] + "…"
                 # Three windows of a missing app need one line, not three.
-                if line not in row["notes"] and len(row["notes"]) < MAX_NOTES:
+                if line not in row["notes"]:
                     row["notes"].append(line)
             row.update({key: value for key, value in (("state", state), ("message", message)) if value is not None})
             self._publish(f"{row['label']}: {note or row['message']}" if note or state else None)
@@ -86,7 +95,7 @@ class SwitchReport(Report):
 
     def document(self) -> dict[str, Any]:
         return {"version": 1, "state": self.state, "message": self.message, "profile": self.profile,
-                "started_at": self.started_at, "updated_at": login_status._now(), "rows": self.rows}
+                "started_at": self.started_at, "updated_at": login_status._now(), "rows": self._rows()}
 
     def _publish(self, event: str | None = None) -> None:
         try:
@@ -133,7 +142,7 @@ class LoginReport(Report):
             self._document["cancelled"] = cancelled
         try:
             atomic_json(login_status.status_path(), {
-                **self._document, "stages": self.rows, "overall_state": self.state,
+                **self._document, "stages": self._rows(), "overall_state": self.state,
                 "overall_message": self.message, "updated_at": login_status._now()})
             if event:
                 login_status._append_log_unlocked(event)

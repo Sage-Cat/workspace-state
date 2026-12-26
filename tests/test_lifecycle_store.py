@@ -57,6 +57,21 @@ class StoreTests(TestCase):
         self.assertIsNotNone(self.store.read(self.two)["checkpoint"])
         self.assertEqual({"writing", "research"}, set(self.store.opened()))
 
+    def test_a_workspace_that_cannot_be_written_stops_no_other(self):
+        publish = self.store._publish
+
+        def full(workspace, *arguments):
+            if workspace is self.one:
+                raise OSError("no space left on device")
+            return publish(workspace, *arguments)
+
+        for workspace in (self.one, self.two):
+            self.store.join(workspace, "active", {})
+        with patch.object(self.store, "_publish", side_effect=full):
+            errors = self.store.save({self.one: (snapshot(), {}, []), self.two: (snapshot(), {7: 0}, [])})
+        self.assertEqual({"writing": "no space left on device"}, errors)
+        self.assertEqual({7: 0}, self.store.opened()["research"].windows)
+
     def test_an_interrupted_write_keeps_the_previous_save(self):
         first = self.save(generation=1)
         with patch.object(lifecycle_store, "atomic_json", side_effect=OSError("disk is full")), self.assertRaises(OSError):

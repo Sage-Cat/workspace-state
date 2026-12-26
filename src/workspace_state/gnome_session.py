@@ -183,7 +183,6 @@ class GnomeSessionClient:
         self._rearm_after_final = False
         self._quit_after_final = False
         self._startup_completed = False
-        self._startup_quiescence_pending = False
         self._operation_context: operations.OperationContext | None = None
         self._login_generation: str | None = None
         self._login_key: str | None = None
@@ -876,8 +875,6 @@ class GnomeSessionClient:
         """Notice that the user stopped the startup of this login."""
         if self._operation_context is not None:
             operations.bind(self._operation_context)
-        if self._startup_quiescence_pending:
-            return GLib.SOURCE_CONTINUE
         context = self._operation_context
         if context is not None and context.mode == "startup":
             from .startup_control import abort_requested

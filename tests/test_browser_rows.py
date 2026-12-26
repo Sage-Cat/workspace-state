@@ -160,6 +160,18 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(len(self.companion.sent("restore_window")), 2)
         self.assertEqual(len(self.companion.sent("finish_window")), 2)
 
+    def test_a_window_that_chrome_refuses_gets_one_sentence_and_the_rest_go_on(self):
+        request = self.companion.request
+
+        def refuse(action, payload=None, **options):
+            if action == "restore_window" and payload["window"]["id"] == "Mail":
+                raise browser.BrowserUnavailable("Tabs cannot be edited right now")
+            return request(action, payload, **options)
+        with patch.object(browser, "request_browser", side_effect=refuse):
+            windows, notes = self.restore(browser.rows(chrome(window("Mail"), window("Docs"))))
+        self.assertEqual(notes, ['Chrome window "Mail" did not open: Tabs cannot be edited right now'])
+        self.assertEqual(len(windows), 1)
+
     def test_a_lost_answer_still_finds_the_window_by_its_marker(self):
         self.companion.answers = False
         windows, notes = self.restore(browser.rows(chrome(window("Mail"))))

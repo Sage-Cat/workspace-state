@@ -332,7 +332,10 @@ class Store:
         """Record what the user chose last; from now on every procedure works towards it."""
         with self.lock():
             for workspace, desired in targets.items():
-                self._write(workspace, {**self.read(workspace), "desired": desired})
+                try:
+                    self._write(workspace, {**self.read(workspace), "desired": desired})
+                except StateError:
+                    pass  # The procedure shows its damaged state; the other choices count.
             atomic_json(self.root / "profile.json", {
                 "version": SCHEMA, "id": profile, "token": uuid.uuid4().hex, "outcomes": {},
                 "targets": {workspace.id: desired for workspace, desired in targets.items()}})
@@ -503,7 +506,7 @@ class Store:
                     state = {**self.read(workspace), "services": services, "saved_at": snapshot["created_at"]}
                     self._publish(workspace, state, snapshot)
                     opened[workspace.id] = OpenWorkspace(opened[workspace.id].state, windows)
-                except (RuntimeError, ValueError) as error:
+                except (OSError, RuntimeError, ValueError) as error:
                     errors[workspace.id] = str(error)
             self._write_opened(opened)
         return errors
