@@ -184,11 +184,6 @@ def _check_min_version(component: dict, root: Path) -> None:
     except (OSError, ValueError, AttributeError):
         version = None
     if type(version) is not int or version < minimum:
-        if name == 'login-hud':
-            raise StaleComponent(
-                f'Login HUD older than {minimum} intercepts GNOME power-off and cancels it, '
-                'because this wsctl no longer runs the shutdown transaction '
-                f'(found version {version!r})')
         raise StaleComponent(f'component {name} must be version {minimum} or newer (found {version!r})')
 
 

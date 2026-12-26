@@ -55,7 +55,7 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
 
     def test_min_version_refuses_an_older_component(self):
         self.require_version(18)
-        with self.assertRaisesRegex(ValueError, 'older than 19.*cancels|must be version 19'):
+        with self.assertRaisesRegex(ValueError, 'must be version 19 or newer'):
             self.stage()
 
     def test_min_version_accepts_a_current_component(self):
@@ -71,12 +71,6 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
         with self.assertRaisesRegex(ValueError, 'min_version'):
             self.stage()
 
-    def test_login_hud_message_names_the_power_off_failure(self):
-        self.require_version(18)
-        self.manifest.write_text(self.manifest.read_text().replace('name = "tool"', 'name = "login-hud"'))
-        with self.assertRaisesRegex(ValueError, 'Login HUD older than 19 intercepts GNOME power-off'):
-            self.stage()
-
     def test_doctor_reports_a_stale_hud_and_keeps_the_other_sources(self):
         self.require_version(18)
         hud = self.manifest.read_text().replace('name = "tool"', 'name = "login-hud"')
@@ -84,11 +78,11 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
         (other / 'bin').mkdir(parents=True)
         (other / 'bin/other').write_text('#!/bin/sh\n')
         self.manifest.write_text(hud + '\n[[components]]\nname = "other"\nsource = "other"\nfiles = ["bin/*"]\n')
-        with self.assertRaisesRegex(ValueError, 'Login HUD older than 19'):
+        with self.assertRaisesRegex(ValueError, 'login-hud must be version 19'):
             self.stage()
         info = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=lambda _: {})
         self.assertIsNone(info['source_error'])
-        self.assertIn('Login HUD older than 19', info['stale_components']['login-hud'])
+        self.assertIn('login-hud must be version 19', info['stale_components']['login-hud'])
         entries = {entry['component']: entry for entry in info['components']}
         self.assertIsNone(entries['login-hud']['source'])
         self.assertTrue(entries['other']['source']['content_digest'])
