@@ -3,6 +3,7 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -30,7 +31,7 @@ function manageSnapshot(instance) {
     const menu = instance._workspaceSwitches;
     const manage = menu?._manage;
     if (!manage)
-        return {open: false, mode: menu?._mode ?? null, job: Boolean(menu?._job)};
+        return {open: false, job: Boolean(menu?._job)};
     const actorState = actor => ({label: actor.get_label?.() ?? actor.text ?? '',
         mapped: Boolean(actor.mapped), allocated: actor.has_allocation(), reactive: Boolean(actor.reactive),
         selected: actor.has_style_class_name?.('workspace-manage-chosen') ?? false});
@@ -39,10 +40,13 @@ function manageSnapshot(instance) {
         return [...(actor instanceof St.Label ? [actorState(actor)] : []), ...children.flatMap(labels)];
     };
     return {
-        open: manage.open, mapped: Boolean(manage.dialog.mapped), mode: menu._mode,
+        open: manage.open, mapped: Boolean(manage.dialog.mapped),
         loading: Boolean(menu._listPending), job: Boolean(menu._job), message: manage.message.text,
         progress: manage.progressLabel.text, progressMapped: Boolean(manage.progressLabel.mapped),
         progressTrackMapped: Boolean(manage.track.mapped), progressFillScale: manage.fill.scale_x,
+        lines: manage.report.get_children().map(label => ({style: label.style_class, text: label.text,
+            mapped: Boolean(label.mapped), height: label.height})),
+        reportViewHeight: manage.reportScroll.height, reportContentHeight: manage.report.vadjustment?.upper ?? 0,
         apply: actorState(manage.applyButton), profileControls: manage.profileControls?.map(({id, button, current}) =>
             ({id, ...actorState(button), current: Boolean(current?.mapped), accessibleName: button.accessible_name})) ?? [],
         profileMembers: manage.profileMembers ? labels(manage.profileMembers) : [],
@@ -162,6 +166,11 @@ function snapshot(instance, fixture) {
         actorPresent: Boolean(instance._hud),
         workspaceManage: manageSnapshot(instance),
         workspacePanelLabel: instance._workspaceSwitches?._label?.text ?? null,
+        workspacePanelIcon: instance._workspaceSwitches?._icon?.visible
+            ? instance._workspaceSwitches._icon.style_class : null,
+        hudNotes: instance._hud?._rows.get_children().flatMap(row => row.get_children())
+            .filter(child => child.has_style_class_name?.('login-hud-note'))
+            .map(child => ({text: child.text, mapped: Boolean(child.mapped), height: child.height})) ?? [],
         workspaceSlots: global.workspace_manager.get_n_workspaces(),
         workspaceNames: Array.from({length: global.workspace_manager.get_n_workspaces()},
             (_unused, index) => Meta.prefs_get_workspace_name(index)),
@@ -240,6 +249,13 @@ export function hudControl(requestJson) {
         } finally {
             instance._writeProtocolFile = original;
         }
+    } else if (request.action === 'screenshot') {
+        const stream = Gio.File.new_for_path(request.path).replace(null, false, Gio.FileCreateFlags.NONE, null);
+        new Shell.Screenshot().screenshot(false, stream, (shot, result) => {
+            shot.screenshot_finish(result);
+            stream.close(null);
+            GLib.file_set_contents(`${request.path}.done`, 'done');
+        });
     } else if (request.action === 'workspace-overview') {
         Main.overview.show();
     } else if (request.action === 'workspace-manage') {
@@ -253,25 +269,6 @@ export function hudControl(requestJson) {
         item.activate(null);
     } else if (request.action === 'workspace-click') {
         clickManage(instance, fixture, request);
-    } else if (request.action === 'workspace-apply-overview') {
-        const menu = instance._workspaceSwitches;
-        if (!menu._manage?.applyButton.reactive)
-            throw new Error('Apply must be enabled before testing Overview');
-        Main.overview.show();
-        if (!Main.overview.visible)
-            throw new Error('Native Overview did not become visible');
-        const original = menu._run;
-        menu._run = function (args, ...rest) {
-            if (args[0] === 'profile') {
-                fixture.profileSpawnOverviewVisible = Main.overview.visible;
-                menu._run = original;
-            }
-            return original.call(this, args, ...rest);
-        };
-        // Exercise the actual Apply handler while Overview is animating.
-        // Its cover pane deliberately intercepts physical pointer events.
-        menu._apply();
-        return JSON.stringify(snapshot(instance, fixture));
     } else if (request.action === 'workspace-slider-pointer') {
         pointerSlider(instance, fixture, request);
     } else if (request.action === 'workspace-slider-key') {
@@ -289,7 +286,7 @@ export function hudControl(requestJson) {
         menu._hideManage();
         fixture.cancelledSlider = control;
         return JSON.stringify({dragging: control.dragging, grab: Boolean(control.slider._grab),
-            value: control.slider.value, touched: [...menu._touched], desired: menu._desired.get(control.workspace.id)});
+            value: control.slider.value, touched: [...menu._edits.keys()], desired: control.workspace.desired});
     } else if (request.action === 'workspace-slider-release-after-close') {
         const menu = instance._workspaceSwitches;
         const control = fixture.cancelledSlider;
@@ -297,11 +294,11 @@ export function hudControl(requestJson) {
             throw new Error('No cancelled slider to observe');
         fixture.pointer.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
         return JSON.stringify({dragging: control.dragging, grab: Boolean(control.slider._grab),
-            value: control.slider.value, touched: [...menu._touched], desired: menu._desired.get(control.workspace.id)});
+            value: control.slider.value, touched: [...menu._edits.keys()], desired: control.workspace.desired});
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        const symbol = request.key === 'Tab' ? Clutter.KEY_Tab : Clutter.KEY_Return;
+        const symbol = {Tab: Clutter.KEY_Tab, Escape: Clutter.KEY_Escape}[request.key] ?? Clutter.KEY_Return;
         fixture.keyboard.notify_keyval(GLib.get_monotonic_time(), symbol, Clutter.KeyState.PRESSED);
         fixture.keyboard.notify_keyval(GLib.get_monotonic_time(), symbol, Clutter.KeyState.RELEASED);
     } else if (request.action === 'background') {
