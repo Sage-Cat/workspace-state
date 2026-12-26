@@ -6,27 +6,21 @@ temporary title markers solely to correlate GTK windows with GNOME window IDs.
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import os
 import posixpath
 import subprocess
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
-from . import host_config, operations
-from .desktop import (
-    cancel_expected_window, capture_shell, expect_window, move_window_result,
-    resolve_placement_target, wait_for_scoped_handoff,
-)
+from . import host_config, steps
+from .desktop import capture_shell
+from .steps import Desktop, NotDone, Row
 from .util import CommandError, launch_graphical_service, runtime_home
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
-                              ProviderRestoreError, PlacementPending, placement_accepted,
-                              waiting_only, placement_frame_matches)
-from .provider_results import native_handoff_token
 
 BUS_NAME = "org.sagecat.WorkspaceState.Nemo1"
 OBJECT_PATH = "/org/sagecat/WorkspaceState/Nemo1"
@@ -39,7 +33,6 @@ PLACEMENT_KEYS = (
 )
 SCHEMES = {"file", "trash", "computer", "network", "recent", "smb", "sftp",
            "dav", "davs", "ftp", "afp", "mtp", "gphoto2"}
-Reporter = Callable[[str, str, int, int], None]
 
 
 def _uri(uri: Any):
@@ -192,11 +185,6 @@ def _marker_directory() -> Path:
     return runtime_home() / "workspace-state" / "workspace-launches"
 
 
-def _marker_for(switch_token: str, native_id: int) -> tuple[str, Path]:
-    token = hashlib.sha256(f"{switch_token}:nemo:{native_id}".encode()).hexdigest()[:32]
-    return token, _marker_directory() / f"nemo-{token}"
-
-
 def capture_file_manager(shell: dict, *, include_native_ids: bool = False,
                          native_window_ids: frozenset[int] | None = None) -> dict:
     if not shell.get("available"):
@@ -247,21 +235,31 @@ def _default_is_nemo() -> bool:
         return False
 
 
-def _check_folder(uri: str) -> None:
+def _storage_mount(uri: str) -> tuple[Path, str] | None:
+    """The mountpoint and unit of the drive that holds this folder, if one does."""
     folder = _local_folder(uri)
-    if folder and host_config.is_storage_path(folder):
-        mounts = [(mount, unit) for mount, unit in host_config.mounts().items() if folder.is_relative_to(mount)]
-        if not mounts:
-            raise CommandError("Saved Nemo folder is under an unmanaged/unverified drive")
-        mount, unit = max(mounts, key=lambda item: len(item[0].parts))
-        for command in (["/usr/bin/systemctl", "--user", "is-active", "--quiet", unit],
-                        ["/usr/bin/findmnt", "--mountpoint", str(mount), "--noheadings"]):
-            try:
-                probe = subprocess.run(command, capture_output=True, timeout=2)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise CommandError(f"Nemo is waiting for mounted storage: {unit}") from error
-            if probe.returncode:
-                raise CommandError(f"Nemo is waiting for mounted storage: {unit}")
+    if not folder or not host_config.is_storage_path(folder):
+        return None
+    mounts = [(mount, unit) for mount, unit in host_config.mounts().items() if folder.is_relative_to(mount)]
+    if not mounts:
+        raise CommandError("Saved Nemo folder is under an unmanaged/unverified drive")
+    return max(mounts, key=lambda item: len(item[0].parts))
+
+
+def _mounted(mount: Path, unit: str) -> bool:
+    for command in (["/usr/bin/systemctl", "--user", "is-active", "--quiet", unit],
+                    ["/usr/bin/findmnt", "--mountpoint", str(mount), "--noheadings"]):
+        try:
+            if subprocess.run(command, capture_output=True, timeout=2).returncode:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
+def _check_folder(uri: str) -> None:
+    """A folder of a mounted drive, or elsewhere, that Nemo can open."""
+    _storage_mount(uri)
     try:
         probe = subprocess.run(["/usr/bin/gio", "info", "--attributes=standard::type", "--", uri],
                                capture_output=True, text=True, timeout=3,
@@ -272,220 +270,92 @@ def _check_folder(uri: str) -> None:
         raise CommandError("Saved Nemo folder is unavailable or no longer a directory")
 
 
-def _target(placement: dict) -> dict:
-    return resolve_placement_target(placement, provider="Nemo", shell=capture_shell())
+def _await_folders(uris: list[str], desk: Desktop, label: str) -> None:
+    """Wait once for the drives of the saved folders, before Nemo starts."""
+    drives = {drive for uri in uris if (drive := _storage_mount(uri))}
+    if drives and desk.wait(lambda: all(_mounted(*drive) for drive in drives) or None,
+                            steps.COMPANION_SECONDS) is None:
+        raise NotDone(f"{label} did not open: its drive is not mounted")
+    for uri in uris:
+        _check_folder(uri)
 
 
-def _place(wid: int, target: dict, deadline: float, *, require_local: bool = False,
-           scoped: bool = False) -> None:
-    owner = operations.current()
-    _placement_authority(owner)
-    if owner is not None:
-        deadline = min(deadline, owner.deadline)
-    _submit_placement(wid, target, deadline, owner, require_local=require_local, scoped=scoped)
+def _saved_locations(locations: list[str]) -> list[str]:
+    """The folders of a window without the launch marker tab of an unfinished restore."""
+    marked = locations and locations[-1].startswith(_marker_directory().as_uri() + "/nemo-")
+    return locations[:-1] if marked else locations
 
 
-def _placement_authority(owner) -> None:
-    if owner is None:
-        if operations.current() is not None:
-            raise CommandError("Nemo restoration operation changed")
-        return
-    try:
-        owner.check()
-        if operations.current() != owner:
-            raise CommandError("Nemo restoration operation changed")
-        if owner.mode == "startup":
-            # Reuse the established startup mutation gate, including a changed
-            # status owner, cancellation and suspension after a blocking reply.
-            from .startup_control import require_startup_authority
-            require_startup_authority(owner)
-    except (TimeoutError, OSError, ValueError, CommandError) as error:
-        raise CommandError("Nemo restoration no longer owns a live operation: " + str(error)) from error
-
-
-def _submit_placement(wid: int, target: dict, deadline: float, owner, *, require_local: bool = False,
-                      scoped: bool = False) -> None:
-    _placement_authority(owner)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise CommandError("Nemo placement deadline elapsed before any placement request")
-    shell = capture_shell(timeout=min(10, remaining))
-    _placement_authority(owner)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise CommandError("Nemo placement deadline elapsed before any placement request")
-    window = next((item for item in matching_windows(shell) if item["id"] == wid), None)
-    if not window:
-        raise CommandError("Nemo window closed before its placement was verified")
-    if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):
-        raise CommandError("Nemo moved to another workspace before placement")
-    if scoped and placement_frame_matches(window, target):
-        return
-    if "staged_placement_handoff" not in shell.get("capabilities", []):
-        raise CommandError("GNOME staged placement handoff capability is unavailable")
-    result = move_window_result(wid, dict(target, stage_before_handoff=True), timeout=min(10, remaining))
-    _placement_authority(owner)
-    if not placement_accepted(result):
-        raise CommandError("GNOME rejected final Nemo window placement")
-    if result.get("status") == "verified":
-        return
-    token = native_handoff_token(result)
-    if not token:
-        raise CommandError("GNOME accepted Nemo placement without owning its final workspace handoff")
-    if scoped and wait_for_scoped_handoff(token, deadline):
-        _placement_authority(owner)
-        return
-    raise PlacementPending("Saved Nemo placement is owned by GNOME; awaiting compositor verification", token)
-
-
-def restore_file_manager(record: dict | None, *, dry_run: bool = False,
-                         no_place: bool = False, workspace: str | None = None,
-                         reporter: Reporter | None = None, timeout: float = 30,
-                         workspace_switch: bool = False, excluded_windows: frozenset[int] = frozenset(),
-                         switch_token: str = "") -> int:
-    """Restore each saved window within its own budget and the operation cap."""
-    if record is not None:
-        validate_file_manager(record)
-    windows = [window for window in (record or {}).get("windows", []) if not workspace or window["placement"]["workspace_name"] == workspace]
-    def report(state: str, message: str, current: int):
-        print(message, flush=True)
-        if reporter:
-            reporter(state, message, current, max(1, len(windows)))
-    if not windows:
-        report("skipped", "No saved file manager windows; not launching Nemo", 1)
-        return 0
-    if dry_run:
-        report("ready", f"Would restore {len(windows)} Nemo window(s) with their tabs and placement", len(windows))
-        return len(windows)
-    if not _default_is_nemo():
-        raise CommandError("Saved file manager is Nemo but the default file manager has changed; nothing launched")
-    live = _LiveWindows()
-    claimed: set[tuple[int, int]] = set()
-    errors = []
-    evidence_results = []
-    restored = 0
-    owner = operations.current()
-    for index, saved in enumerate(windows):
-        # A preceding window's I/O and serialized placements must not consume
-        # every later window's opportunity. The lifecycle deadline stays fixed.
-        deadline = time.monotonic() + max(0.0, timeout)
-        if owner is not None:
-            deadline = min(deadline, owner.deadline)
-        token = None
-        launch_marker = None
-        current = None
-        identity_evidence = PhaseEvidence()
-        content_evidence = PhaseEvidence()
-        placement_evidence = PhaseEvidence(EvidenceState.SKIPPED if no_place else EvidenceState.UNKNOWN)
+def _finish_tabs(item: dict, saved: dict) -> None:
+    """Close the launch marker tab and select the saved tab, once; a failure is not reported."""
+    requests = [("SelectTab", item["id"], saved["active_tab"])]
+    if item["locations"] != saved["locations"]:
+        marker = Path(unquote(urlsplit(item["locations"][-1]).path))
+        requests.insert(0, ("DropLaunchMarker", item["id"], marker.name.removeprefix("nemo-"),
+                            json.dumps(saved["locations"])))
+    for request in requests:
         try:
-            _placement_authority(owner)
-            if time.monotonic() >= deadline:
-                raise CommandError("File manager restoration deadline exceeded")
-            target = saved["placement"] if no_place else _target(saved["placement"])
-            report("running", f"Nemo window {index + 1}: checking {len(saved['locations'])} tab(s)", index)
-            before_launch = live.get(strict=False) if workspace_switch else live.get()
-            candidates = [item for item in before_launch if (item["pid"], item["id"]) not in claimed
-                          and item["locations"] == saved["locations"]
-                          and (not workspace_switch or (
-                              item["shell"]["workspace"] == target["workspace"]
-                              and item["shell"]["id"] not in excluded_windows
-                              and not item["shell"].get("sticky")))]
-            candidates.sort(key=lambda item: (item["shell"].get("workspace") != target["workspace"], item["shell"].get("monitor") != target.get("monitor")))
-            current = candidates[0] if candidates else None
-            launch_locations = saved["locations"]
-            if workspace_switch:
-                launch_marker = _marker_for(switch_token, saved["_native_id"])
-                launch_locations = launch_locations + [launch_marker[1].as_uri()]
-                marked = [item for item in before_launch if item["locations"] == launch_locations
-                          and item["shell"]["id"] not in excluded_windows and not item["shell"].get("sticky")
-                          and (item["pid"], item["id"]) not in claimed]
-                if len(marked) > 1 or (marked and current is not None):
-                    raise CommandError("More than one Nemo window claims this restoration")
-                if marked:
-                    current = marked[0]
-            if current is None:
-                for uri in saved["locations"]:
-                    if time.monotonic() >= deadline:
-                        raise CommandError("File manager restoration deadline exceeded")
-                    _check_folder(uri)
-                # Exact folder data, not a guessed title, selects the new window.
-                before = {(item["pid"], item["id"]) for item in before_launch}
-                if not workspace_switch:
-                    before = {(item["pid"], item["id"]) for item in live.get()}
-                if not no_place and not workspace_switch:
-                    label = unquote(urlsplit(saved["locations"][0]).path).rstrip("/").rsplit("/", 1)[-1]
-                    title = saved.get("title") or label
-                    if title:
-                        token = expect_window("nemo", target, title=title)
-                if launch_marker:
-                    launch_marker[1].mkdir(parents=True, mode=0o700, exist_ok=True)
-                    launch_marker[1].parent.chmod(0o700)
-                argv = ["/usr/bin/nemo", "--no-default-window"]
-                if len(launch_locations) > 1:
-                    argv.append("--tabs")
-                launch_graphical_service([*argv, "--", *launch_locations], "file-manager")
-                while time.monotonic() < deadline:
-                    matches = [item for item in live.get(strict=False) if (item["pid"], item["id"]) not in before
-                               and item["locations"] == launch_locations
-                               and (not workspace_switch or not item["shell"].get("sticky"))]
-                    if len(matches) > 1:
-                        raise CommandError("Multiple new Nemo windows match; refusing ambiguous placement")
-                    if matches:
-                        current = matches[0]
-                        break
-                    time.sleep(.2)
-                if current is None:
-                    raise CommandError("Nemo did not prove the requested window before the deadline")
-            # A failed placement still belongs to this saved record; never
-            # reuse that window for a later, identical-folder record.
-            claimed.add((current["pid"], current["id"]))
-            identity_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Exact Nemo bridge/native window")
-            has_marker = bool(launch_marker and current["locations"] == launch_locations)
-            if has_marker and not no_place:
-                # Keep the launch receipt through a deferred placement so retry
-                # can address this exact window without opening a duplicate.
-                _place(current["shell"]["id"], target, deadline, scoped=True)
-                placement_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Observed saved native placement")
-            if has_marker and not _bridge("DropLaunchMarker", current["id"], launch_marker[0], json.dumps(saved["locations"])):
-                raise CommandError("Nemo did not safely remove the scoped launch tab")
-            if not _bridge("SelectTab", current["id"], saved["active_tab"]):
-                raise CommandError("Nemo could not select the saved active tab")
-            latest = live.get(strict=False) if workspace_switch else live.get()
-            verified = next((item for item in latest if item["pid"] == current["pid"] and item["id"] == current["id"]), None)
-            if not verified or verified["locations"] != saved["locations"] or verified["active_tab"] != saved["active_tab"]:
-                raise CommandError("Nemo tabs changed during restoration")
-            if has_marker:
-                try:
-                    launch_marker[1].rmdir()
-                except OSError:
-                    pass
-            content_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Folder URIs and active tab verified")
-            if not no_place and not has_marker:
-                _place(current["shell"]["id"], target, deadline,
-                       **({"require_local": True, "scoped": True} if workspace_switch else {}))
-                placement_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Observed saved native placement")
-            restored += 1
-            report("running", f"Nemo window {index + 1}: tabs and placement restored", index + 1)
-        except (CommandError, OSError, ValueError) as error:
-            message = f"Nemo window {index + 1}: {error}"
-            errors.append(message)
-            if identity_evidence.state == EvidenceState.UNKNOWN:
-                identity_evidence = PhaseEvidence(EvidenceState.FAILED, str(error))
-            elif content_evidence.state == EvidenceState.UNKNOWN:
-                content_evidence = PhaseEvidence(EvidenceState.FAILED, str(error))
-            else:
-                placement_evidence = PhaseEvidence(EvidenceState.WAITING if isinstance(error, PlacementPending) else EvidenceState.FAILED,
-                                                  str(error), True, getattr(error, "request_id", None))
-            report("running", message, index + 1)
-        finally:
-            evidence_results.append(ProviderItemResult("nemo", str(index + 1), identity_evidence,
-                                                       content_evidence, placement_evidence,
-                                                       native_window_id=current["shell"]["id"] if current else None))
-            if token:
-                cancel_expected_window(token)
-    if errors:
-        message = "; ".join(errors)
-        report("waiting" if waiting_only(evidence_results) else "failed", message, len(windows))
-        raise ProviderRestoreError(message, evidence_results)
-    report("ready", f"Restored {restored} Nemo window(s), including tabs and placement", len(windows))
-    return ProviderCount(restored, evidence_results)
+            dropped = _bridge(*request)
+            if request[0] == "DropLaunchMarker" and dropped:
+                marker.rmdir()
+        except (CommandError, OSError):
+            pass
+
+
+def _open(saved: dict, label: str, live: _LiveWindows, desk: Desktop) -> int:
+    def read() -> list[dict]:
+        with desk.turn("nemo-bridge"):  # Window identification marks titles for a moment.
+            return live.get(strict=False)
+
+    def take(items: list[dict], shows: Callable[[dict], bool]) -> tuple[int, dict] | None:
+        found = {item["shell"]["id"]: item for item in items if shows(item)}
+        window_id = desk.take(lambda window: window["id"] in found)
+        return None if window_id is None else (window_id, found[window_id])
+
+    # Read once, before any launch: no window of this procedure is in it.
+    existing = take(desk.once("nemo-windows", read),
+                    lambda item: _saved_locations(item["locations"]) == saved["locations"])
+    if existing:
+        window_id, item = existing
+    else:
+        _await_folders(saved["locations"], desk, label)
+        marker = _marker_directory() / f"nemo-{uuid.uuid4().hex}"
+        marker.mkdir(parents=True, mode=0o700, exist_ok=True)
+        marker.parent.chmod(0o700)
+        locations = [*saved["locations"], marker.as_uri()]
+        desk.check()
+        launch_graphical_service(["/usr/bin/nemo", "--no-default-window", "--tabs", "--", *locations],
+                                 "file-manager")
+        launched: list[dict] = []
+
+        def find() -> int | None:
+            try:
+                items = read()
+            except CommandError:
+                return None  # Nemo is still starting or loading.
+            if opened := take(items, lambda item: item["locations"] == locations):
+                launched.append(opened[1])
+                return opened[0]
+            return None
+
+        window_id, item = desk.wait_window(find, label), launched[0]
+    _finish_tabs(item, saved)
+    return window_id
+
+
+def _label(saved: dict) -> str:
+    uri = saved["locations"][saved["active_tab"]]
+    name = unquote(urlsplit(uri).path).rstrip("/").rsplit("/", 1)[-1]
+    return f"Files {name or urlsplit(uri).scheme}"
+
+
+def rows(record: dict | None, *, workspace: str | None = None) -> list[Row]:
+    """The saved file manager windows with their folder tabs."""
+    if record is None:
+        return []
+    validate_file_manager(record)
+    live = _LiveWindows()
+    return [Row(f"nemo:{index}", _label(saved), tuple(sorted(ALIASES)), saved["placement"],
+                partial(_open, saved, _label(saved), live))
+            for index, saved in enumerate(record["windows"], 1)
+            if not workspace or saved["placement"]["workspace_name"] == workspace]

@@ -54,11 +54,9 @@ def _capture_file_manager(shell, exact_ids, scoped_ids):
 
 
 def _restore_file_manager(snapshot, args, reporter, switch_options):
-    return file_manager.restore_file_manager(
-        snapshot.get("file_manager"), dry_run=args.dry_run,
-        no_place=args.no_place, workspace=args.workspace,
-        reporter=reporter, timeout=30, **switch_options,
-        **({"switch_token": args.switch_token} if switch_options else {}))
+    return steps.restore_rows("file-manager", file_manager.rows(snapshot.get("file_manager"), workspace=args.workspace),
+                              dry_run=args.dry_run, place=not args.no_place, reporter=reporter,
+                              desk=switch_desk(args.workspace, **switch_options))
 
 
 def _file_manager_needs_storage(record):

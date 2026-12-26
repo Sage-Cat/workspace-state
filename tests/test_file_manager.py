@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import synthetic_drives
-from workspace_state import browser, desktop, file_manager
-from workspace_state.provider_results import EvidenceState, ProviderRestoreError
+from fake_desktop import FakeDesktopMixin, GAMES, STUDY, placement as layout
+from workspace_state import file_manager, providers, steps
 from workspace_state.util import CommandError
 
 
@@ -37,44 +37,6 @@ def saved(uri="file:///home/example/Documents", *, active_tab=0, **extra):
 
 
 class FileManagerTests(unittest.TestCase):
-    def test_locked_placement_keeps_one_final_owned_handoff(self):
-        target = placement()
-        shell = {'available': True, 'active_workspace': 0,
-                 'capabilities': ['staged_placement_handoff'],
-                 'windows': [{'id': 9, 'app_id': 'nemo'}]}
-        with patch.object(file_manager, 'capture_shell', return_value=shell), \
-                patch.object(file_manager.operations, 'current', return_value=None), \
-                patch.object(file_manager, 'move_window_result', return_value={
-                    'status': 'deferred', 'token': 'final', 'handoff_owned': True}) as move:
-            with self.assertRaises(file_manager.PlacementPending) as raised:
-                file_manager._place(9, target, file_manager.time.monotonic() + 3)
-        self.assertEqual(raised.exception.request_id, 'native-handoff:final')
-        self.assertEqual(move.call_count, 1)
-        self.assertEqual(move.call_args.args[1], dict(target, stage_before_handoff=True))
-
-    def test_legacy_none_and_empty_snapshot_skip_without_actions(self):
-        for snapshot in (None, record()):
-            with self.subTest(snapshot=snapshot), \
-                 patch.object(file_manager, "_default_is_nemo") as default, \
-                 patch.object(file_manager, "launch_graphical_service") as launch:
-                self.assertEqual(file_manager.restore_file_manager(snapshot), 0)
-                default.assert_not_called()
-                launch.assert_not_called()
-
-    def test_dry_run_has_no_desktop_bridge_or_launch_effects(self):
-        snapshot = record(saved(), saved("file:///tmp"))
-        with patch.object(file_manager, "_default_is_nemo") as default, \
-             patch.object(file_manager, "capture_shell") as shell, \
-             patch.object(file_manager, "_bridge") as bridge, \
-             patch.object(file_manager, "launch_graphical_service") as launch, \
-             patch.object(file_manager, "expect_window") as expect:
-            self.assertEqual(file_manager.restore_file_manager(snapshot, dry_run=True), 2)
-            default.assert_not_called()
-            shell.assert_not_called()
-            bridge.assert_not_called()
-            launch.assert_not_called()
-            expect.assert_not_called()
-
     def test_uri_schema_rejects_credentials_controls_and_bad_active_tab(self):
         for uri in (
             "file://user:secret@example.test/path",
@@ -117,199 +79,132 @@ class FileManagerTests(unittest.TestCase):
              self.assertRaisesRegex(CommandError, "ambiguous"):
             file_manager.capture_file_manager({**shell, "windows": [shell["windows"][0]]})
 
-    def test_default_changed_is_checked_before_launch(self):
-        with patch.object(file_manager, "_default_is_nemo", return_value=False), \
-             patch.object(file_manager, "launch_graphical_service") as launch:
-            with self.assertRaisesRegex(CommandError, "default file manager has changed"):
-                file_manager.restore_file_manager(record(saved()))
-            launch.assert_not_called()
 
-    def test_mount_gate_fails_before_gio_probe(self):
+class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
         synthetic_drives.install(self)
-        uri = "file:///home/example/Drives/drive-a/folder"
-        def run(command, **kwargs):
-            self.assertEqual(command[:5], ["/usr/bin/systemctl", "--user", "is-active", "--quiet", "example-drive-a.service"])
-            return subprocess.CompletedProcess(command, 1)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.markers = Path(directory)
+        self.items = []  # What the Nemo bridge reports.
+        self.launches = []
+        self.opens = True
+        self.enterContext(patch.object(file_manager, "_marker_directory", return_value=self.markers))
+        self.enterContext(patch.object(file_manager, "capture_shell", side_effect=lambda: self.shell))
+        self.enterContext(patch.object(file_manager._LiveWindows, "get",
+                                       side_effect=lambda **_: list(self.items)))
+        self.check = self.enterContext(patch.object(file_manager, "_check_folder"))
+        self.bridge = self.enterContext(patch.object(file_manager, "_bridge", return_value=True))
+        self.launch = self.enterContext(patch.object(file_manager, "launch_graphical_service",
+                                                     side_effect=self.start))
 
-        with patch.object(file_manager.subprocess, "run", side_effect=run) as mocked:
-            with self.assertRaisesRegex(CommandError, "mounted storage"):
-                file_manager._check_folder(uri)
-            self.assertEqual(mocked.call_count, 1)
+    def nemo(self, wid, *locations, workspace=STUDY):
+        window = self.show(wid, "nemo", workspace)
+        self.items.append({"id": wid + 100, "locations": list(locations), "active_tab": 0, "shell": window})
 
-    def test_exact_uri_reuses_existing_window_without_duplicate_launch(self):
-        item = {"pid": 42, "id": 7, "locations": ["file:///tmp"], "active_tab": 0,
-                "shell": {"id": 7, "workspace": 1, "monitor": "A", "state": "normal",
-                          "geometry": placement()["geometry"]}}
-        live = Mock()
-        live.get.side_effect = [[item], [item]]
-        with patch.object(file_manager, "_default_is_nemo", return_value=True), \
-             patch.object(file_manager, "_LiveWindows", return_value=live), \
-             patch.object(file_manager, "_bridge", return_value=True) as bridge, \
-             patch.object(file_manager, "launch_graphical_service") as launch:
-            self.assertEqual(file_manager.restore_file_manager(record(saved("file:///tmp")), no_place=True), 1)
-        launch.assert_not_called()
-        bridge.assert_called_once_with("SelectTab", 7, 0)
+    def start(self, command, _purpose):
+        self.launches.append(command)
+        locations = command[command.index("--") + 1:]
+        if self.opens and not any(uri.endswith("/never") for uri in locations):
+            self.nemo(20 + len(self.launches), *locations)
 
-    def test_two_same_uri_windows_are_claimed_separately(self):
-        first = {"pid": 42, "id": 7, "locations": ["file:///tmp"], "active_tab": 0,
-                 "shell": {"id": 7, "workspace": 1}}
-        second = {"pid": 42, "id": 8, "locations": ["file:///tmp"], "active_tab": 0,
-                  "shell": {"id": 8, "workspace": 1}}
-        live = Mock()
-        live.get.side_effect = [[first, second], [first], [first, second], [second]]
-        with patch.object(file_manager, "_default_is_nemo", return_value=True), \
-             patch.object(file_manager, "_LiveWindows", return_value=live), \
-             patch.object(file_manager, "_bridge", return_value=True) as bridge:
-            self.assertEqual(file_manager.restore_file_manager(record(saved("file:///tmp"), saved("file:///tmp")), no_place=True), 2)
-        self.assertEqual(bridge.call_args_list, [call("SelectTab", 7, 0), call("SelectTab", 8, 0)])
+    def rows(self, *windows, **kwargs):
+        return file_manager.rows(record(*windows), **kwargs)
 
-    def test_scoped_launch_uses_marker_not_a_same_process_matching_window(self):
-        original = saved("file:///example/folders", _native_id=10)
-        shared = {"pid": 42, "id": 7, "locations": original["locations"], "active_tab": 0,
-                  "shell": {"id": 70, "workspace": 2}}
-        unmarked = {**shared, "id": 8, "shell": {"id": 80, "workspace": 2}}
-        with tempfile.TemporaryDirectory() as temporary, \
-             patch.object(file_manager, "_marker_directory", return_value=Path(temporary)), \
-             patch.object(file_manager, "_default_is_nemo", return_value=True), \
-             patch.object(file_manager, "_LiveWindows") as live, \
-             patch.object(file_manager, "_target", return_value=placement()), \
-             patch.object(file_manager, "_place") as place, \
-             patch.object(file_manager, "_check_folder"), \
-             patch.object(file_manager, "_bridge", return_value=True) as bridge, \
-             patch.object(file_manager, "expect_window") as expect, \
-             patch.object(file_manager, "launch_graphical_service") as launch:
-            token, path = file_manager._marker_for("switch", 10)
-            new = {**shared, "id": 9, "shell": {"id": 90, "workspace": 1}}
-            marked = {**new, "locations": original["locations"] + [path.as_uri()]}
-            live.return_value.get.side_effect = [[shared], [shared, unmarked, marked], [shared, new]]
-            result = file_manager.restore_file_manager(record(original), workspace_switch=True, switch_token="switch")
-            self.assertEqual(result, 1)
-            self.assertEqual(result.results[0].native_window_id, 90)
-            self.assertFalse(path.exists())
-            self.assertEqual(launch.call_args.args[0][-1], path.as_uri())
-            place.assert_called_once()
-            self.assertEqual(place.call_args.args[0], 90)
-            expect.assert_not_called()
-            self.assertEqual(bridge.call_args_list,
-                             [call("DropLaunchMarker", 9, token, json.dumps(original["locations"])),
-                              call("SelectTab", 9, 0)])
+    def study(self, *names, **extra):
+        return saved("file:///tmp/" + names[0], placement=layout(), **extra)
 
-    def test_partial_errors_are_reported_and_raise_after_all_windows(self):
-        first = {"pid": 42, "id": 7, "locations": ["file:///tmp/a"], "active_tab": 0,
-                 "shell": {"id": 7, "workspace": 1}}
-        second = {"pid": 42, "id": 8, "locations": ["file:///tmp/b"], "active_tab": 0,
-                  "shell": {"id": 8, "workspace": 1}}
-        live = Mock()
-        live.get.side_effect = [[first, second], [first], [first, second], [second]]
-        reports = []
-        def reporter(state, message, current, total):
-            reports.append((state, message, current, total))
-        with patch.object(file_manager, "_default_is_nemo", return_value=True), \
-             patch.object(file_manager, "_LiveWindows", return_value=live), \
-             patch.object(file_manager, "_bridge", side_effect=[True, CommandError("selection failed")]):
-            with self.assertRaisesRegex(CommandError, "selection failed"):
-                file_manager.restore_file_manager(record(saved("file:///tmp/a"), saved("file:///tmp/b")), no_place=True, reporter=reporter)
-        self.assertTrue(any(state == "failed" and "selection failed" in message for state, message, _, _ in reports))
-        self.assertTrue(any(state == "running" and "restored" in message for state, message, _, _ in reports))
+    def test_no_recipe_gives_no_rows(self):
+        self.assertEqual(file_manager.rows(None), [])
+        self.assertEqual(file_manager.rows(record()), [])
 
+    def test_rows_announce_label_identity_and_place_and_filter_by_workspace(self):
+        first, second = self.rows(self.study("notes"), saved("file:///tmp/other"))
+        self.assertEqual((first.identifier, first.label), ("nemo:1", "Files notes"))
+        self.assertEqual(set(first.app_ids), file_manager.ALIASES)
+        self.assertEqual(second.placement["workspace_name"], "Work")
+        self.assertEqual([row.identifier for row in self.rows(self.study("notes"), saved(), workspace="Work")],
+                         ["nemo:2"])
+        self.launch.assert_not_called()
 
-    def test_later_windows_receive_individual_budgets_under_fixed_operation_cap(self):
-        for operation_deadline in (None, 45.0):
-            with self.subTest(operation_deadline=operation_deadline):
-                clock = [0.0]
-                owner = None if operation_deadline is None else Mock(deadline=operation_deadline)
-                items = [{"pid": 42, "id": index, "locations": [f"file:///tmp/{index}"],
-                          "active_tab": 0, "shell": {"id": index, "workspace": 1}}
-                         for index in range(1, 5)]
-                deadlines = []
-                def place(wid, target, deadline):
-                    deadlines.append(deadline)
-                    self.assertGreaterEqual(deadline - clock[0], 15)
-                    clock[0] += 15
-                with patch.object(file_manager.time, "monotonic", side_effect=lambda: clock[0]), \
-                     patch.object(file_manager.operations, "current", return_value=owner), \
-                     patch.object(file_manager, "_placement_authority"), \
-                     patch.object(file_manager, "_default_is_nemo", return_value=True), \
-                     patch.object(file_manager._LiveWindows, "get", return_value=items), \
-                     patch.object(file_manager, "_bridge", return_value=True), \
-                     patch.object(file_manager, "_target", return_value=placement()), \
-                     patch.object(file_manager, "_place", side_effect=place), \
-                     patch.object(file_manager, "launch_graphical_service") as launch:
-                    recipe = record(*(saved(item["locations"][0]) for item in items))
-                    if owner is None:
-                        result = file_manager.restore_file_manager(recipe, timeout=30)
-                        self.assertEqual(result, 4)
-                        self.assertTrue(all(item.success for item in result.results))
-                    else:
-                        with self.assertRaises(ProviderRestoreError) as raised:
-                            file_manager.restore_file_manager(recipe, timeout=30)
-                        self.assertEqual([item.success for item in raised.exception.results], [True, True, True, False])
-                        self.assertIn("deadline exceeded", raised.exception.results[-1].identity.detail)
-                        self.assertEqual(owner.deadline, operation_deadline)
-                launch.assert_not_called()
-                self.assertEqual(deadlines, [30, 45, 60, 75] if owner is None else [30, 45, 45])
+    def test_a_missing_window_is_started_once_with_a_marker_tab_and_moved_once(self):
+        value = self.study("notes")
+        value["locations"].append("file:///tmp/more")
+        value["active_tab"] = 1
+        windows, notes = self.restore(self.rows(value))
+        self.assertEqual((windows, notes), ([21], []))
+        self.assertEqual(self.moves, [(21, STUDY)])
+        command, = self.launches
+        self.assertEqual(command[:4], ["/usr/bin/nemo", "--no-default-window", "--tabs", "--"])
+        self.assertEqual(command[4:-1], value["locations"])
+        token = command[-1].rsplit("/nemo-", 1)[1]
+        self.assertEqual(self.bridge.call_args_list,
+                         [call("DropLaunchMarker", 121, token, json.dumps(value["locations"])),
+                          call("SelectTab", 121, 1)])
+        self.assertEqual(list(self.markers.iterdir()), [])
 
-    def test_slow_native_read_cannot_submit_after_deadline(self):
-        clock = [0.0]
-        def capture(*, timeout):
-            self.assertEqual(timeout, 5)
-            clock[0] = 6
-            return {"windows": [{"id": 19, "app_id": "nemo"}], "active_workspace": 1}
-        with patch.object(file_manager.time, "monotonic", side_effect=lambda: clock[0]), \
-             patch.object(file_manager.operations, "current", return_value=None), \
-             patch.object(file_manager, "capture_shell", side_effect=capture), \
-             patch.object(file_manager, "move_window_result") as move:
-            with self.assertRaisesRegex(CommandError, "before any placement request"):
-                file_manager._place(19, placement(), 5)
-        move.assert_not_called()
+    def test_open_windows_are_taken_in_order_and_nothing_starts(self):
+        self.nemo(8, "file:///tmp/notes")
+        self.nemo(7, "file:///tmp/notes")
+        windows, notes = self.restore(self.rows(self.study("notes"), self.study("notes")))
+        self.assertEqual((windows, notes), ([7, 8], []))
+        self.launch.assert_not_called()
+        self.check.assert_not_called()
+        self.assertEqual(self.bridge.call_args_list, [call("SelectTab", 107, 0), call("SelectTab", 108, 0)])
 
-    def test_changed_or_cancelled_startup_owner_after_read_cannot_submit(self):
-        for superseded in (True, False):
-            with self.subTest(superseded=superseded):
-                owner = Mock(deadline=30, mode="startup")
-                other = Mock(deadline=30, mode="startup")
-                changed = [False]
-                def capture(**kwargs):
-                    changed[0] = True
-                    return {"windows": [{"id": 19, "app_id": "nemo"}], "active_workspace": 1}
-                def startup_guard(context):
-                    self.assertIs(context, owner)
-                    if changed[0] and not superseded:
-                        raise CommandError("Startup operation was cancelled or suspended")
-                with patch.object(file_manager.time, "monotonic", return_value=0), \
-                     patch.object(file_manager.operations, "current", side_effect=lambda: other if changed[0] and superseded else owner), \
-                     patch("workspace_state.startup_control.require_startup_authority", side_effect=startup_guard), \
-                     patch.object(file_manager, "capture_shell", side_effect=capture), \
-                     patch.object(file_manager, "move_window_result") as move:
-                    with self.assertRaisesRegex(CommandError, "no longer owns a live operation"):
-                        file_manager._place(19, placement(), 50)
-                move.assert_not_called()
+    def test_a_window_left_with_its_marker_tab_is_taken_and_the_tab_closed(self):
+        marker = self.markers / ("nemo-" + "a" * 32)
+        marker.mkdir()
+        self.nemo(7, "file:///tmp/notes", marker.as_uri())
+        self.assertEqual(self.restore(self.rows(self.study("notes"))), ([7], []))
+        self.launch.assert_not_called()
+        self.assertEqual(self.bridge.call_args_list[0],
+                         call("DropLaunchMarker", 107, "a" * 32, json.dumps(["file:///tmp/notes"])))
+        self.assertFalse(marker.exists())
 
-    def test_native_submission_timeout_reaches_transport_without_changing_defaults(self):
-        target = placement()
-        accepted = {"status": "applied", "token": "owned-placement"}
-        with patch.object(desktop, "_winctl", return_value=accepted) as transport:
-            self.assertEqual(desktop.move_window_result(19, target, timeout=.75), accepted)
-            self.assertEqual(transport.call_args.kwargs, {"timeout": .75})
-            self.assertIn('{"id":19}', transport.call_args.args[0])
-            self.assertEqual(desktop.move_window_result(19, target), accepted)
-            self.assertEqual(transport.call_args.kwargs, {})
+    def test_a_window_of_an_untouched_workspace_is_not_taken(self):
+        self.nemo(7, "file:///tmp/notes", workspace=GAMES)
+        windows, _ = self.restore(self.rows(self.study("notes")), desk=steps.Desktop(others={GAMES}))
+        self.assertEqual(windows, [21])
 
-    def test_launch_recreates_only_missing_exact_uri_window_and_uses_tabs_flag(self):
-        existing = {"pid": 42, "id": 7, "locations": ["file:///tmp/existing"], "active_tab": 0,
-                    "shell": {"id": 7, "workspace": 1}}
-        created = {"pid": 42, "id": 8, "locations": ["file:///tmp/missing"], "active_tab": 0,
-                   "shell": {"id": 8, "workspace": 1}}
-        live = Mock()
-        live.get.side_effect = [[existing], [existing], [], [existing], [created], [created]]
-        with patch.object(file_manager, "_default_is_nemo", return_value=True), \
-             patch.object(file_manager, "_LiveWindows", return_value=live), \
-             patch.object(file_manager, "_bridge", return_value=True), \
-             patch.object(file_manager, "_check_folder") as check, \
-             patch.object(file_manager, "launch_graphical_service") as launch:
-            self.assertEqual(file_manager.restore_file_manager(record(saved("file:///tmp/existing"), saved("file:///tmp/missing")), no_place=True), 2)
-        check.assert_called_once_with("file:///tmp/missing")
-        launch.assert_called_once_with(["/usr/bin/nemo", "--no-default-window", "--", "file:///tmp/missing"], "file-manager")
+    def test_one_window_that_never_appears_gives_one_sentence_and_the_others_open(self):
+        windows, notes = self.restore(self.rows(self.study("never"), self.study("notes")))
+        self.assertEqual(notes, ["Files never did not open"])
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(len(self.launches), 2)
+
+    def test_a_failing_tab_request_is_silent(self):
+        self.bridge.side_effect = CommandError("bridge is gone")
+        self.assertEqual(self.restore(self.rows(self.study("notes"))), ([21], []))
+
+    def test_an_unavailable_folder_is_one_sentence_without_a_start(self):
+        self.check.side_effect = CommandError("Saved Nemo folder is unavailable or no longer a directory")
+        _, (note,) = self.restore(self.rows(self.study("notes")))
+        self.assertIn("Files notes did not open: Saved Nemo folder is unavailable", note)
+        self.launch.assert_not_called()
+
+    def test_a_drive_is_awaited_once_before_the_start(self):
+        value = saved("file:///home/example/Drives/drive-a/notes", placement=layout())
+        with patch.object(file_manager, "_mounted", side_effect=[False, True]) as mounted:
+            self.assertEqual(self.restore(self.rows(value))[1], [])
+        self.assertEqual(mounted.call_count, 2)
+        self.launch.assert_called_once()
+
+    def test_a_drive_that_stays_unmounted_is_one_sentence_without_a_start(self):
+        value = saved("file:///home/example/Drives/drive-a/notes", placement=layout())
+        with patch.object(file_manager, "_mounted", return_value=False):
+            _, notes = self.restore(self.rows(value))
+        self.assertEqual(notes, ["Files notes did not open: its drive is not mounted"])
+        self.launch.assert_not_called()
+
+    def test_older_command_counts_windows_and_dry_run_has_no_effects(self):
+        args = argparse.Namespace(workspace=None, dry_run=True, no_place=False)
+        snapshot = {"file_manager": record(self.study("notes"))}
+        self.assertEqual(providers.BY_NAME["file-manager"].restore(snapshot, args, Mock(), {}), 1)
+        self.launch.assert_not_called()
+        args.dry_run = False
+        self.assertEqual(providers.BY_NAME["file-manager"].restore(snapshot, args, Mock(), {}), 1)
+        self.assertEqual(self.moves, [(21, STUDY)])
 
 
 if __name__ == "__main__":
