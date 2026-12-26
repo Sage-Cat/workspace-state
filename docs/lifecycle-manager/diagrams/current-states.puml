@@ -1,0 +1,23 @@
+@startuml
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam ArrowColor #285879
+skinparam StateBackgroundColor #EAF4FA
+skinparam StateBorderColor #285879
+hide empty description
+[*] --> Active
+Active --> Background : set priority
+Background --> Active : restore priority
+Active --> Parking : persist intent +\nverified checkpoint
+Background --> Parking : persist intent +\nverified checkpoint
+Parking --> Parked : verify close and owned\nresources stopped
+Parking --> Partial : error / interrupted /\nstill live
+Parked --> Opening : explicit activation\nor profile
+Opening --> Active : verify restored\nrecipes + placement
+Opening --> Background : verify restored\nrecipes + priority
+Opening --> Partial : error / interrupted /\nstill missing
+Partial --> Parking : retry same intent
+Partial --> Opening : retry activation /\nrecover closed windows
+@enduml

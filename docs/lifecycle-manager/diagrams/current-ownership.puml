@@ -1,0 +1,30 @@
+@startuml
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam ArrowColor #285879
+skinparam componentBackgroundColor #EAF4FA
+skinparam databaseBackgroundColor #E8F5EE
+component "Login HUD / CLI" as HUD
+component "wsctl lifecycle" as Controller
+component "Activity Workspaces" as Activities
+component "GNOME workspace slots" as Slots
+database "Per-workspace intent\nand checkpoints" as Store
+component "Scoped native\napplication providers" as Session
+component "GNOME WinCtl\nplacement and exact window identity" as WinCtl
+component "systemd user manager" as Runtime
+component "Verified dedicated units\nand workspace slices" as Slices
+component "Shared application\nresources" as Shared
+HUD --> Controller
+Activities --> Slots : managed navigation
+Controller --> Slots
+Controller --> Store
+Controller --> Session
+Session --> WinCtl
+WinCtl --> Slots
+Controller --> Runtime
+Runtime --> Slices
+Session --> Shared
+@enduml

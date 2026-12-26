@@ -14,19 +14,9 @@ The existing wsctl has mature application-specific recipes, `workspace_switch.py
 
 One restoration owner per category: wsctl coordinates Chrome companion (Chrome owns content, native per-window reopen first; constrain Chrome whole-session auto-replay); wsctl coordinates editor companion and editor Hot Exit (editor owns content, suppress whole-session auto-replay when it would revive parked projects); wsctl coordinates Nemo state and known desktop applications; Kitty native snapshot is retained only when it can be filtered/reconciled and cannot race the wsctl owner, otherwise explicitly manage dashboards via Agent Deck's own APIs and predictable launcher; tmux structural recipe is owned by one checkpoint provider with command replay disabled, never by both Resurrect and wsctl; Agent Deck owns session/conversation catalog, automatic agent execution prohibited by default. AWSM may remain useful for audit or manual unrelated use, but its startup restore must be disabled when lifecycle mode is active; no generic unfiltered startup restore. Explicit parking can close exactly identified unsupported windows while retaining the previous recovery recipe. Login migration must validate this ownership agreement before enabling lifecycle startup.
 
-```mermaid
-flowchart TD
-    HUD[Login HUD / CLI] --> Controller[wsctl lifecycle]
-    Activities[Activity Workspaces] -->|Managed navigation| Slots[GNOME workspace slots]
-    Controller --> Slots
-    Controller --> Store[(Per-workspace intent and checkpoints)]
-    Controller --> Session[Scoped native application providers]
-    Session --> WinCtl[GNOME WinCtl: placement and exact window identity]
-    WinCtl --> Slots
-    Controller --> Runtime[systemd user manager]
-    Runtime --> Slices[Verified dedicated units and workspace slices]
-    Session --> Shared[Shared application resources]
-```
+![Ownership: the HUD and CLI drive wsctl lifecycle, which keeps per-workspace intent and checkpoints, drives scoped providers and GNOME WinCtl, and runs dedicated units through the systemd user manager.](diagrams/current-ownership.svg)
+
+[PlantUML source](diagrams/current-ownership.puml).
 
 Placement uses captured physical display identities and the previous monitor
 topology. A fingerprint shared by two captured connectors stays ambiguous when
@@ -56,22 +46,9 @@ WinCtl refuses X11 closure when the same client has a window in another workspac
 
 ## State and transitions
 
-```mermaid
-stateDiagram-v2
-    [*] --> Active
-    Active --> Background: set priority
-    Background --> Active: restore priority
-    Active --> Parking: persist intent + verified checkpoint
-    Background --> Parking: persist intent + verified checkpoint
-    Parking --> Parked: verify close and owned resources stopped
-    Parking --> Partial: error / interrupted / still live
-    Parked --> Opening: explicit activation or profile
-    Opening --> Active: verify restored recipes + placement
-    Opening --> Background: verify restored recipes + priority
-    Opening --> Partial: error / interrupted / still missing
-    Partial --> Parking: retry same intent
-    Partial --> Opening: retry activation / recover closed windows
-```
+![Workspace states: Active, Background, Parking, Parked, Opening and Partial, with the verified transitions between them.](diagrams/current-states.svg)
+
+[PlantUML source](diagrams/current-states.puml).
 
 Separate desired state (`active`, `background`, `parked`) from observed state (`active`, `background`, `parked`, `partial`, `unknown`) and phase (`idle`, `parking`, `opening`, etc.). Record desired intent durably before any action. A workspace checkpoint and transition journal are private atomic JSON with schema, stable ID, generation, operation token, recipe, content integrity and runtime evidence. Keep last verified checkpoint separately; on failure keep the authoritative recipe. A parked intent or incomplete transition fences ordinary restoration from the time durable intent is recorded; a corrupted state is unknown/fail-closed for that workspace. An incomplete live capture may not silently turn missing recipes into successful absence. Startup reconciles only active/background workspace recipes, without resetting intentional parked state. Avoid global checkpoint dependency. Use existing scoped capture/verification and provider contracts, split legacy `_off`/`_on` orchestration into reusable safe functions rather than duplicate application logic. Existing `wsctl workspace` compatibility must not bypass a lifecycle fence; explicit migration can retain legacy data read-only. A crash after an external effect and before persistence requires observing identity/content/placement before deciding whether to retry. Explicit parking captures the best available recovery state, closes native windows in the selected workspace, and may escalate a confirmed exclusive process scope. A known foreign restore effect protects its temporary slot against checkpoint publication and parking. Unknown restore ownership fences checkpoint publication; explicit parking is allowed for an empty slot or a slot whose live windows are all covered by current-session native witnesses. Retry an interrupted forced parking operation before activation. An interrupted opening with live or unresolved effects remains fenced until its ownership and outcome can be verified.
 
