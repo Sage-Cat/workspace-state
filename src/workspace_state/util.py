@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterable
 
@@ -52,6 +53,10 @@ def checked_component(value: object, label: str = "path component") -> str:
     return value
 
 
+# The CPU weight of the workspace that the running step opens a window for.
+LAUNCH_CPU_WEIGHT: ContextVar[int | None] = ContextVar("launch_cpu_weight", default=None)
+
+
 def launch_graphical_service(
     args: Iterable[str], purpose: str, *, workspace_launch: str | None = None,
     environment: dict[str, str] | None = None, graceful: bool = False,
@@ -89,6 +94,7 @@ def launch_graphical_service(
         # group and SIGKILL only after the timeout.
         f"--property=TimeoutStopSec={'30s' if graceful else '10s'}",
         f"--property=KillMode={'control-group' if graceful else 'mixed'}",
+        *([f"--property=CPUWeight={weight}"] if (weight := LAUNCH_CPU_WEIGHT.get()) else []),
         *([f"--setenv={WORKSPACE_LAUNCH_ENV}={workspace_launch}"] if workspace_launch else []),
         *(f"--setenv={key}={value}" for key, value in (environment or {}).items()),
         "--", *command,

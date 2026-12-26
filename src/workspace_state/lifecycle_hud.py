@@ -1,172 +1,160 @@
-"""Startup status of a lifecycle login, as a document for the existing login HUD.
+"""Progress and result of one procedure, as the login HUD and the Workspaces dialog read them.
 
-The coordinator that holds the operation lock is the only writer; its
-concurrently restored workspaces report through one lock. The document is
-presentation only: a failed write never changes restoration.
+A row stands for a workspace. Rows are green, yellow with a sentence for
+everything that surely did not happen, or red. The files only present: a failed
+write never changes a procedure.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import threading
+from typing import Any
 
 from . import login_status, operations, startup_control
+from .lifecycle_store import session_id
 from .util import atomic_json
 
-BUDGET = 26 * 60  # TimeoutStartSec of wsctl-lifecycle-restore.service
+LOGIN_SECONDS = 4 * 60  # TimeoutStartSec of wsctl-lifecycle-restore.service
 PRODUCER = "lifecycle"  # --finalize never closes another producer's document
-STOPPED = "Stopped by user; partial restored state preserved"
-OUTCOME_STATES = {"verified": "ready", "failed": "failed"}  # A skipped stage was not restored.
+WORST = ("failed", "degraded", "ready")
+MAX_NOTES, MAX_NOTE = 20, 200
 
 
-def _session_id() -> str:
-    """The hash of the session manager's bus name, computed as the HUD does."""
-    from . import gnome_session as session
-    bus = session.Gio.bus_get_sync(session.Gio.BusType.SESSION, None)
-    owner = bus.call_sync(
-        session.DBUS_BUS_NAME, session.DBUS_OBJECT, session.DBUS_INTERFACE, "GetNameOwner",
-        session.GLib.Variant("(s)", (session.SESSION_BUS_NAME,)),
-        session.GLib.VariantType.new("(s)"), session.Gio.DBusCallFlags.NONE, 2000, None,
-    ).unpack()[0]
-    return hashlib.sha256(str(owner).encode()).hexdigest()[:16]
+def switch_path():
+    return login_status.runtime_root() / "switch-status.json"
 
 
-def _set_stage(stage: dict, state: str, message: str) -> None:
-    stage.update(state=state, message=message)
-    login_status._record_stage_event(stage, state, message)
+class Report:
+    """The rows of one procedure. Jobs of several threads report into it."""
 
-
-def _stage(identifier: str, name: str, total: int) -> dict:
-    return {"id": identifier, "label": name, "state": "pending", "message": "Pending",
-            "current": 0, "total": total, "events": []}
-
-
-def _publish(document: dict, event: str | None = None) -> None:
-    document["updated_at"] = login_status._now()
-    try:
-        atomic_json(login_status.status_path(), document)
-        if event:
-            login_status._append_log_unlocked(event)
-    except OSError:
-        pass
-
-
-def _fail(document: dict, message: str) -> None:
-    operations.transition(document, "failed")
-    for stage in document["stages"]:
-        if stage["state"] not in login_status.TERMINAL_STATES:
-            _set_stage(stage, "failed", message)
-    document.update(overall_state="failed", overall_message=message)
-    _publish(document, message)
-
-
-class LoginReport:
-    """Progress of one `lifecycle login`: one stage per restored workspace."""
-
-    def __init__(self, workspaces: list[tuple[str, str, int]]) -> None:
-        self.context = None
-        self._document = None
+    def __init__(self) -> None:
         self._lock = threading.RLock()
+        self.rows: list[dict[str, Any]] = []
+        self.state = "running"
+        self.message = ""
+        self.started_at = login_status._now()
+
+    def _publish(self, event: str | None = None) -> None:
+        """Write the file of this kind of procedure."""
+
+    def add(self, identifier: str, label: str, total: int = 0, message: str = "") -> None:
+        """A workspace takes part; its row starts running."""
+        with self._lock:
+            self.rows.append({"id": identifier, "label": label, "state": "running", "message": message,
+                              "current": 0, "total": total, "notes": []})
+
+    def update(self, identifier: str, *, state: str | None = None, message: str | None = None, done: int = 0,
+               note: str | None = None, total: int | None = None) -> None:
+        with self._lock:
+            row = next(row for row in self.rows if row["id"] == identifier)
+            row["current"] += done
+            if total is not None:
+                row["total"] = total
+            if note and len(row["notes"]) < MAX_NOTES:
+                row["notes"].append(note if len(note) <= MAX_NOTE else note[:MAX_NOTE - 1] + "…")
+            row.update({key: value for key, value in (("state", state), ("message", message)) if value is not None})
+            self._publish(f"{row['label']}: {note or row['message']}" if note or state else None)
+
+    def progress(self, message: str) -> None:
+        with self._lock:
+            self.message = message
+            self._publish(message)
+
+    def end(self, message: str, *, failed: bool = False) -> None:
+        """The procedure has ended; the worst row decides, and rows still running did not finish."""
+        with self._lock:
+            for row in self.rows:
+                if row["state"] == "running":
+                    row.update(state="failed" if failed else "degraded", message=message)
+            states = {"failed"} if failed else {row["state"] for row in self.rows}
+            self.state = next((state for state in WORST if state in states), "ready")
+            self.message = message
+            self._publish(message)
+
+
+class SwitchReport(Report):
+    """A profile switch or a changed workspace, for the Workspaces dialog."""
+
+    def __init__(self, profile: str | None) -> None:
+        super().__init__()
+        self.profile = profile
+
+    def document(self) -> dict[str, Any]:
+        return {"version": 1, "state": self.state, "message": self.message, "profile": self.profile,
+                "started_at": self.started_at, "updated_at": login_status._now(), "rows": self.rows}
+
+    def _publish(self, event: str | None = None) -> None:
         try:
-            self.context = operations.OperationContext.create(_session_id(), "startup", budget=BUDGET)
-        except (ImportError, OSError, RuntimeError, ValueError):
-            return  # Without a session identity the HUD would ignore the document.
-        now = login_status._now()
+            atomic_json(switch_path(), self.document())
+        except OSError:
+            pass
+
+
+class LoginReport(Report):
+    """The restore after login, for the startup HUD."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.context = operations.OperationContext.create(
+            session_id() or "unknown", "startup", budget=LOGIN_SECONDS)
         self._document = {
             "schema_version": login_status.SCHEMA_VERSION, "mode": "startup", "producer": PRODUCER,
             "invocation_id": os.environ.get("INVOCATION_ID"),
             "session_id": self.context.login_generation, "operation_id": self.context.operation_id,
             "operation_context": self.context.to_dict(), "operation_state": "running",
-            "show_startup_hud": True, "cancelled": False, "started_at": now,
-            "overall_state": "running", "overall_message": "Restoring workspaces",
+            "show_startup_hud": True, "cancelled": False, "started_at": self.started_at,
             "error_log_path": str(login_status.log_path()),
-            "stages": [_stage(*workspace) for workspace in workspaces],
         }
-        _publish(self._document, "Restoring workspaces")
+        self.progress("Restoring workspaces")
 
-    def _running(self) -> bool:
-        return self._document is not None and self._document["operation_state"] == "running"
+    def last_save(self, record: dict[str, Any] | None) -> None:
+        """What the save this restore starts from could not do."""
+        if record and (record["error"] or record["notes"]):
+            self.add("last-save", "Last save")
+            for note in record["notes"]:
+                self.update("last-save", note=note)
+            self.update("last-save", state="failed" if record["error"] else "degraded",
+                        message=record["error"] or "Not everything was saved")
 
-    def workspace(self, identifier: str, state: str, message: str, current: int | None = None) -> None:
-        with self._lock:
-            if not self._running() or state not in login_status.VALID_STATES:
-                return
-            for stage in self._document["stages"]:
-                if stage["id"] == identifier:
-                    if current is not None or state == "ready":
-                        stage["current"] = stage["total"] if current is None else current
-                    _set_stage(stage, state, message)
-                    login_status._recompute(self._document)
-                    # Other workspaces and a retry may still run; finish() decides the verdict.
-                    self._document["overall_state"] = "running"
-                    _publish(self._document, f"{stage['label']}: {state}: {message}")
-
-    def note(self, message: str) -> None:
-        with self._lock:
-            if self._running():
-                self._document["overall_message"] = message
-                _publish(self._document, message)
-
-    def aborted(self) -> bool:
-        return self.context is not None and startup_control.abort_requested(self.context)
-
-    def finish(self, outcomes: dict, hint: str | None = None) -> None:
-        with self._lock:
-            self._finish(outcomes, hint)
-
-    def _finish(self, outcomes: dict, hint: str | None) -> None:
-        if not self._running():
-            return
-        stopped = self.aborted()
-        # A parked workspace gets a stage only when its verification failed.
-        staged = {stage["id"] for stage in self._document["stages"]}
-        self._document["stages"] += [_stage(identifier, identifier, 0) for identifier, outcome in outcomes.items()
-                                     if outcome.get("state") == "failed" and identifier not in staged]
-        for stage in self._document["stages"]:
-            outcome = outcomes.get(stage["id"], {})
-            state = OUTCOME_STATES.get(outcome.get("state"), "degraded")
-            # After Abort an unreached workspace is stopped, not skipped or failed to be retried.
-            if outcome and (not stopped or state in {"ready", "failed"}):
-                if state == "ready":
-                    stage["current"] = stage["total"]
-                _set_stage(stage, state, outcome.get("detail") or
-                           (stage["message"] if stage["state"] == state else state.capitalize()))
-            if stage["state"] not in login_status.TERMINAL_STATES:
-                _set_stage(stage, "degraded", STOPPED if stopped else "Not restored")
-        if stopped:
-            operations.transition(self._document, "cancelling")
-            operations.transition(self._document, "cancelled")
-            self._document["cancelled"] = True
-        login_status._recompute(self._document)
-        if self._document["overall_state"] == "running":  # no workspace to restore
-            self._document["overall_state"] = "ready"
-        state = self._document["overall_state"]
-        if stopped:
-            message = "Startup restoration stopped; restored applications are preserved"
-        else:
-            operations.transition(self._document, "failed" if state == "failed" else "completed")
-            message = "Workspaces restored" if state == "ready" else "Workspace restoration needs attention"
-        self._document["overall_message"] = f"{message}. {hint}" if hint else message
-        _publish(self._document, self._document["overall_message"])
-
-    def fail(self, message: str) -> None:
-        with self._lock:
-            if self._running():
-                _fail(self._document, message)
+    def _publish(self, event: str | None = None) -> None:
+        # The HUD keeps the details of a row as events.
+        for row in self.rows:
+            if row["message"]:
+                login_status._record_stage_event(row, row["state"], row["message"])
+        if self.state != "running" and self._document["operation_state"] == "running":
+            cancelled = startup_control.abort_requested(self.context)
+            for step in ("cancelling", "cancelled") if cancelled else (
+                    "failed" if self.state == "failed" else "completed",):
+                operations.transition(self._document, step)
+            self._document["cancelled"] = cancelled
+        try:
+            atomic_json(login_status.status_path(), {
+                **self._document, "stages": self.rows, "overall_state": self.state,
+                "overall_message": self.message, "updated_at": login_status._now()})
+            if event:
+                login_status._append_log_unlocked(event)
+        except OSError:
+            pass
 
 
 def finalize() -> None:
-    """Close a status that its ended (killed or timed out) service left running."""
+    """Turn a status red that its crashed, killed or timed out service left running."""
     try:
         document = json.loads(login_status.status_path().read_text())
         # ExecStopPost shares ExecStart's INVOCATION_ID; a manual run's live document does not.
         if (document.get("producer") != PRODUCER or document.get("operation_state") != "running"
                 or document.get("invocation_id") != os.environ.get("INVOCATION_ID")):
             return
-        result = os.environ.get("SERVICE_RESULT", "unknown")
-        _fail(document, f"Workspace restoration ended without completion: {result}")
+        message = f"The restore ended without a result: {os.environ.get('SERVICE_RESULT', 'unknown')}"
+        operations.transition(document, "failed")
+        for row in document["stages"]:
+            if row["state"] == "running":
+                row.update(state="failed", message=message)
+        document.update(overall_state="failed", overall_message=message, updated_at=login_status._now())
+        atomic_json(login_status.status_path(), document)
+        login_status._append_log_unlocked(message)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass  # ExecStopPost must never fail.
 

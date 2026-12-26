@@ -171,8 +171,7 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
                   [window for window in windows if window["id"] in native_window_ids])
         if native_window_ids is not None:
             # An updater's window is not the app's; a save keeps the app's previous windows.
-            scoped = [window for window in scoped if not _discord_updater(app, window)
-                      and not (app.id == "steam" and _steam_updater(window))]
+            scoped = [window for window in scoped if not updater(app, window)]
         displayed = [window for window in scoped if window.get("state") != "minimized"]
         placements = []
         for window in displayed:
@@ -373,19 +372,19 @@ def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> b
         return False
 
 
-def _discord_updater(app: App, window: dict[str, Any]) -> bool:
-    # The updater is a real, sometimes long-lived NORMAL window. It is not
-    # evidence that the Discord main window has appeared.
-    return app.id == "discord" and window.get("title") == "Discord Updater"
+def updater(app: App, window: dict[str, Any]) -> bool:
+    """An app that updates itself shows a normal window first, which is not the app's own."""
+    return (app.id == "discord" and window.get("title") == "Discord Updater"
+            or app.id == "steam" and _steam_updater(window))
 
 
 def _saved_window(app: App, target: dict[str, Any], window: dict[str, Any]) -> bool:
     """Whether this is the saved window: by its app, title or notebook, never by its size."""
-    if not matching_windows(app, {"windows": [window]}) or _discord_updater(app, window):
+    if not matching_windows(app, {"windows": [window]}) or updater(app, window):
         return False
     if app.id == "steam":
         title = target.get("steam_title") or ("Steam" if target.get("steam_main") else None)
-        return title in {None, window.get("title")} and not _steam_updater(window)
+        return title in {None, window.get("title")}
     return not app.independent_windows or trilium_notebook(window.get("pid")) == target.get("trilium_dir")
 
 

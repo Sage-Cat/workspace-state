@@ -94,6 +94,7 @@ def workspace_names(*, shell: dict[str, Any] | None = None) -> list[str]:
         return []
 
 
+MOVER_CAPABILITY = "one_way_v1"
 QUIET_LEASE_SECONDS = 60
 QUIET_RENEW_SECONDS = 20
 
@@ -158,15 +159,11 @@ def capture_shell(*, timeout: float | None = None) -> dict[str, Any]:
     return result
 
 
-def close_window(window_id: int, *, workspace: int, name: str, pid: int, epoch: str,
-                 allow_x11: bool = False, allow_transient: bool = False) -> None:
-    result = _winctl(["close", str(window_id), "--workspace", str(workspace),
-                     "--pid", str(pid), "--epoch", epoch, f"--workspace-name={name}",
-                     *(["--allow-x11"] if allow_x11 else []),
-                     *(["--allow-transient"] if allow_transient else [])], refusals=True)
-    if not isinstance(result, dict) or result.get("status") not in {"requested", "absent"}:
-        reason = result.get("reason") if isinstance(result, dict) else None
-        raise CommandError("GNOME refused to close the exact workspace window" + (f" ({reason})" if reason else ""))
+def close_window(window: dict[str, Any], *, workspace: str, epoch: str) -> str | None:
+    """Ask a window and its dialogs once to close; return GNOME's reason if it refuses to ask."""
+    answer = _winctl(["close", str(window["id"]), "--pid", str(window["pid"]), "--epoch", epoch,
+                      f"--workspace-name={workspace}", "--allow-x11", "--allow-transient"])
+    return str(answer.get("message") or answer.get("reason")) if answer["status"] == "refused" else None
 
 
 class PlacementsPending(CommandError):
@@ -494,16 +491,22 @@ def _place_result(selector: dict[str, Any], placement: dict[str, Any],
     return result if isinstance(result, dict) else {"placed": False, "status": "invalid"}
 
 
+def _monitor_identity(placement: dict[str, Any]) -> dict[str, str]:
+    """What the save knows about the monitor of a window; empty when it knows nothing."""
+    identity = placement.get("monitor_intent") or placement.get("monitor_identity") or {}
+    return {key: identity[key] for key in ("connector", "vendor", "product", "serial") if identity.get(key)}
+
+
 def monitor_label(placement: dict[str, Any]) -> str:
     """How the user knows the monitor of a saved window."""
-    identity = placement.get("monitor_intent") or placement.get("monitor_identity") or {}
+    identity = _monitor_identity(placement)
     return str(identity.get("product") or identity.get("connector") or "of the save")
 
 
 def move_target(placement: dict[str, Any], *, key: str | None = None) -> dict[str, Any]:
     """One saved place as the window mover takes it: names instead of numbers, relative to the monitor."""
     target = {"workspace": placement["workspace_name"]}
-    if identity := placement.get("monitor_intent") or placement.get("monitor_identity"):
+    if identity := _monitor_identity(placement):
         target["monitor"] = identity
     geometry, origin = placement.get("geometry"), placement.get("monitor_geometry") or {}
     if geometry:

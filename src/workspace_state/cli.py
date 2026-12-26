@@ -277,6 +277,23 @@ def _report_carried_dashboards(tabs: list[str]) -> None:
               "dashboard now: " + ", ".join(tabs), file=sys.stderr)
 
 
+def capture_terminal_state(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
+    """The tmux sessions, the Alacritty windows that show them and the Agent Deck conversations."""
+    from . import agent_deck
+    if not agent_deck.enabled():
+        return capture(shell=shell, names=names)
+    routes: set[str] = set()
+    unverified: dict[tuple[str, str], str] = {}
+    inventory = agent_deck.inventory(visible_routes=routes, unverified=unverified)
+    snapshot = capture(shell=shell, names=names, deck_routes=routes)
+    snapshot["agent_deck"] = inventory
+    if unverified:
+        snapshot.setdefault("capture_warnings", {})["agent_deck"] = [
+            {"row": row, "reason": unverified[(row["profile"], row["id"])]}
+            for row in inventory["sessions"] if (row["profile"], row["id"]) in unverified]
+    return snapshot
+
+
 def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
                  only: Collection[str] | None = None, context=None,
                  include_native_ids: bool = False, native_window_ids: frozenset[int] | None = None,
@@ -293,25 +310,12 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
     """
     from .checkpoint import CaptureContext
     from .browser_reconciliation import digest
-    from . import agent_deck
     context = context or CaptureContext.begin()
     exact_ids = {"include_native_ids": True} if include_native_ids else {}
     scoped_ids = {"native_window_ids": native_window_ids} if native_window_ids is not None else {}
 
     def capture_terminals():
-        arguments = {"shell": context.shell, "names": list(context.names)}
-        if not agent_deck.enabled():
-            snapshot = capture(**arguments)
-        else:
-            routes: set[str] = set()
-            unverified: dict[tuple[str, str], str] = {}
-            inventory = agent_deck.inventory(visible_routes=routes, unverified=unverified)
-            snapshot = capture(**arguments, deck_routes=routes)
-            snapshot["agent_deck"] = inventory
-            if unverified:
-                snapshot.setdefault("capture_warnings", {})["agent_deck"] = [
-                    {"row": row, "reason": unverified[(row["profile"], row["id"])]}
-                    for row in inventory["sessions"] if (row["profile"], row["id"]) in unverified]
+        snapshot = capture_terminal_state(context.shell, list(context.names))
         if include_native_ids:
             for terminal in snapshot["terminals"]:
                 terminal["_native_id"] = (terminal.get("placement") or {}).get("id")

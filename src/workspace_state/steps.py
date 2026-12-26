@@ -5,9 +5,11 @@ one sentence for the user, and the procedure goes on. Only Critical stops it.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import AbstractContextManager
+from contextvars import copy_context
 from dataclasses import dataclass
+import queue
 import threading
 import time
 from typing import Any, TypeVar
@@ -39,7 +41,7 @@ class Critical(CommandError):
 
 
 class Stopped(CommandError):
-    """The session is ending or the time limit has passed: no new step begins."""
+    """The session is ending or the user stopped the restore: no new step begins."""
 
 
 class Desktop:
@@ -138,6 +140,35 @@ class Desktop:
         if window_id is None:
             raise NotDone(f"{label} did not open")
         return window_id
+
+
+def side_by_side(jobs: dict[Any, Callable[[], T]], check: Callable[[], None],
+                 seconds: float = float("inf")) -> Iterator[tuple[Any, T | None, Exception | None]]:
+    """Run jobs at the same time and yield each as it ends, for at most `seconds`.
+
+    `check` may raise to leave at once. A job that never ends holds nobody up,
+    because its thread does not outlive the program.
+    """
+    ended: queue.SimpleQueue = queue.SimpleQueue()
+
+    def run(key: Any, job: Callable[[], T]) -> None:
+        try:
+            ended.put((key, job(), None))
+        except Exception as error:
+            ended.put((key, None, error))
+
+    for key, job in jobs.items():
+        threading.Thread(target=copy_context().run, args=(run, key, job), daemon=True).start()
+    deadline = time.monotonic() + seconds
+    left = len(jobs)
+    while left and time.monotonic() < deadline:
+        check()
+        try:
+            answer = ended.get(timeout=POLL_SECONDS)
+        except queue.Empty:
+            continue
+        left -= 1
+        yield answer
 
 
 def move(window_id: int, placement: dict[str, Any], label: str, *, key: str | None = None) -> str | None:
