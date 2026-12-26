@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, private-bus headless GNOME placement integration and fault injection.
+"""Opt-in, private-bus headless GNOME placement integration.
 
 No host extension activation, real app profiles, Codex resume, or VM operations.
 The test-only control method is injected into a temporary extension copy.
@@ -18,6 +18,16 @@ import tempfile
 import time
 
 UUID = 'gnome-winctl-v3@sagecat.local'
+APP_ID = 'org.sagecat.WorkspaceIntegration'
+TITLE = 'Workspace integration fixture'
+STATES = ('normal', 'maximized', 'fullscreen', 'minimized')
+# One saved window per line: workspace, monitor, state.
+SAVED = (
+    (0, 0, 'normal'), (0, 1, 'maximized'), (0, 2, 'fullscreen'),
+    (1, 2, 'normal'), (1, 1, 'fullscreen'), (1, 0, 'minimized'),
+    (2, 0, 'maximized'), (2, 2, 'minimized'),
+)
+GEOMETRY = {'x': 40, 'y': 60, 'width': 480, 'height': 320}
 TEST_METHOD = '''
     TestControl(requestJson) {
         const request = JSON.parse(requestJson);
@@ -32,13 +42,39 @@ TEST_METHOD = '''
                 global.workspace_manager.append_new_workspace(false, global.get_current_time());
         } else if (request.action === 'activate')
             global.workspace_manager.get_workspace_by_index(request.workspace).activate(global.get_current_time());
-        else if (request.action === 'fail-next') {
-            const original = this._applyResolvedPlacement;
-            this._applyResolvedPlacement = (window, target) => {
-                this._applyResolvedPlacement = original;
-                throw new Error('injected isolated compositor failure');
-            };
-        } else throw new Error('unsupported test control');
+        else if (request.action === 'focus')
+            return JSON.stringify({
+                title: global.display.focus_window?.get_title() ?? null,
+                mode: new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'}).get_string('focus-new-windows'),
+            });
+        else if (request.action === 'unminimize')
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id).unminimize();
+        else if (request.action === 'move-to-monitor')
+            // As a shortcut of the user does.
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id)
+                .move_to_monitor(request.monitor);
+        else if (request.action === 'move-frame')
+            // As an application does: GNOME does not take it as the user's choice.
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id)
+                .move_frame(false, request.x, request.y);
+        else if (request.action === 'place-next') {
+            this._early = null;
+            const created = global.display.connect('window-created', (_display, window) => {
+                global.display.disconnect(created);
+                GLib.idle_add(GLib.PRIORITY_HIGH, () => {
+                    if (!window.get_compositor_private())
+                        return GLib.SOURCE_CONTINUE;
+                    const width = window.get_frame_rect().width;
+                    const answer = JSON.parse(this.PlaceWindow(
+                        JSON.stringify({id: window.get_stable_sequence()}), JSON.stringify(request.target)));
+                    this._early = {answer, width, id: window.get_stable_sequence(),
+                        workspace: window.get_workspace().index()};
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+        } else if (request.action === 'placed-next')
+            return JSON.stringify(this._early);
+        else throw new Error('unsupported test control');
         return JSON.stringify({ok: true});
     }
 '''
@@ -52,6 +88,212 @@ def stop(process):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=3)
+
+
+def placement(root: Path, output: Path, call, until, processes, results) -> None:
+    """Restore saved windows through the mover and check where each one lands."""
+    def state():
+        return call('GetState')
+
+    def control(action, **arguments):
+        return call('TestControl', json.dumps({'action': action, **arguments}))
+
+    def launch(log, **environment):
+        process = subprocess.Popen([sys.executable, str(Path(__file__).with_name('window_fixture.py'))],
+                                   stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, **environment))
+        processes.append(process)
+
+    def window(title):
+        return next((item for item in state()['windows'] if item['title'] == title), None)
+
+    def place(identifier, target):
+        return call('PlaceWindow', json.dumps({'id': identifier}), json.dumps(target))
+
+    def moves(identifier, kind='placed'):
+        text = (output / 'gnome-shell.log').read_text()
+        return sum(f'gnome-winctl: {kind} stable={identifier} ' in line for line in text.splitlines())
+
+    monitors = sorted(state()['monitors'], key=lambda item: item['index'])
+    names = [item['name'] for item in state()['workspaces']]
+    identities = [{key: item[key] for key in ('connector', 'vendor', 'product', 'serial')} for item in monitors]
+    primary = next(item['index'] for item in monitors if item['primary'])
+
+    def target(workspace, monitor, saved_state, **extra):
+        return {'workspace': names[workspace], 'monitor': identities[monitor], 'geometry': GEOMETRY,
+                'state': saved_state, **extra}
+
+    def mismatch(identifier, workspace, monitor, saved_state):
+        item = next(value for value in state()['windows'] if value['id'] == identifier)
+        expected = {'workspace': workspace, 'monitor': monitor, 'state': saved_state}
+        observed = {key: item[key] for key in expected}
+        area = item['monitor_work_area']
+        screen = {key: monitors[monitor][key] for key in ('x', 'y', 'width', 'height')}
+        if saved_state in ('normal', 'maximized', 'fullscreen'):
+            frame = item['geometry']
+            wanted = (area if saved_state == 'maximized' else screen if saved_state == 'fullscreen' else
+                      dict(GEOMETRY, x=monitors[monitor]['x'] + GEOMETRY['x'],
+                           y=monitors[monitor]['y'] + GEOMETRY['y']))
+            if any(abs(frame[key] - wanted[key]) > 3 for key in wanted):
+                expected['geometry'], observed['geometry'] = wanted, frame
+        return None if observed == expected else {'window': item['title'], 'expected': expected, 'observed': observed}
+
+    def lands(identifier, workspace, monitor, saved_state):
+        control('activate', workspace=workspace)
+        if saved_state == 'minimized':
+            until(lambda: not mismatch(identifier, workspace, monitor, saved_state))
+            control('unminimize', id=identifier)
+            saved_state = 'normal'
+        try:
+            until(lambda: not mismatch(identifier, workspace, monitor, saved_state), timeout=10)
+        except RuntimeError:
+            raise AssertionError(mismatch(identifier, workspace, monitor, saved_state)) from None
+
+    def passed(case):
+        results.append({'case': case, 'passed': True})
+
+    focus_file = root / 'state/gnome-winctl/focus-new-windows'
+    with (output / 'application.log').open('w') as log:
+        launch(log, WSCTL_FIXTURE_EXTERNAL='1')
+        own = until(lambda: window('External integration fixture'))
+        before = until(lambda: value if (value := control('focus'))['title'] == own['title'] else None)
+
+        keys = [f'saved/window-{number}' for number in range(1, len(SAVED) + 1)]
+        call('QuietRestore', 'restore', '200', json.dumps({'app_ids': [APP_ID], 'windows': [
+            {'key': key, 'app_ids': [APP_ID], 'workspace': names[saved[0]]} for key, saved in zip(keys, SAVED)]}))
+        # One window more than announced stands for one the user opens meanwhile.
+        launch(log, WSCTL_FIXTURE_WINDOWS=str(len(SAVED) + 1))
+        titles = [f'{TITLE} {number}' for number in range(1, len(SAVED) + 2)]
+        listed = until(lambda: found if all(found := [window(title) for title in titles]) else None)
+        *titles, extra = titles
+        *listed, mine = listed
+        # Several workspaces are expected, so every window waits on a hidden one.
+        assert {item['workspace_name'] for item in [*listed, mine]} == {names[1]}, listed
+        assert state()['active_workspace'] == 0 and control('focus')['title'] == own['title']
+        passed('restored-windows-held-on-a-hidden-workspace')
+
+        identifiers = [item['id'] for item in listed]
+        for identifier, key, saved in zip(identifiers, keys, SAVED):
+            answer = place(identifier, target(*saved, key=key))
+            assert answer['status'] in ('applied', 'deferred'), answer
+        time.sleep(2)
+        assert window(extra)['workspace_name'] == names[0] and not moves(mine['id']), window(extra)
+        passed('window-opened-during-the-restore-goes-home')
+        assert state()['active_workspace'] == 0, 'placement changed the active workspace'
+        after = control('focus')
+        assert after == before, (before, after)
+        assert not focus_file.exists()
+        passed('no-restored-window-took-the-focus')
+        call('QuietRestore', 'restore', '0', '{}')
+
+        for identifier, saved in zip(identifiers, SAVED):
+            if saved[0] != 0 and saved[2] != 'minimized':
+                assert window(titles[identifiers.index(identifier)])['target']['workspace'] == names[saved[0]]
+        for workspace in range(len(names)):
+            for identifier, saved in zip(identifiers, SAVED):
+                if saved[0] == workspace:
+                    lands(identifier, *saved)
+            time.sleep(1.2)  # A target leaves the list after one visible second.
+        assert not [item for item in state()['windows'] if 'target' in item], 'a shown window kept its target'
+        assert [moves(identifier) for identifier in identifiers] == [1] * len(SAVED)
+        passed('every-window-lands-with-one-move')
+
+        # Disable and enable the third monitor as a disconnect and a reconnect.
+        restored = [(identifier, saved[0], saved[1], 'normal' if saved[2] == 'minimized' else saved[2])
+                    for identifier, saved in zip(identifiers, SAVED)]
+        displaced = [item for item in restored if item[2] == 2]
+
+        def display_config(method, parameters=None):
+            from gi.repository import Gio
+            return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+                'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig', 'org.gnome.Mutter.DisplayConfig',
+                method, parameters, None, Gio.DBusCallFlags.NONE, 5000, None)
+
+        _, physical, full, _ = display_config('GetCurrentState').unpack()
+        # Each monitor keeps its current (or only) mode.
+        modes = {spec[0]: next((mode[0] for mode in choices if mode[-1].get('is-current')), choices[0][0])
+                 for spec, choices, _ in physical}
+
+        def apply(logical):
+            from gi.repository import GLib
+            entries = [(x, y, scale, transform, is_primary, [(members[0][0], modes[members[0][0]], {})])
+                       for x, y, scale, transform, is_primary, members, _ in logical]
+            serial = display_config('GetCurrentState').unpack()[0]
+            display_config('ApplyMonitorsConfig',
+                           GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, entries, {})))
+
+        third = identities[2]['connector']
+        reduced = [item for item in full if item[5][0][0] != third]
+        control('activate', workspace=0)
+        apply(reduced)
+        until(lambda: len(state()['monitors']) == 2)
+        time.sleep(2)
+        mover = displaced[0]
+        answer = place(mover[0], target(*mover[1:]))
+        assert answer['status'] == 'displaced', answer
+        counts = [(moves(item[0]), moves(item[0], 'moved back')) for item in restored]
+        apply(full)
+        until(lambda: len(state()['monitors']) == 3)
+        time.sleep(3)
+        monitors = sorted(state()['monitors'], key=lambda item: item['index'])
+        for item in displaced:
+            lands(*item)
+        changes = {item[0]: (moves(item[0]) - placed, moves(item[0], 'moved back') - back)
+                   for item, (placed, back) in zip(restored, counts)}
+        assert changes.pop(mover[0]) == (1, 0), changes  # Its whole target, issued by the pass.
+        # GNOME itself returns some windows to a monitor that comes back; the
+        # pass moves each of the others once.
+        returned = {item[0] for item in displaced} - {mover[0]}
+        assert all(change == (0, 0) or identifier in returned and change == (0, 1)
+                   for identifier, change in changes.items()), changes
+        passed('reconnect-moves-each-displaced-window-once')
+
+        # Move a window the way an application does, so GNOME still prefers the
+        # first monitor: only the mover's pass can bring it back to the third.
+        def reconnect():
+            apply(reduced)
+            until(lambda: len(state()['monitors']) == 2)
+            time.sleep(2)
+            apply(full)
+            until(lambda: len(state()['monitors']) == 3)
+            time.sleep(3)
+
+        first = identifiers[0]
+        third_screen = monitors[2]
+        control('move-frame', id=first, x=third_screen['x'] + 20, y=third_screen['y'] + 60)
+        until(lambda: next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 2)
+        time.sleep(1)
+        back = moves(first, 'moved back')
+        reconnect()
+        until(lambda: next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 2, timeout=5)
+        assert moves(first, 'moved back') == back + 1
+        passed('reconnect-pass-returns-a-window')
+
+        control('move-to-monitor', id=first, monitor=1)
+        time.sleep(1)
+        placed, back = moves(first), moves(first, 'moved back')
+        reconnect()
+        assert next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 1
+        assert (moves(first), moves(first, 'moved back')) == (placed, back)
+        passed('your-move-stays-after-a-reconnect')
+
+        # Place a window as soon as it exists, before its first size.
+        control('activate', workspace=0)
+        focused = control('focus')
+        control('place-next', target=target(1, 1, 'normal'))
+        launch(log, WSCTL_FIXTURE_WINDOWS='1', WSCTL_FIXTURE_TITLE='Early fixture')
+        early = until(lambda: control('placed-next'))
+        assert early['width'] == 0 and early['answer']['status'] == 'deferred' and early['workspace'] == 1, early
+        time.sleep(1.5)
+        assert control('focus') == focused and state()['active_workspace'] == 0
+        lands(early['id'], 1, 1, 'normal')
+        assert moves(early['id']) == 1
+        passed('placed-before-the-first-size')
+
+        answer = place(identifiers[0], {**target(0, 0, 'normal'), 'monitor': {**identities[2], 'connector': 'Gone-1',
+                                                                             'serial': 'gone'}})
+        assert answer['status'] == 'displaced', answer
+        lands(identifiers[0], 0, primary, 'normal')
+        passed('missing-monitor-opens-on-the-primary-one')
 
 
 def inside(root: Path, output: Path, companions: bool = False,
@@ -75,7 +317,7 @@ def inside(root: Path, output: Path, companions: bool = False,
             raise RuntimeError(result.stderr.strip())
         import ast
         value = ast.literal_eval(result.stdout.replace('(true,)', '(True,)').replace('(false,)', '(False,)'))[0]
-        return json.loads(value) if method not in {'ExpectWindow', 'CancelExpectation'} else value
+        return json.loads(value)
 
     def until(function, *, timeout=20):
         deadline = time.monotonic() + timeout
@@ -92,24 +334,6 @@ def inside(root: Path, output: Path, companions: bool = False,
 
     def state():
         return call('GetState')
-
-    def status(token):
-        return call('ExpectationStatus', token)
-
-    def terminal(token, expected):
-        value = status(token)
-        if value['status'] == expected:
-            return value
-        if value['status'] in {'failed', 'cancelled', 'expired', 'unknown', 'verified'}:
-            raise ValueError(f'expected {expected}: {value}')
-        return None
-
-    def place(identifier, workspace, monitor=0):
-        return call('PlaceWindow', json.dumps({'id': identifier}), json.dumps({
-            'workspace': workspace, 'monitor': monitor,
-            'geometry': {'x': 40, 'y': 60, 'width': 480, 'height': 320},
-            'coordinate_space': 'monitor', 'state': 'normal', 'clamp': True,
-        }))
 
     try:
         with (output / 'gnome-shell.log').open('w') as log:
@@ -151,70 +375,11 @@ def inside(root: Path, output: Path, companions: bool = False,
                 (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
                 return 0
 
-            with (output / 'application.log').open('w') as app_log:
-                app = subprocess.Popen([sys.executable, str(Path(__file__).with_name('window_fixture.py'))], stdout=app_log, stderr=subprocess.STDOUT)
-                processes.append(app)
-                window = until(lambda: next((item for item in state()['windows'] if item['title'] == 'Workspace integration fixture'), None))
-                identifier = window['id']
-                result = place(identifier, 0, 1)
-                verified = until(lambda: terminal(result['token'], 'verified'))
-                assert verified['window']['monitor'] == 1
-                results.append({'case': 'native-window-verified-placement', 'passed': True})
-
-                # Resize on the active workspace before handing the window to
-                # an inactive one. State/monitor flags alone can precede the
-                # client's smaller frame acknowledgement.
-                for monitor in (0, 2):
-                    result = call('PlaceWindow', json.dumps({'id': identifier}), json.dumps({
-                        'workspace': 0, 'monitor': monitor, 'state': 'maximized',
-                    }))
-                    verified = until(lambda: terminal(result['token'], 'verified'))
-                    frame = verified['window']['geometry']
-                    area = verified['window']['monitor_work_area']
-                    assert all(abs(frame[key] - area[key]) <= 3 for key in ('x', 'y', 'width', 'height')), verified
-                result = call('PlaceWindow', json.dumps({'id': identifier}), json.dumps({
-                    'workspace': 1, 'monitor': 2, 'state': 'maximized',
-                }))
-                assert result['deferred'] is False, result
-                verified = until(lambda: terminal(result['token'], 'verified'))
-                assert state()['active_workspace'] == 0, 'settled handoff stole workspace activation'
-                assert verified['window']['workspace'] == 1
-                results.append({'case': 'maximized-resize-before-inactive-handoff', 'passed': True})
-
-                result = place(identifier, 0, 1)
-                until(lambda: terminal(result['token'], 'verified'))
-
-                result = place(identifier, 1, 2)
-                assert result['status'] == 'deferred' and result['placed'] is False, result
-                assert state()['active_workspace'] == 0, 'placement stole workspace activation'
-                call('TestControl', json.dumps({'action': 'activate', 'workspace': 1}))
-                verified = until(lambda: terminal(result['token'], 'verified'))
-                assert verified['window']['monitor'] == 2
-                results.append({'case': 'deferred-placement-owned-through-activation', 'passed': True})
-
-                result = place(identifier, 2)
-                assert result['status'] == 'deferred', result
-                call('TestControl', json.dumps({'action': 'fail-next'}))
-                call('TestControl', json.dumps({'action': 'activate', 'workspace': 2}))
-                failed = until(lambda: terminal(result['token'], 'failed'))
-                assert 'injected' in failed['message'], failed
-                results.append({'case': 'replay-failure-reaches-original-token', 'passed': True})
-
-                result = place(identifier, 0)
-                assert result['status'] == 'deferred', result
-                before_cancel = next(item for item in state()['windows'] if item['id'] == identifier)
-                assert call('CancelExpectation', result['token']) is True
-                call('TestControl', json.dumps({'action': 'activate', 'workspace': 0}))
-                time.sleep(.5)
-                assert status(result['token'])['status'] == 'cancelled'
-                after_cancel = next(item for item in state()['windows'] if item['id'] == identifier)
-                assert after_cancel['monitor'] == before_cancel['monitor'], (before_cancel, after_cancel)
-                assert after_cancel['geometry'] == before_cancel['geometry'], (before_cancel, after_cancel)
-                results.append({'case': 'cancelled-placement-does-not-replay', 'passed': True})
-                if companions:
-                    from companion_smoke import run
-                    results.extend(run(root, output))
-                (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
+            placement(root, output, call, until, processes, results)
+            if companions:
+                from companion_smoke import run
+                results.extend(run(root, output))
+            (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
     except Exception as error:
         results.append({'case': 'integration-error', 'passed': False, 'error': f'{type(error).__name__}: {error}'})
         return_code = 1

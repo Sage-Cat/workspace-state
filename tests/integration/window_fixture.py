@@ -13,14 +13,20 @@ if os.environ.get('WAYLAND_DISPLAY') != 'wsctl-integration' or not str(Path(os.e
 external = os.environ.get('WSCTL_FIXTURE_EXTERNAL') == '1'
 app_id = 'org.sagecat.ExternalIntegration' if external else 'org.sagecat.WorkspaceIntegration'
 title = 'External integration fixture' if external else 'Workspace integration fixture'
+title = os.environ.get('WSCTL_FIXTURE_TITLE', title)
 application = Gtk.Application(application_id=app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
+count = int(os.environ.get('WSCTL_FIXTURE_WINDOWS', '0'))
+
+
 def activate(app):
-    window = Gtk.ApplicationWindow(application=app, title=title)
-    window.set_default_size(400, 300)
-    window.add(Gtk.Label(label='Private headless workspace integration fixture'))
-    window.show_all()
+    # Several windows are told apart by a number; a single one keeps the plain title.
+    for name in [f'{title} {number}' for number in range(1, count + 1)] or [title]:
+        window = Gtk.ApplicationWindow(application=app, title=name)
+        window.set_default_size(400, 300)
+        window.add(Gtk.Label(label='Private headless workspace integration fixture'))
+        window.show_all()
 
 
 application.connect('activate', activate)
