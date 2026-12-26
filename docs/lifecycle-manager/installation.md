@@ -7,9 +7,9 @@ graphical session are separate operations.
 
 ## Ownership agreement
 
-A workspace ID permanently identifies an explicitly named static GNOME workspace. In optional compact mode, its physical slot exists when active or in the background and can be removed after verified parking.
+A workspace ID permanently identifies an explicitly named static GNOME workspace. In optional compact mode, its physical slot exists when active or in the background and can be removed after parking.
 Activity Workspaces provides navigation in managed mode and GNOME WinCtl provides native
-observations and placement. Managed mode preserves the grouped selector while
+window lists, placement and closing. Managed mode preserves the grouped selector while
 letting the lifecycle controller own the visible slot order and count. The lifecycle controller chooses which workspace
 recipes may restore. In lifecycle mode it must be the only restoration
 coordinator.
@@ -21,9 +21,9 @@ route.
 | --- | --- |
 | Another Window Session Manager (AWSM) | Disable automatic previous-session restore, its generated XDG autostart and its Shell extension. Preserve saved data. |
 | Previous wsctl | Disable the old GNOME restore, checkpoint timer, login finalizer, tmux shutdown and any separately configured shutdown-save service. Preserve legacy snapshots and archives. |
-| Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. Scoped cold launches use the companion and a no-startup-window launch. |
-| VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` for a verified scoped cold launch. Preserve native Hot Exit data. Save unsaved work before parking. |
-| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter checkpoints verified Agent Deck profile/group scope. Parking attempts native closure; verified exclusive scopes can escalate if necessary. Uncapturable windows retain the previous recovery recipe. A Kitty window that runs only idle shells, such as one reopened from a logout snapshot, is an ordinary terminal: it is never saved, restored or closed and blocks no dashboard. |
+| Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. A closed profile is started once with one marker window. |
+| VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` to park a workspace with an editor. Preserve native Hot Exit data. Save unsaved work before parking. |
+| Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter saves the Agent Deck profile and group. A window that cannot be saved keeps its previous content. A Kitty window that runs only idle shells, such as one reopened from a logout snapshot, is not saved. |
 | tmux | Disable automatic Resurrect/Continuum restore and save hooks that own the same structure. Preserve their snapshots and existing server/panes. One provider owns structural restoration, with arbitrary command replay disabled. |
 | Agent Deck | Retain the registry and conversation identities. Existing native conversations can be resumed manually by exact identity, without startup replay or a new agent turn. |
 | Other launchers | Disable any application or desktop autostart that would recreate parked windows. Services and applications outside lifecycle ownership remain independent. |
@@ -34,8 +34,9 @@ cannot recreate a parked window. For the editor, use the product's normal
 settings and companion. Credentials, native application backups and profile
 data stay in their original locations.
 
-The controller checks specifically known competing wsctl and Kitty units and
-AWSM routes before making lifecycle changes. At login it waits up to 20 seconds
+The controller checks specifically known competing wsctl and Kitty units, AWSM
+routes, a Chrome launcher with `--restore-last-session` and automatic tmux
+Continuum restore before making lifecycle changes. At login it waits up to 20 seconds
 for a check that the Shell cannot answer yet, such as its extension list; a
 competing owner still refuses at once. This check cannot discover every
 third-party autostart, custom launcher or forced application policy. Inspect
@@ -155,13 +156,8 @@ Use unique stable configured IDs and the exact existing name of every managed
 slot. A profile must specify a desired state for every configured ID.
 A GNOME index is a runtime observation. The default configuration manages no
 arbitrary commands and has no approved generic stateless close operations.
-`close_safe_apps` selects the normal provider-specific checkpoint and close path.
-Explicit parking can close exact windows even with incomplete recovery evidence.
-A verified dedicated application scope is eligible for SIGKILL when normal
-closure fails; unsaved changes may be lost.
-Runtime-owned applications need explicit arguments and a known
-ownership contract. Shared apps remain shared even when their windows are on
-one workspace.
+A background service needs explicit arguments in `[applications]`. Parking a
+workspace closes all its windows, also shared apps' windows on it.
 
 With the candidate installed and the mode still disabled:
 
@@ -174,7 +170,7 @@ respects parked archives over stale global recipes, and flags ambiguous,
 incomplete and orphaned items. Review the plan before applying. A valid older
 archive may describe a partially closed workspace rather than the current live
 desktop. Retain its missing items. A corrupt pending reference or an ambiguous
-shared resource must result in explicit attention or quarantine.
+shared resource is reported for review.
 
 Only after reviewing the same immutable input and obtaining authorization:
 
@@ -187,27 +183,10 @@ The new state is under `$XDG_DATA_HOME/workspace-state/lifecycle/` (normally
 private migration manifest are separate from the legacy sources. An interrupted
 import or ambiguous migration needs resolution before enabling automatic
 restoration. Review every imported workspace, its desired state, recipe and
-outstanding items. A missing or unverified recipe must not start applications
-by default.
+outstanding items.
 
-For independently initialized live checkpoints, refresh the captured state
-before the owner handoff while lifecycle mode is still disabled.
-
-```sh
-wsctl lifecycle checkpoint --prepare
-```
-
-Review every workspace outcome. The preparation uses the ordinary complete
-capture and preserves earlier recipes if any saved window is missing. After
-verifying an intentional close, restrict acceptance to that workspace.
-
-```sh
-wsctl lifecycle checkpoint --prepare --workspace writing --accept-closed
-```
-
-The accepted preparation pins the previous verified checkpoint for recovery.
-It can run only on existing initialized records in disabled mode and uses the
-normal capture locks. It neither initiates restoration nor changes ownership.
+Without imported state the first login opens empty workspaces, and the saves
+start from the windows you put there.
 
 ## Authorized next-login activation
 
@@ -220,9 +199,7 @@ procedure is for a later authorized change.
    accepted and competing routes are disabled. Verify that the native visible slot
    order agrees with the configuration for compact mode. If Activity Workspaces
    is present, verify its running managed mode. Independent external windows
-   can be recorded with `external_app_ids`; parking waits until they are moved
-   or closed independently, or until an explicitly configured owner shutdown
-   helper confirms their resource stopped and the exact viewer is gone.
+   can be listed in `external_app_ids`, so that saves leave them out.
 2. Disable only observed old restore owners and their automatic enablement
    links, including `wsctl-gnome-session.service`,
    `wsctl-checkpoint.timer`, `wsctl-login-finalize.service`,
@@ -270,14 +247,14 @@ procedure is for a later authorized change.
    starts.
 5. At the next graphical login, inspect the ownership check and actual startup
    with `wsctl lifecycle list`, `wsctl lifecycle doctor`, user unit state and
-   the journal. Confirm active, background, parked and partial workspace states.
+   the journal. Confirm active, background and parked workspace states and read the notes.
    Compare the actual native application inventory and monitor placement to
    the saved intent. An enabled unit or installed release alone cannot
    establish restoration.
 
 | Unit | Role |
 | --- | --- |
-| `wsctl-lifecycle-restore.service` | One reconciliation after the graphical Wayland session has started. Only this unit has an enablement target. |
+| `wsctl-lifecycle-restore.service` | One login restore after the graphical Wayland session has started. Only this unit has an enablement target. |
 | `wsctl-lifecycle-checkpoint.timer` | First checkpoint after two minutes, then every five minutes after the preceding run completes. |
 | `wsctl-lifecycle-checkpoint.service` | Bounded `wsctl lifecycle checkpoint --auto`, private file modes and reduced CPU priority. |
 | `wsctl-lifecycle-shutdown.service` | GNOME/logind client registers before startup reconciliation and signals readiness, one bounded `wsctl lifecycle checkpoint --auto --final` at session end. |
@@ -292,29 +269,26 @@ It registers for GNOME end-session and logind shutdown signals and delegates
 the final save to the existing bounded process-group handling. Its budget is
 at most 20 seconds, adjusted to logind's delay window. A timeout terminates
 the checkpoint's worker group and releases the delay inhibitor. GNOME receives
-an affirmative end-session response. A workspace transition or login restore
-still running at that moment stops at its next effect, and the final save
-waits up to 12 seconds of its budget for it. The periodic checkpoint provides
-the baseline when final save is skipped, incomplete or timed out. The shutdown
-client does not park a workspace, close apps or start login restoration.
+an affirmative end-session response. The final save does not wait for a running
+restore or switch; a restore stops when the session ends. The periodic
+checkpoint provides the baseline when the final save is skipped or timed out.
+The shutdown client does not park a workspace, close apps or start login
+restoration.
 
 After login, explicit operations such as `wsctl lifecycle set study parked`,
 `wsctl lifecycle set study active` and `wsctl lifecycle profile writing` apply
-the recorded transitions. Actual resource observations and phase evidence
-determine completion. Shared runtime processes, unsupported applications,
-unresolved native state and missing displays can leave a partial result.
-Preserve recipes and resolve these conditions before declaring completion.
+the chosen states. A window that did not open or close is a note; resolve it and
+apply again if you want it.
 
 ## Rollback
 
 Rollback is a planned owner change. Before scheduling it, save current work
-and make a verified private copy of the lifecycle data, including pending
-recipes and migration/transition receipts. The legacy checkpoint and new
+and make a verified private copy of the lifecycle data, including its history
+and migration manifest. The legacy checkpoint and new
 lifecycle checkpoints are independent. The new manager does not write
 updates back to the old global snapshot. A rollback must account for work
 changed since migration, including parked workspaces with no running windows.
-Older lifecycle releases may not recognize pinned recovery checkpoints when
-pruning history. Keep the complete private backup when downgrading.
+Older lifecycle releases may prune history differently. Keep the complete private backup when downgrading.
 
 Identify the previous configuration and verified release revision. At an
 authorized offline graphical-session boundary, disable the new restore
@@ -352,15 +326,14 @@ and fixture versions of the native companions. Record the following evidence.
   its data are intact.
 - Migration dry run and authorized apply with identical input digests,
   independent valid checkpoint recipes, preserved legacy source bytes and
-  explicit quarantine/partial results for ambiguous or corrupt items.
+  explicit warnings for ambiguous or corrupt items.
 - Genuine VM reboot or power-off with a different boot ID, real cold GNOME
   login and independently verified application content and placement. A
   profile with parked workspaces keeps their slots and archives available,
   without another owner replaying their windows.
-- Intent before external effects, interrupted close/restore, per-item receipt
-  recovery, independently preserved recipes and no duplicate confirmed
-  window across retries. Verify actual owned-unit invocation identities,
-  shared-process safety and resource measurements.
+- Chosen states recorded before any effect, an interrupted switch finished at
+  the next login, each workspace's saves preserved and no duplicate window after
+  a repeated apply. Verify that no protected or shared process is ended.
 - One bounded final checkpoint, actual shutdown completion, recovery of the
   last verified checkpoint following timeout or incomplete save, and no
   user-manager stop timeout caused by the lifecycle client.

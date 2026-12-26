@@ -12,7 +12,12 @@ The new runtime adapter was also exercised against a unique real user service ru
 
 The extended native GNOME fixture also verified the lifecycle's permanent slot list through Parked, explicit repark, checkpoint and fresh login-worker invocation, restored Calculator window/monitor/state with the same unrelated window and tmux pane process, and verified Background→Active without duplicate launch. The fixture uses an isolated mock systemd launch bridge; actual resource control evidence comes from the separate disposable service above.
 
-## Integrated validation and current limits
+## Dated validation records
+
+The records below come from releases before the one-pass redesign. They are
+history: claims, rechecks, retries, manual-exit requirements and partial states
+described in them are not current behaviour. The [specification](SPEC.md) gives
+the current rules.
 
 - The private headless GNOME switch suite passed 12 cases, including two
   intentional process interruptions immediately after close and restore,
@@ -70,57 +75,12 @@ Additional final candidate validation:
   lifecycle and legacy checkpoint trees. The fixture left legacy restore owners
   disabled for the rollback oracle, then powered off the disposable guest.
 
-Shared Chrome/browser, editor and terminal server processes remain running when
-needed by other workspaces. A closed window does not prove GPU or memory
-release for a shared app. Web form and authentication state are application-owned;
-URL/tab recipes cannot verify arbitrary site-local drafts. Browser and editor
-profile startup policy must be verified before opting into lifecycle. Kitty
-requires manual dashboard closure. Uncertain same-boot provider launches are
-fenced until exact observation or a new login resolves them; a missing monitor
-requires reconnection or explicitly verified placement. If a checkpoint only
-contains a connector-level monitor intent, future connector changes require
-explicit verification rather than guessing physical identity. A new external
-restoration owner or a same-user systemd mutation racing an operation cannot be
-atomically excluded by the compositor or manager APIs. The controller checks
-known owners, exact invocation IDs, cgroup membership, and immediate before/after
-evidence and leaves uncertain effects partial. GPU/VRAM and I/O throughput
-attribution, arbitrary browser site contents, real agent conversations and
-full-workload latency remain unverified.
-
-During scoped Chrome restoration, the controller first tries a background-only
-profile launch. If no companion connects and a complete native inventory and
-process scan show that Chrome is absent, it may open one unique neutral blank
-window to start the selected profile. The launch receipt, Chrome window and tab
-IDs, GNOME window and process IDs, and compositor epoch bind the temporary
-window. Only after a distinct saved window's content and placement are verified
-does the companion remove the unchanged blank tab. The controller verifies its
-native disappearance before the workspace's final inventory comparison.
-
-A pre-launch refusal can be retried after correcting the companion connection.
-An ambiguous launch, lost connection, changed blank or unconfirmed cleanup after
-the visible launch leaves the operation failed. Inspect Chrome manually, close
-only unwanted temporary blank windows and complete or verify the saved window
-before reconciliation. If no exact saved-window claim or live match exists, a
-new boot may be necessary to resolve the interrupted attempt; it is unsafe to
-blindly retry a window creation in that session. The companion checks current
-tab identity and content immediately before removal, but Chrome's APIs have no
-atomic compare-and-close operation. Tests cover preconditions, changed identity,
-interrupted restoration, replacement verification and the final strict native
-inventory. Real cold Chrome startup with this fallback is still unverified.
-
-Scoped lifecycle restoration can finish when an assembled Chrome tab reaches
-the root of the same HTTP(S) origin after the saved non-root URL was requested.
-The companion records the exact ordered native tab IDs in the claimed window
-before its ready marker. The controller rechecks that claim and the tab,
-group, active-tab, and placement evidence before accepting the restored window.
-The original checkpoint is pinned before completing activation, even if a
-later successful capture records the site's currently displayed root. The
-workspace reports an advisory. A redirect that has already happened before
-the native session's archived tabs can be verified, missing claim evidence,
-changed tab identities, another path or origin, or a root with query or
-fragment remains an explicit failure. Ordinary window matching and legacy
-workspace restore retain their existing exact content checks.
-
+Shared browser, editor and terminal server processes keep running when other
+workspaces need them. A closed window does not prove GPU or memory release for
+a shared app. Web form and authentication state are application-owned; URL and
+tab recipes cannot verify site-local drafts. GPU/VRAM and I/O throughput
+attribution, browser site contents, real agent conversations and full-workload
+latency remain unverified.
 
 Profile-switch regression coverage includes all nine ordered pairs of
 individual states and all 25 ordered pairs of five compact profiles. The
@@ -128,13 +88,6 @@ controller tests verify logical states, slot order, retained native identities
 and exact provider call counts with simulated compositor and application
 effects. Separate native GNOME tests exercise actual application and
 placement providers.
-
-A transitional Wayland window can temporarily report a zero-sized frame.
-Desktop-app restoration waits for valid geometry before claiming or placing
-the window. A temporary second candidate interrupts placement verification;
-persistent ambiguity leaves the restore incomplete. When a combined capture
-fails, affected workspaces get a bounded scoped retry and the accepted
-inventories are revalidated before their checkpoints are returned.
 
 In an isolated signed-out Viber 29.7.0.15 fixture, both compositor close
 and the application's tray Exit action left the window open. This originally
@@ -168,11 +121,6 @@ common windows. The return through Personal, Development, Gaming and Work preser
 all 24 recipes. The Research departure still required a manual Viber test-fixture
 exit. Gaming exposed just two native workspace slots and Work restored all
 14 expected windows.
-
-After a same-boot compositor restart, an interrupted activation can still
-require explicit activation retry before parking if its original witnesses
-belong to the previous epoch. This conservative recovery path preserves
-the archive and avoids authorizing rollback without current absence evidence.
 
 ## Profile transition and editor recovery validation
 

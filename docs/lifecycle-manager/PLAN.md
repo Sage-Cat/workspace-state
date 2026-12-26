@@ -272,6 +272,10 @@ A provider answers a save with its complete list of windows or with
 request has its own id and deadline, and a request that has no answer yet does
 not make the app busy for the next one.
 
+A row's identifier is also the key that the mover gets for its window, so
+`steps.restore` takes no `key` argument. The older commands announce their
+windows to the mover too (`steps.announced`).
+
 ## Experiments
 
 They ran on 26 December 2026 in temporary GNOME 46 sessions with three monitors
