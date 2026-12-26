@@ -43,7 +43,9 @@ TEST_METHOD = '''
             new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'}).set_int('num-workspaces', 3);
             while (global.workspace_manager.n_workspaces < 3)
                 global.workspace_manager.append_new_workspace(false, global.get_current_time());
-        } else if (request.action === 'activate')
+        } else if (request.action === 'only-on-primary')
+            new Gio.Settings({schema_id: 'org.gnome.mutter'}).set_boolean('workspaces-only-on-primary', true);
+        else if (request.action === 'activate')
             global.workspace_manager.get_workspace_by_index(request.workspace).activate(global.get_current_time());
         else if (request.action === 'focus')
             return JSON.stringify({
@@ -311,6 +313,28 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         assert answer['status'] == 'displaced', answer
         lands(identifiers[0], 0, primary, 'normal')
         passed('missing-monitor-opens-on-the-primary-one')
+
+        # GNOME shows the windows of the other monitors on every workspace.
+        control('activate', workspace=0)
+        control('focus-title', title=own['title'])
+        focused = until(lambda: value if (value := control('focus'))['title'] == own['title'] else None)
+        control('only-on-primary')
+        third = next(item[0] for item in displaced if item[3] == 'normal')
+        until(lambda: next(item for item in state()['windows'] if item['id'] == third)['sticky'])
+        place(third, target(2, primary, 'normal'))
+        lands(third, 2, primary, 'normal')
+        control('activate', workspace=0)
+        control('focus-title', title=own['title'])
+        until(lambda: control('focus') == focused)
+        other = next(item['index'] for item in monitors if not item['primary'])
+        control('place-next', target=target(1, other, 'normal'))
+        launch(log, WSCTL_FIXTURE_WINDOWS='1', WSCTL_FIXTURE_TITLE='Everywhere fixture')
+        everywhere = until(lambda: control('placed-next'))
+        until(lambda: moves(everywhere['id']) == 1)
+        time.sleep(1.5)
+        assert next(item for item in state()['windows'] if item['id'] == everywhere['id'])['monitor'] == other
+        assert control('focus') == focused, control('focus')
+        passed('workspaces-only-on-the-primary-monitor')
 
 
 def inside(root: Path, output: Path, scenario: str, wsctl_source: Path) -> int:
