@@ -120,7 +120,7 @@ class UpgradeHarnessTests(unittest.TestCase):
         self.assertIn('Restored snapshot predates preparation', self.legacy(50, []))
         self.assertIn('No verified power-off time to bound the restored snapshot', self.legacy(400, [], None))
 
-    def run_verify(self, logind, *, expect_failure=True, journal=()):
+    def run_verify(self, logind, *, journal=()):
         """Run verify() with the journal and guest mocked; return the checks reached."""
         import json, tempfile
         from pathlib import Path
@@ -166,25 +166,13 @@ class UpgradeHarnessTests(unittest.TestCase):
             import types
             import workspace_state.storage as storage
             import workspace_state.login_status as login_status
-            import workspace_state.checkpoint as checkpoint_module
-            import workspace_state.browser_reconciliation as reconciliation
-            from workspace_state import cli
-            marker = directory / 'marker' / 'browsers'
-            marker.parent.mkdir()
-            (marker.parent / 'browser-reconciliation.json').write_text(json.dumps({
-                'source_checkpoint_digest': 'x', 'state': 'verified-reuse-only',
-                'canonical_checkpoint_changed': False, 'operation_context': None}))
             with contextlib.ExitStack() as stack:
                 for item in patches:
                     stack.enter_context(item)
-                stack.enter_context(patch.object(cli, '_startup_directory', return_value=marker.parent))
-                stack.enter_context(patch.object(reconciliation, 'digest', return_value='x'))
-                stack.enter_context(patch.object(checkpoint_module, 'migrate', side_effect=lambda value: value))
                 stack.enter_context(patch.object(storage, 'load', return_value={'browsers': {'google_chrome': {}}}))
                 stack.enter_context(patch.object(login_status, 'status_path', return_value=directory / 'status.json'))
                 (directory / 'status.json').write_text(json.dumps({'operation_state': 'completed', 'stages': []}))
-                args = types.SimpleNamespace(installed_release='new-release', expect_failure=expect_failure,
-                                             same_release_retry=False)
+                args = types.SimpleNamespace(installed_release='new-release', same_release_retry=False)
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     try:
@@ -195,25 +183,16 @@ class UpgradeHarnessTests(unittest.TestCase):
 
     def test_verify_requires_a_final_save_only_from_a_current_release(self):
         calls, result = self.run_verify(self.OLD)
-        self.assertEqual(result.get('shutdown_release'), 'legacy')
+        self.assertEqual(result['shutdown_release'], 'legacy')
         self.assertNotIn('final_save', calls)
         self.assertNotIn('files', calls)
         self.assertIsNone(result['final_save'])
-        calls, result = self.run_verify(self.NEW)
-        self.assertEqual(result.get('shutdown_release'), 'current')
-        self.assertIn('final_save', calls)
-
-    def test_passing_run_is_legacy_only_without_a_final_save_line(self):
-        calls, result = self.run_verify(self.OLD, expect_failure=False)
-        self.assertEqual(result['shutdown_release'], 'legacy')
-        self.assertNotIn('final_save', calls)
         self.assertTrue(result['passed'], result['failures'])
-        # Block lock at preparation, but the new release ran the final save.
-        calls, result = self.run_verify(self.OLD, expect_failure=False, journal=(self.FINAL,))
-        self.assertEqual(result['shutdown_release'], 'current')
-        self.assertIn('final_save', calls)
-        self.assertIn('files', calls)
-        self.assertIn('source', calls)
+        # A delay lock, or a block lock followed by the new release's final save.
+        for logind, journal in ((self.NEW, ()), (self.OLD, (self.FINAL,))):
+            calls, result = self.run_verify(logind, journal=journal)
+            self.assertEqual(result['shutdown_release'], 'current')
+            self.assertEqual(calls, ['final_save', 'files', 'source'])
 
 
 if __name__ == '__main__':

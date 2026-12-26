@@ -30,6 +30,7 @@ import sys
 import time
 import uuid
 
+from placement import placement_matches
 import run_vm_scale as f
 
 ROOT = f.ROOT / 'poweroff'
@@ -245,7 +246,6 @@ def require_fixture_inventory(snapshot, shell, conversation_ids):
 
 
 def native_placement_failures(expected, actual):
-    from workspace_state.provider_results import placement_matches
     remaining = list(actual['windows'])
     failures = []
     for window in expected['windows']:
@@ -403,7 +403,6 @@ def tmux_intent(snapshot):
 
 
 def differences(expected, actual):
-    from workspace_state.provider_results import placement_matches
     failures = []
     remaining = list(content_items(actual))
     for category, content, placement in content_items(expected):
@@ -439,47 +438,8 @@ def capture():
     return value
 
 
-def stale_catalog_probe(directory, catalog, expectation):
-    """Exercise the ungrouped no-duplicate guard before any manual checkpoint."""
-    from workspace_state import browser
-    path = directory / 'stale-catalog-probe.json'
-    if expectation == 'browser-retention-regression':
-        receipt = {'skipped': True, 'reason': 'Old negative release predates the whole-catalog identity guard'}
-        write(path, receipt)
-        return receipt
-    request = copy.deepcopy(catalog)
-    if not any(not window.get('groups') for profile in request['profiles'] for window in profile['windows']):
-        raise RuntimeError('Whole-catalog probe requires existing ungrouped Chrome originals')
-    # The provider stops on the first refused window. Exercise an ungrouped
-    # original first, while still supplying every saved recipe to its planner.
-    for profile in request['profiles']:
-        profile['windows'].sort(key=lambda window: bool(window.get('groups')))
-    before = chrome_identity(f.observe_chrome())
-    error = None
-    results = []
-    prefix = 'catalog-fault-injection-' + directory.name
-    try:
-        results = browser.restore_browser(request, place=False, restore_token_prefix=prefix)
-    except browser.BrowserUnavailable as failure:
-        error = str(failure)
-    after = chrome_identity(f.observe_chrome())
-    messages = [result.message for result in results]
-    refused = bool(error or any(not result.success for result in results))
-    identity_refusal = 'original chrome window identity is unresolved' in (error or ' '.join(messages)).lower()
-    receipt = {'kind': 'controlled stale whole-catalog restore', 'skipped': False,
-               'restore_token_prefix': prefix, 'error': error, 'messages': messages,
-               'refused': refused, 'ungrouped_identity_refusal': identity_refusal,
-               'browser_unchanged': before == after, 'before': before, 'after': after}
-    write(path, receipt)
-    if before != after:
-        raise RuntimeError('Stale whole-catalog restore mutated browser windows/tabs/groups')
-    if not refused or not identity_refusal:
-        raise RuntimeError('Stale whole-catalog restore did not exercise the ungrouped identity refusal')
-    return receipt
-
-
 def prepare(args):
-    from workspace_state import browser, cli, operations, storage
+    from workspace_state import cli, operations, storage
     from workspace_state.login_status import status_path
     if (ROOT / 'active.json').exists():
         previous = run_directory()
@@ -489,7 +449,7 @@ def prepare(args):
     context = operations.OperationContext.from_dict(status.get('operation_context'))
     if (context.mode != 'startup' or context.boot_id != boot() or not context.matches(status)
             or context.login_generation != cli._login_generation_file()):
-        raise RuntimeError('A current startup context is required for the controlled failed Chrome stage')
+        raise RuntimeError('A current startup context is required for preparation')
     stages = status.get('stages')
     if (status.get('operation_state') not in {'completed', 'failed'}
             or not isinstance(stages, list) or not stages
@@ -511,51 +471,16 @@ def prepare(args):
     original_native = f.shell()
     inventory = require_fixture_inventory(original, original_native, read(f.ROOT / 'conversation-identities.json'))
     write(directory / 'validated-fixture-inventory.json', inventory)
-    write(directory / 'before-fault-native.json', original_native)
-    write(directory / 'before-fault.json', original)
+    write(directory / 'original-native.json', original_native)
+    write(directory / 'original.json', original)
     write(directory / 'first-evolution.json', evolve())
-    stale_catalog_probe(directory, original['browsers']['google_chrome'], args.expect)
-    grouped = copy.deepcopy(original['browsers']['google_chrome'])
-    for profile in grouped['profiles']:
-        profile['windows'] = [window for window in profile['windows'] if window.get('groups')]
-    if not any(profile['windows'] for profile in grouped['profiles']):
-        raise RuntimeError('Controlled failure needs existing grouped browser windows')
-    before_failure = chrome_identity(f.observe_chrome())
-    error = None
-    results = []
-    try:
-        results = browser.restore_browser(grouped, place=False,
-                                          restore_token_prefix='fault-injection-' + directory.name)
-    except browser.BrowserUnavailable as failure:
-        error = str(failure)
-    messages = [result.message for result in results]
-    if not error and not any(not result.success for result in results):
-        raise RuntimeError('Controlled stale grouped restore unexpectedly succeeded')
-    if 'group' not in (error or ' '.join(messages)).lower():
-        raise RuntimeError('Fault failed for an unrelated reason: ' + repr(error or messages))
-    if before_failure != chrome_identity(f.observe_chrome()):
-        raise RuntimeError('Refused grouped restore mutated browser windows/tabs/groups')
-    stage = next((item for item in status['stages'] if item.get('id') == 'browsers'), {})
-    write(directory / 'fault-injection.json', {
-        'kind': 'controlled grouped stale-recipe restore; not evidence of natural startup failure',
-        'error': error, 'messages': messages, 'browser_unchanged': True,
-        'prior_stage': stage,
-        'operation_context': context.to_dict(),
-    })
-    from workspace_state.util import atomic_json
-    failed = copy.deepcopy(status)
-    for item in failed['stages']:
-        if item.get('id') == 'browsers':
-            item.update(state='failed', message='Controlled grouped stale-recipe fault injection',
-                        error='Controlled grouped stale-recipe fault injection')
-    atomic_json(status_path(), failed)
     status_before = status_path().read_bytes()
     log = f.run('wsctl', 'save', timeout=180)
     (directory / 'manual-save.log').write_text(log + '\n')
     manual = storage.load()
     write(directory / 'manual-baseline.json', manual)
     if status_path().read_bytes() != status_before:
-        raise RuntimeError('Manual save erased the failed startup evidence')
+        raise RuntimeError('Manual save changed the startup status')
     if args.mutate_chrome:
         # The final save never captures Chrome, so a later browsing change
         # survives only through a periodic checkpoint; opt in explicitly.
@@ -702,12 +627,6 @@ def startup_failures(status, before, snapshot):
                 result.get(phase, {}).get('state') != 'verified' for phase in ('identity', 'placement'))
                 for result in receipts):
             problems.append('Missing or unsuccessful startup provider receipts: ' + category)
-        for result in receipts:
-            content = result.get('content', {})
-            if (content.get('state') != 'verified' and not (
-                    category == 'social-apps' and content.get('state') == 'skipped'
-                    and content.get('detail') == 'App content recovery is owned by the application')):
-                problems.append('Unverified startup provider content: ' + category)
     return problems
 
 

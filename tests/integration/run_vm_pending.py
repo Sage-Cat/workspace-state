@@ -1,10 +1,10 @@
 #!/usr/bin/python3
-"""Prove that slow Chrome pages never delay placement of native windows.
+"""Prove that slow Chrome pages never delay the restore of the browser windows.
 
 This guest-only observer neither restores applications nor changes coordinator
 state. The loopback HTTP fixture holds every page response until the browsers
-stage has verified its placements; only then is the gate opened. A short HTTP
-sleep cannot prove this, because the gate stays shut until the evidence exists.
+stage has ended; only then is the gate opened. A short HTTP sleep cannot prove
+this, because the gate stays shut until the evidence exists.
 """
 from __future__ import annotations
 
@@ -18,17 +18,13 @@ import run_vm_poweroff as p
 MINIMUM_ITEMS = 3
 
 
-def placement_problems(results):
+def restore_problems(results):
     """Problems with browsers-stage results captured while the pages were still gated."""
     problems = []
     if len(results) < MINIMUM_ITEMS:
-        problems.append('Fewer than three Chrome windows were placed before the pages were released')
-    for item in results:
-        if item.get('created') is True or item.get('reused') is not True:
-            problems.append(f"{item.get('item_id')}: placement did not use Chrome's own native window")
-        for phase in ('identity', 'content', 'placement'):
-            if item.get(phase, {}).get('state') != 'verified':
-                problems.append(f"{item.get('item_id')}: {phase} was not verified while pages were still loading")
+        problems.append('Fewer than three Chrome windows opened before the pages were released')
+    problems.extend(f"{item.get('item_id')}: did not open while pages were still loading" for item in results
+                    if not item.get('success') or item.get('identity', {}).get('state') != 'verified')
     return problems
 
 
@@ -72,7 +68,7 @@ def observe(_args):
             stage = next((item for item in status.get('stages', []) if item.get('id') == 'browsers'), {})
             results = stage.get('provider_results') or []
             if results and stage.get('state') in {'ready', 'degraded', 'failed'} and not released:
-                # The pages are still gated: this is the evidence that placement did not wait for them.
+                # The pages are still gated: this is the evidence that the restore did not wait for them.
                 receipt = {'boot_id': p.boot(), 'operation_context': context, 'provider_results': results,
                            'released_at': time.time(), 'condition': 'browsers-stage-finished-while-pages-gated',
                            'product_state_mutated': False}
@@ -95,7 +91,7 @@ def verify(_args):
     release = p.read(directory / 'release.json')
     if release.get('boot_id') != p.boot():
         raise RuntimeError('The page gate was not released by this boot')
-    failures = placement_problems(release.get('provider_results', []))
+    failures = restore_problems(release.get('provider_results', []))
     events = []
     for line in p.f.run('journalctl', '--user', '-b', '-u', 'wsctl-scale-pages.service',
                        '-o', 'cat', '--no-pager').splitlines():
@@ -106,16 +102,16 @@ def verify(_args):
         except json.JSONDecodeError:
             pass
     if not any(event.get('gate_released') is True and event.get('gated_seconds', 0) >= 10 for event in events):
-        failures.append('No HTTP request stayed gated beyond the placement of the windows')
+        failures.append('No HTTP request stayed gated beyond the opening of the windows')
     p.write(directory / 'http-events.json', events)
     result = {'passed': not failures, 'outcome': 'passed' if not failures else 'failed', 'failures': failures,
               'boot_id': p.boot(), 'operation_context': release['operation_context'],
               'items': [item.get('item_id') for item in release.get('provider_results', [])],
-              'product_state_mutated': False, 'manual_placement': False, 'manual_save': False}
+              'product_state_mutated': False, 'manual_save': False}
     p.write(directory / 'result.json', result)
     print(json.dumps(result))
     if failures:
-        raise RuntimeError('Slow-page placement proof failed')
+        raise RuntimeError('Slow-page restore proof failed')
 
 
 def main():

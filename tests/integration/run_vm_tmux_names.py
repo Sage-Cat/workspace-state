@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Verify named five-pane restoration through a genuine GNOME power-off.
 
-Copy this file beside run_vm_scale.py and run_vm_poweroff.py in the disposable
+Copy this file beside run_vm_scale.py, run_vm_poweroff.py and placement.py in the disposable
 guest. Install and activate the candidate production release first, then run:
 
   python3 run_vm_tmux_names.py --disposable-guest --expected-release r-<24hex> prepare

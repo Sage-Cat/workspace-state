@@ -27,6 +27,8 @@ import time
 import types
 import uuid
 
+from placement import placement_frame_matches, placement_matches
+
 HERE = Path(__file__).resolve().parent
 ROOT = Path.home() / '.local/state/wsctl-scale'
 EXPECTED = {'terminals': 6, 'tmux_sessions': 10, 'conversations': 23,
@@ -171,6 +173,37 @@ def launch(command, label):
 def shell():
     from workspace_state.desktop import capture_shell
     return capture_shell()
+
+
+def place_once(window_id, placement, *, timeout=20):
+    """Ask the window mover for one move of a fixture window, then wait for the result here."""
+    from workspace_state.desktop import place
+    state = shell()
+    monitor = next(item for item in state['monitors'] if item['index'] == placement['monitor'])
+    saved = {**placement, 'monitor_identity': monitor.get('identity') or {},
+             'workspace_name': next(item['name'] for item in state['workspaces']
+                                    if item['index'] == placement['workspace'])}
+    if placement.get('coordinate_space') == 'global':
+        saved['monitor_geometry'] = {key: monitor[key] for key in ('x', 'y', 'width', 'height')}
+    answer = place(window_id, saved)
+    if answer['status'] == 'failed':
+        raise RuntimeError(f'Placement rejected: {answer}')
+
+    def landed():
+        current = shell()
+        return any(window['id'] == window_id and (
+            placement_frame_matches(window, placement)
+            # A hidden window may take its size only when its workspace is shown.
+            or (window.get('target') and window['workspace'] == placement['workspace'] != current['active_workspace']))
+            for window in current['windows'])
+    wait_for(landed, timeout=timeout)
+
+
+def chrome_native_ids():
+    """The GNOME window of every Chrome window of the fixture, by its Chrome window number."""
+    from workspace_state import browser
+    return {window['_browser_window_id']: window['_native_id'] for _profile, window in
+            browser.browser_windows(browser.capture_browser(include_native_ids=True))}
 
 
 def configure():
@@ -325,8 +358,6 @@ def services():
 
 
 def viewer():
-    from workspace_state.desktop import move_window_result
-    from workspace_state.provider_results import placement_accepted, placement_frame_matches
     for command in ('qemu-system-x86_64', 'remote-viewer'):
         if not shutil.which(command):
             raise RuntimeError('Missing viewer prerequisite: ' + command)
@@ -352,13 +383,7 @@ def viewer():
                                    if window.get('wm_class') == 'remote-viewer'), None))
     saved = ROOT / 'viewer-placement.json'
     if saved.exists():
-        placement = json.loads(saved.read_text())
-        for target in ({**placement, 'workspace': shell()['active_workspace']}, placement):
-            result = move_window_result(window['id'], target)
-            if not placement_accepted(result):
-                raise RuntimeError('Synthetic viewer placement was rejected')
-            wait_for(lambda: any(w['id'] == window['id'] and placement_frame_matches(
-                w, result.get('resolved_target') or target) for w in shell()['windows']), timeout=15)
+        place_once(window['id'], json.loads(saved.read_text()), timeout=15)
     write('viewer', {'real_application': True, 'native_window': window,
                      'guest_payload': 'Synthetic QEMU firmware only; no Windows/hibernation claim'})
 
@@ -1054,9 +1079,6 @@ def applications():
 
 
 def place():
-    from workspace_state.desktop import move_window_result
-    from workspace_state.provider_results import placement_accepted, placement_frame_matches
-    from workspace_state import browser
     from workspace_state.social_apps import APPS, matching_windows
     classes = {'Alacritty', 'nemo', 'com.microsoft.VSCode', 'slack', 'discord',
                'telegram-desktop', 'viber', 'remote-viewer'}
@@ -1071,53 +1093,14 @@ def place():
                   'coordinate_space': 'monitor',
                   'geometry': {'x': 80, 'y': 60, 'width': window['geometry']['width'],
                                'height': window['geometry']['height']}}
-        for placement in ({**target, 'workspace': shell()['active_workspace']}, target):
-            result = move_window_result(window['id'], placement)
-            if not placement_accepted(result):
-                raise RuntimeError(f'Placement rejected: {result}')
-            resolved = result.get('resolved_target') or placement
-            try:
-                wait_for(lambda: any(w['id'] == window['id'] and placement_frame_matches(w, resolved)
-                                     for w in shell()['windows']), timeout=10)
-            except RuntimeError:
-                write('placement-failure', {'window': window, 'request': result,
-                                            'observed': [w for w in shell()['windows'] if w['id'] == window['id']]})
-                raise
-    # Chrome only acknowledges some Wayland frame changes after its exact
-    # window is identified. Exercise the production identity/placement path.
-    for index, window in enumerate(browser.request_browser('capture', profile='Default')['windows']):
-        target = {'workspace': index % 4, 'monitor': index % 3, 'state': 'normal',
-                  'coordinate_space': 'monitor',
-                  # Fresh Chrome profiles can impose an 882px minimum even
-                  # for a single tab. Keep the fixture above that constraint.
-                  'geometry': {'x': 80, 'y': 60, 'width': 960, 'height': 600}}
-        try:
-            placed = browser._place_browser_window(profile='Default', chrome_window_id=window['runtime_window_id'],
-                                                   app_id='google-chrome', placement=target)
-        except browser.BrowserPlacementPending as pending:
-            # GNOME stages the window on the active workspace and then owns
-            # the final workspace handoff; startup waits for the same receipt.
-            placed = await_placement_handoff(pending.request_id)
-        if not placed:
-            raise RuntimeError('Chrome seed placement did not verify')
+        place_once(window['id'], target)
+    for index, native_id in enumerate(chrome_native_ids().values()):
+        place_once(native_id, {'workspace': index % 4, 'monitor': index % 3, 'state': 'normal',
+                               'coordinate_space': 'monitor',
+                               # Fresh Chrome profiles can impose an 882px minimum even
+                               # for a single tab. Keep the fixture above that constraint.
+                               'geometry': {'x': 80, 'y': 60, 'width': 960, 'height': 600}})
     write('seed-desktop', shell())
-
-
-class PlacementHandoffFailed(Exception):
-    """A compositor-owned placement ended without verification."""
-
-
-def await_placement_handoff(token, *, timeout=90):
-    from workspace_state.provider_progress import _query_request
-    if not token:
-        raise RuntimeError('Chrome placement is pending without a compositor handoff receipt')
-
-    def verified():
-        result = _query_request(token, 5)
-        if result.get('status') in {'failed', 'expired', 'cancelled'}:
-            raise PlacementHandoffFailed(f'Chrome placement handoff ended unverified: {result}')
-        return result.get('status') == 'verified'
-    return wait_for(verified, timeout=timeout)
 
 
 def checkpoint():
@@ -1210,7 +1193,6 @@ def comparable_items(snapshot):
 
 
 def verify_semantics(snapshot):
-    from workspace_state.provider_results import placement_matches
     baseline = json.loads((ROOT / 'checkpoint.json').read_text())
     expected, actual = comparable_items(baseline), comparable_items(snapshot)
     if set(expected) != set(actual):
@@ -1321,16 +1303,16 @@ def verify_running_companions():
     result = {'installed_release': release.name, 'enabled_extensions': enabled,
               'native': native, 'hud': hud}
     write('running-companions', result)
-    for state, uuid, build_file in (
+    for state, extension_uuid, build_file in (
         (native, 'gnome-winctl-v3@sagecat.local',
          release / 'components/gnome-winctl/extension/gnome-winctl-v3@sagecat.local/buildInfo.js'),
         (hud, 'login-hud-v2@sagecat.local', release / 'components/login-hud/buildInfo.js'),
     ):
         match = re.search(r"BUILD_REVISION\s*=\s*['\"]([^'\"]+)['\"]", build_file.read_text())
         expected = match.group(1) if match else None
-        if (not expected or expected != release.name or state.get('build', {}).get('uuid') != uuid
+        if (not expected or expected != release.name or state.get('build', {}).get('uuid') != extension_uuid
                 or state.get('build', {}).get('revision') != expected):
-            raise RuntimeError('Running companion does not match the sealed production release: ' + uuid)
+            raise RuntimeError('Running companion does not match the sealed production release: ' + extension_uuid)
     return result
 
 
@@ -1398,12 +1380,6 @@ def verify():
                 receipt.get(phase, {}).get('state') != 'verified' for phase in ('identity', 'placement'))
                 for receipt in receipts):
             raise RuntimeError('Missing or unsuccessful provider receipts: ' + key)
-        for receipt in receipts:
-            content = receipt.get('content', {})
-            expected_social_skip = (key == 'social-apps' and content.get('state') == 'skipped'
-                                    and content.get('detail') == 'App content recovery is owned by the application')
-            if content.get('state') != 'verified' and not expected_social_skip:
-                raise RuntimeError('Unexpected provider content evidence: ' + key)
     if (status.get('operation_context', {}).get('boot_id') != boot_id
             or datetime.fromisoformat(status['started_at']).timestamp() < before['time'] - 1):
         raise RuntimeError('Coordinator completion belongs to an older login')

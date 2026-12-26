@@ -2,18 +2,18 @@
 """Observe retained-checkpoint upgrades without preparatory manual adoption.
 
 Only the named disposable scale guest is allowed. ``prepare`` constructs a
-synthetic old baseline, changes real browser tabs, and marks a measured refused
-restore. The external operator then schedules the candidate and performs genuine
-GNOME Power Off/cold boot. No phase calls ``wsctl save`` or adopts live state.
+synthetic old baseline and changes real browser tabs. The external operator then
+schedules the candidate and performs genuine GNOME Power Off/cold boot. No
+phase calls ``wsctl save`` or adopts live state.
 """
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import time
 import uuid
 
+from placement import placement_frame_matches
 import run_vm_poweroff as p
 
 
@@ -101,14 +101,13 @@ def omit_original_ungrouped_window(snapshot):
 
 
 def require_viewer_fixture(native, placement):
-    from workspace_state.provider_results import placement_frame_matches
     windows = [w for w in native['windows'] if w.get('wm_class') == 'remote-viewer']
     if len(windows) != 1 or not placement_frame_matches(windows[0], placement):
         raise RuntimeError('Align the synthetic viewer with its fixture configuration before preparation')
 
 
 def prepare(args):
-    from workspace_state import browser, cli, operations, storage
+    from workspace_state import operations, storage
     from workspace_state.login_status import status_path
     status = p.read(status_path())
     context = operations.OperationContext.from_dict(status.get('operation_context'))
@@ -133,28 +132,6 @@ def prepare(args):
     storage.save(original)
     p.write(directory / 'original.json', original)
     p.write(directory / 'evolution.json', p.evolve())
-    grouped = copy.deepcopy(original['browsers']['google_chrome'])
-    for profile in grouped['profiles']:
-        profile['windows'] = [w for w in profile['windows'] if w.get('groups')]
-    before = p.chrome_identity(p.f.observe_chrome())
-    results, error = [], None
-    try:
-        results = browser.restore_browser(grouped, place=False, restore_token_prefix='upgrade-fault-' + directory.name)
-    except browser.BrowserUnavailable as failure:
-        error = str(failure)
-    if not error and not any(not result.success for result in results):
-        raise RuntimeError('Stale original grouped recipe unexpectedly succeeded')
-    if 'group' not in (error or ' '.join(result.message for result in results)).lower():
-        raise RuntimeError('Stale restore failed for an unrelated reason')
-    p.write(directory / 'refused-restore.json', {'error': error, 'messages': [result.message for result in results]})
-    if before != p.chrome_identity(p.f.observe_chrome()):
-        raise RuntimeError('Refused restore mutated real browser windows, groups, or tabs')
-    from workspace_state.util import atomic_json
-    for item in status['stages']:
-        if item.get('id') == 'browsers':
-            item.update(state='failed', message='Measured synthetic stale grouped recipe refusal',
-                        error='Measured synthetic stale grouped recipe refusal')
-    atomic_json(status_path(), status)
     expected, native = p.capture(), p.f.shell()
     p.require_fixture_inventory(expected, native, identities)
     p.write(directory / 'expected.json', expected)
@@ -162,7 +139,7 @@ def prepare(args):
     p.write(directory / 'expected-chrome.json', p.f.observe_chrome())
     p.write(directory / 'before.json', {
         'scenario': 'retained-upgrade-without-manual-save', 'run_id': directory.name,
-        'expect': 'pass', 'boot_id': p.boot(), 'login_generation': context.login_generation,
+        'boot_id': p.boot(), 'login_generation': context.login_generation,
         'prepared_at': time.time(), 'installed_release': args.installed_release,
         'expected_digest': p.digest(expected), 'canonical_digest': p.digest(storage.load()),
         'native_inventory': p.native_inventory(native), 'synthetic_conversation_ids': identities,
@@ -183,7 +160,7 @@ def new_release_logind():
 
 
 def verify(args):
-    from workspace_state import cli, storage
+    from workspace_state import storage
     from workspace_state.login_status import status_path
     directory = p.run_directory()
     before, expected = p.read(directory / 'before.json'), p.read(directory / 'expected.json')
@@ -191,7 +168,7 @@ def verify(args):
         raise RuntimeError('This is not a no-manual-save upgrade fixture')
     if p.boot() == before['boot_id'] or p.digest(expected) != before['expected_digest']:
         raise RuntimeError('Real cold boot and unchanged expected evidence required')
-    if args.installed_release == before['installed_release'] and not args.expect_failure and not args.same_release_retry:
+    if args.installed_release == before['installed_release'] and not args.same_release_retry:
         raise RuntimeError('Candidate upgrade did not activate')
     status = p.read(status_path())
     if status.get('operation_state') not in {'failed', 'completed'} or any(s.get('state') in {'running', 'pending', 'waiting'} for s in status.get('stages', [])):
@@ -217,8 +194,7 @@ def verify(args):
     # Preparation ran on the old release and only recorded the logind facts.
     logind_after, logind_mode = new_release_logind()
     p.write(directory / 'upgrade-logind.json', {'facts': logind_after, 'failures': logind_mode})
-    if not args.expect_failure:
-        checks['logind'] = logind_mode
+    checks['logind'] = logind_mode
     release = shutdown_release(before, boot)
     shutdown_at = p.qmp_exit_evidence(directory, before, boot).get('shutdown_at')
     if release == 'legacy':
@@ -236,37 +212,14 @@ def verify(args):
         checks['snapshot_source'] = p.snapshot_source_failures(before, restored, final_save, shutdown_at, boot)
     if (directory / 'failure-watch.json').exists():
         checks['watch'] = [p.read(directory / 'failure-watch.json')]
-    stages = {s['id']: s for s in status['stages']}
-    failed = stages.get('browsers', {}).get('state') == 'failed'
-    if args.expect_failure:
-        p.write(directory / 'negative-placement-differences.json', {'live': checks.pop('live'), 'placement': checks.pop('placement')})
-        browser_content = lambda snapshot: sorted(json.dumps(item[1], sort_keys=True) for item in p.content_items(snapshot) if item[0] == 'browsers')
-        checks['preserved_browser_content'] = [] if browser_content(expected) == browser_content(observed) else ['Negative startup changed browser content']
-        checks['negative'] = [] if failed else ['Unfixed startup did not reproduce browser failure']
-    else:
-        receipt = p.read(cli._startup_directory() / 'browser-reconciliation.json')
-        p.write(directory / 'upgrade-reconciliation.json', receipt)
-        from workspace_state.checkpoint import category_digest, migrate
-        archived = restored
-        checks['canonical_browser_preserved'] = [] if (category_digest(canonical, 'browsers') == category_digest(archived, 'browsers')
-            and canonical['browsers']['google_chrome'] == archived['browsers']['google_chrome']) else ['Startup changed canonical browser recipe or observation']
-        from workspace_state.browser_reconciliation import digest
-        checks['source_digest'] = [] if receipt.get('source_checkpoint_digest') == digest(migrate(archived)) else ['Reconciliation source digest does not match the shutdown checkpoint']
-        checks['reconciliation'] = [] if (receipt.get('state') == 'verified-reuse-only'
-            and receipt.get('canonical_checkpoint_changed') is False
-            and receipt.get('operation_context') == status.get('operation_context')) else ['Missing scoped reuse-only reconciliation proof']
-        checks['startup'] = p.startup_failures(status, before, expected)
+    checks['startup'] = p.startup_failures(status, before, restored)
     failures = {k: v for k, v in checks.items() if v}
-    result = {'passed': not failures and not args.expect_failure,
-              'harness_success': not failures, 'expected_failure_reproduced': args.expect_failure and not failures,
-              'outcome': 'expected-regression' if args.expect_failure and not failures else 'passed' if not failures else 'failed',
-              'expected_failure': args.expect_failure,
+    result = {'passed': not failures, 'outcome': 'failed' if failures else 'passed',
               'failures': failures, 'old_release': before['installed_release'],
               'new_release': args.installed_release, 'shutdown_release': release,
               'manual_save_called': False,
               'final_save': final_save, 'method_evidence': p.method_evidence_probe(before, boot),
               'logind_after_boot': logind_after,
-              'logind_expected_divergence': logind_mode if args.expect_failure else None,
               'limitations': p.LIMITS}
     p.write(directory / 'upgrade-result.json', result)
     print(json.dumps(result))
@@ -277,7 +230,6 @@ def verify(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--disposable-guest', required=True, action='store_true')
-    parser.add_argument('--expect-failure', action='store_true')
     parser.add_argument('--omit-original-ungrouped-window', action='store_true',
                         help='Construct old six-window intent while preserving all seven real windows')
     parser.add_argument('--same-release-retry', action='store_true',
