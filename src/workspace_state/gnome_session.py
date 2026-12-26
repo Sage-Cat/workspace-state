@@ -20,7 +20,7 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
 from .desktop import (
-    DESKTOP_REQUIRED_CAPABILITIES,
+    MOVER_CAPABILITY,
     capture_shell,
     desktop_readiness,
     desktop_topology_signature,
@@ -575,7 +575,7 @@ class GnomeSessionClient:
             shell = capture_shell()
             desktop_ready, reason = desktop_readiness(
                 shell,
-                DESKTOP_REQUIRED_CAPABILITIES,
+                {MOVER_CAPABILITY},
             )
             if desktop_ready:
                 desktop_signature = desktop_topology_signature(shell)

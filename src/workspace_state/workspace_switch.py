@@ -17,8 +17,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import desktop, snapshot_view, social_apps, storage
-from .provider_results import EvidenceState
+from . import desktop, snapshot_view, storage
 from .util import CommandError, atomic_json, data_home
 
 CLOSE_WAIT_SECONDS = 5.0
@@ -26,10 +25,6 @@ CLOSE_WAIT_SECONDS = 5.0
 # to leave after SIGTERM than a window of a known application.
 UNKNOWN_CLOSE_WAIT_SECONDS = 10.0
 SCOPE_WAIT_SECONDS = 10.0
-# GNOME refuses to edit workspaces while a placement or expectation is pending.
-# Only the edit a command exists for waits (the HUD allows 180 s for a switch);
-# the cleanup of other workspaces makes one attempt.
-PLACEMENT_WAIT_SECONDS = 20.0
 # The end-of-login cleanup waits this long for each lock it needs.
 PRUNE_WAIT_SECONDS = 30.0
 CLOSE_X11_CAPABILITY = "close_x11_window"
@@ -245,22 +240,18 @@ def _identity_ids(window: dict) -> set[str]:
     return values
 
 
-def _provider_identity(window: dict, *, lifecycle: bool = False) -> bool:
+def _provider_identity(window: dict) -> bool:
     """Alacritty, Chrome, VS Code or Nemo, by the identity their providers match."""
     from .browser import _chrome_shell_windows
     from .file_manager import matching_windows as nemo_windows
     from .vscode import matching_windows as code_windows
     target = {"windows": [window]}
-    if lifecycle:
-        from . import lifecycle_kitty
-        if lifecycle_kitty.matches(window):
-            return True
     return ("alacritty" in _identity_ids(window) or bool(_chrome_shell_windows([], target))
             or bool(nemo_windows(target)) or bool(code_windows(target)))
 
 
-def _known_identity(cli, apps, window: dict, *, lifecycle: bool = False) -> bool:
-    return _provider_identity(window, lifecycle=lifecycle) or any(cli.matching_social_windows(app, {"windows": [window]}) for app in apps)
+def _known_identity(cli, apps, window: dict) -> bool:
+    return _provider_identity(window) or any(cli.matching_social_windows(app, {"windows": [window]}) for app in apps)
 
 
 def _family_root(everything: dict[int, dict], wid: int) -> int:
@@ -335,15 +326,14 @@ def _stray_family_problems(shell: dict, slot: dict, unknown: dict, baseline: fro
 
 
 def _classify(cli, shell: dict, slot: dict,
-              baseline: frozenset | None = None, *, lifecycle: bool = False,
-              excluded_windows: frozenset[int] = frozenset()) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
+              baseline: frozenset | None = None) -> tuple[dict[int, dict], dict[int, dict], list[str]]:
     """Split a workspace's windows into known (archived, restored) and unknown
     (closed without a recipe), with every reason Off cannot go on.
 
     Without `close_x11_window` the whole workspace must be archivable, as
     before; the message then advises updating gnome-winctl.
     """
-    windows = {wid: window for wid, window in _windows(shell, slot).items() if wid not in excluded_windows}
+    windows = _windows(shell, slot)
     name = slot["name"]
     problems = []
     other = shell.get("other_windows")
@@ -366,7 +356,6 @@ def _classify(cli, shell: dict, slot: dict,
             problems.append(f"{name}: {_describe(window)} {reason}")
         return known, unknown, problems
     apps = cli.configured_apps()
-    builtin_app_ids = {app.id for app in (*social_apps.APPS, *social_apps.DEFAULT_APPS)}
     transient = {}
     for wid, window in windows.items():
         if window.get("sticky") is not False:
@@ -382,22 +371,14 @@ def _classify(cli, shell: dict, slot: dict,
         if type(window.get("pid")) is not int or window["pid"] <= 0:
             problems.append(f"{name}: {_describe(window)} has no valid process ID")
             continue
-        # Lifecycle may archive an explicitly configured generic XWayland app.
-        # Native providers still require their existing client contracts.
-        generic_x11 = (lifecycle and window.get("client_type") == "x11"
-                       and any(app.id not in builtin_app_ids
-                               and cli.matching_social_windows(app, {"windows": [window]}) for app in apps))
-        recognized = (_provider_identity(window, lifecycle=lifecycle) or generic_x11
-                      or (not _x11(window) and _known_identity(cli, apps, window, lifecycle=lifecycle)))
+        recognized = _provider_identity(window) or (not _x11(window) and _known_identity(cli, apps, window))
         if blocker == "transient":
             transient[wid] = (window, recognized)
         elif _x11(window):
-            if _provider_identity(window, lifecycle=lifecycle):
+            if _provider_identity(window):
                 # A built-in provider never archives an X11 window; it must not
                 # be closed in silence either.
                 problems.append(f"{name}: {_describe(window)} {CLOSE_BLOCKERS['unsupported_client']}")
-            elif generic_x11:
-                known[wid] = window
             else:
                 unknown[wid] = window
         elif recognized:
@@ -440,12 +421,11 @@ def _classify(cli, shell: dict, slot: dict,
         other_pids = {item.get("pid") for item in everything.values()
                       if item["id"] not in fresh and item["id"] not in windows
                       and item["id"] not in set(slot.get("blockers") or ())}
-    for candidates in ((known, unknown) if lifecycle else (unknown,)):
-        for wid in [wid for wid, window in candidates.items() if _x11(window) and window["pid"] in other_pids]:
-            # Mutter's close of an X11 window can fall back to killing the client,
-            # and with it the windows it shows on other workspaces.
-            problems.append(f"{name}: {_describe(candidates.pop(wid))} shares its X11 client with a window "
-                            "on another workspace")
+    for wid in [wid for wid, window in unknown.items() if _x11(window) and window["pid"] in other_pids]:
+        # Mutter's close of an X11 window can fall back to killing the client,
+        # and with it the windows it shows on other workspaces.
+        problems.append(f"{name}: {_describe(unknown.pop(wid))} shares its X11 client with a window "
+                        "on another workspace")
     return known, unknown, problems
 
 
@@ -848,20 +828,6 @@ def _cancel_browser_markers(browser_windows: dict, still_open) -> None:
             browser.cancel_workspace_window(profile, token)
 
 
-def _finish_committed_on(cli, entry: dict) -> None:
-    if not entry.get("chrome_cleanup_pending"):
-        return
-    try:
-        marked = _browser_windows(cli, entry)
-        _cancel_browser_markers(marked, marked)
-    except (OSError, RuntimeError, ValueError) as error:
-        detail = f"Workspace is enabled; retry to remove its temporary Chrome tabs: {error}"
-        _write(entry, "on", detail)
-        raise SwitchPartial(detail) from error
-    entry.pop("chrome_cleanup_pending", None)
-    _write(entry, "on")
-
-
 # wsctl starts a configured app as wsctl-app-social-<app>-<8 hex>.service; no
 # other wsctl unit (an Alacritty window, Chrome) ever qualifies.
 APP_SCOPE = re.compile(r"app-[^/]+\.scope|snap\.[^/]+\.scope|wsctl-app-social-[A-Za-z0-9_-]+-[0-9a-f]{8}\.service")
@@ -975,8 +941,7 @@ def _close_unknown(cli, shell: dict, slot: dict, entry: dict) -> None:
     entry["unknown"] = sorted(records.values(), key=lambda item: item["id"])
     _write(entry, entry["phase"], entry.get("detail", ""))
     # A dialog goes with the window it belongs to: the request is for the root
-    # of each family, and with `close_transient` GNOME closes the family.
-    transient_ok = "close_transient" in shell.get("capabilities", ())
+    # of each family, and GNOME closes the family.
     baseline = frozenset(item["id"] for item in [*current["windows"], *current.get("other_windows", ())]
                          if isinstance(item.get("id"), int))
     closable = {wid: window for wid, window in unknown.items()
@@ -1008,20 +973,8 @@ def _close_unknown(cli, shell: dict, slot: dict, entry: dict) -> None:
             continue
         if fresh["pid"] != window["pid"]:
             raise CommandError("An unrecognized window changed; the remaining windows were left open")
-        # Only NORMAL members: the extension refuses any other type.
-        everything = {item["id"]: item for item in current["windows"] if isinstance(item.get("id"), int)}
-        has_children = fresh.get("close_blocker") == "transient" or any(
-            item is not fresh and item["id"] != wid and _family_root(everything, item["id"]) == wid
-            for item in everything.values())
-        consent = {**({"allow_x11": True} if _x11(fresh) else {}),
-                   **({"allow_transient": True} if transient_ok and has_children else {})}
-        try:
-            desktop.close_window(wid, workspace=slot["index"], name=slot["name"], pid=fresh["pid"],
-                                 epoch=current["enable_epoch"], **consent)
-        except CommandError as error:
-            if fresh.get("close_blocker") != "transient":
-                raise
-            raise CommandError(_summary([f"{slot['name']}: unrecognized {_describe(fresh)} was not closed: {error}"])) from error
+        if reason := desktop.close_window(fresh, workspace=slot["name"], epoch=current["enable_epoch"]):
+            raise CommandError(_summary([f"{slot['name']}: unrecognized {_describe(fresh)} was not closed: {reason}"]))
 
     def left() -> dict[int, dict]:
         now, target_now = _refresh(shell, slot)
@@ -1095,8 +1048,7 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
                     {"version": 2, "name": "current", "desktop": {"workspace_names": desktop.workspace_names(shell=shell)},
                      "sessions": [], "terminals": []})
         entry = {"version": 1, "name": slot["name"], "epoch": shell["enable_epoch"],
-                 "originals": _witness(windows), "token": uuid.uuid4().hex, "snapshot": snapshot,
-                 "gnome_index": slot["index"]}
+                 "originals": _witness(windows), "token": uuid.uuid4().hex, "snapshot": snapshot}
         current, target = _refresh(shell, slot)
         known_now, unknown_now, problems = _classify(cli, current, target)
         if problems:
@@ -1146,8 +1098,8 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
                 for provider, field in ((file_manager, "file_manager"), (vscode, "vscode")):
                     for record in (fresh.get(field) or {}).get("windows", []):
                         provider.verify_switch_close(record)
-            desktop.close_window(wid, workspace=slot["index"], name=slot["name"],
-                                 pid=candidates[wid]["pid"], epoch=entry["epoch"])
+            if reason := desktop.close_window(candidates[wid], workspace=slot["name"], epoch=entry["epoch"]):
+                raise CommandError(f"GNOME refused to close a window: {reason}")
         deadline = time.monotonic() + CLOSE_WAIT_SECONDS
         while True:
             current, target = _refresh(shell, slot)
@@ -1213,55 +1165,8 @@ def _recipe(snapshot: dict) -> dict:
     }
 
 
-def _shows_recipe(saved: dict, key: tuple, live: dict, live_key: tuple) -> bool:
-    """The live window has the saved content; a Chrome page may have rewritten its own address."""
-    from .browser_reconciliation import same_restored_window
-    if key == live_key:
-        return True
-    return (key[0] == live_key[0] == "chrome" and (key[1], key[3]) == (live_key[1], live_key[3])
-            and same_restored_window(saved, live))
-
-
-def _verified_windows(saved: dict, live: dict, shell: dict, surviving: set[int],
-                      receipts: set[int]) -> set[int]:
-    """Assign every recipe to a distinct window using content and compositor placement."""
-    from .provider_results import placement_frame_matches
-    observed = {}
-    rows = {window["id"]: window for window in shell["windows"]}
-    for item, key, _ in _window_recipes(live):
-        wid = item["_native_id"]
-        if wid in observed or wid not in rows:
-            raise CommandError("A native window was captured ambiguously after restoration")
-        observed[wid] = item, key
-    if not surviving.issubset(observed):
-        raise CommandError("A surviving original window could no longer be verified")
-
-    candidates = []
-    for item, key, placement in _window_recipes(saved):
-        target = desktop.remap_monitor(desktop.remap_workspace(placement, shell=shell), shell=shell)
-        choices = [wid for wid, (found, found_key) in observed.items()
-                   if wid not in surviving and _shows_recipe(item, key, found, found_key)
-                   and wid in receipts and placement_frame_matches(rows[wid], target)]
-        candidates.append(choices)
-    assigned = {}
-
-    def assign(index, seen):
-        for wid in candidates[index]:
-            if wid in seen:
-                continue
-            seen.add(wid)
-            if wid not in assigned or assign(assigned[wid], seen):
-                assigned[wid] = index
-                return True
-        return False
-
-    if not all(assign(index, set()) for index in range(len(candidates))):
-        raise CommandError("Could not verify each restored window's contents and saved physical placement")
-    return set(assigned) | surviving
-
-
 def _commit_enabled(cli, entry: dict, shell: dict, snapshot: dict) -> None:
-    """Publish the verified enabled recipe before releasing its restore fence."""
+    """Put the recipe of an enabled workspace back into the ordinary checkpoint."""
     try:
         current = storage.load()
     except FileNotFoundError:
@@ -1331,132 +1236,32 @@ def _commit_enabled(cli, entry: dict, shell: dict, snapshot: dict) -> None:
     storage.save(active)
 
 
-def _split_independent(cli, snapshot: dict) -> tuple[dict, dict]:
-    """Take the windows of apps with a process per window out of the verified restore."""
-    soft = {}
-    for app in cli.configured_apps():
-        record = (snapshot.get("social_apps") or {}).get(app.id)
-        if app.independent_windows and record and record["windows"]:
-            soft[app.id] = copy.deepcopy(record)
-            record.update(windows=[], running=False, mode="stopped")
-    return snapshot, soft
-
-
-def _restore_independent(soft: dict, slot: dict) -> None:
-    """Best effort after the workspace is on: a failure is a note, never a partial switch."""
-    if not soft:
-        return
-    records = {app.id: {"running": False, "mode": "stopped", "windows": []} for app in social_apps.APPS}
-    records.update(soft)
-    try:
-        social_apps.restore_social_apps(records, workspace=slot["name"], workspace_switch=True)
-    except Exception as error:  # noqa: BLE001 - never fail a switch that is on
-        print(f"wsctl: Trilium Desktop was not restored: {error}", file=sys.stderr)
-
-
-def _leave_open_elsewhere(cli, snapshot: dict, shell: dict, slot: dict) -> None:
-    """Drop the recipe of an app whose only window is already open on another workspace.
-
-    Such an app cannot open a second window, and an open window is never moved.
-    """
-    names = {item.get("index"): item.get("name") for item in shell.get("workspaces", ())}
-    for app in cli.configured_apps():
-        record = (snapshot.get("social_apps") or {}).get(app.id)
-        if app.independent_windows or not record or not record["windows"]:
-            continue
-        windows = cli.matching_social_windows(app, shell)
-        if not windows or any(item["workspace"] == slot["index"] and not item.get("sticky") for item in windows):
-            continue
-        record.update(windows=[], running=False, mode="stopped")
-        print(f"wsctl: {app.label} stays on {_text(names.get(windows[0]['workspace']) or 'another workspace')}, "
-              "where it is already open", file=sys.stderr)
-
-
 def _on(cli, shell: dict, slot: dict, entry: dict | None) -> None:
+    """Open every archived window once; one that does not open is a note, and the workspace is on."""
     if entry is None or entry["phase"] == "on":
         return
-    from .browser import browser_windows, _workspace_marker
-    snapshot, independent = _split_independent(cli, copy.deepcopy(entry["snapshot"]))
     _write(entry, "opening", "Waiting for the saved workspace to reopen")
-    try:
-        current, target = _refresh(shell, slot)
-        windows = _windows(current, target)
-        originals = set()
-        if current["enable_epoch"] == entry["epoch"]:
-            for window in current["windows"]:
-                wid = window["id"]
-                if str(wid) not in entry["originals"]:
-                    continue
-                if wid not in windows or window["pid"] != entry["originals"][str(wid)]["pid"]:
-                    raise CommandError("An original window moved elsewhere; move it back before retrying")
-                originals.add(wid)
-        # Keep an original window and its unsaved changes after an interrupted
-        # Off. Reopen only the windows observed to be absent.
-        if originals:
-            _cancel_browser_markers(_browser_windows(cli, entry), originals)
-            snapshot = _project(snapshot, lambda item, _: item.get("_native_id") not in originals,
-                                include_detached=False)
-        _leave_open_elsewhere(cli, snapshot, current, target)
-        expected = len(list(_records(snapshot)))
-        restored_ids = set()
-        browser_ids = set()
-        if expected:
-            args = argparse.Namespace(category=None, workspace=slot["name"], session=None, select=False,
-                                      dry_run=False, no_place=False, verify_codex=True, wait=45,
-                                      workspace_switch=True, switch_token=entry["token"],
-                                      excluded_windows=frozenset(originals),
-                                      workspace_names=tuple(desktop.workspace_names(shell=current)))
-            counts = cli._restore(snapshot, args)
-            evidence = [item for name in cli.CATEGORIES for item in getattr(counts[name], "results", ())]
-            failed = next((item for item in evidence if not item.success), None)
-            if failed is None and not counts["codex_verified"]:
-                alert = counts.get("codex_alert") or ""
-                raise CommandError("A provider could not verify all restored windows or conversations: "
-                                   f"{counts.get('codex_ready', 0)} of {counts.get('codex_total', 0)} AI conversations verified"
-                                   + (f"; {alert}" if alert else ""))
-            if failed is not None:
-                reason = next((phase.detail for phase in (failed.identity, failed.content, failed.placement)
-                               if phase.state not in {EvidenceState.VERIFIED, EvidenceState.SKIPPED} and phase.detail),
-                              None)
-                raise CommandError("A provider could not verify all restored windows or conversations"
-                                   + (f": {failed.provider} {failed.item_id}: {reason}" if reason else ""))
-            if sum(int(counts[name]) for name in cli.CATEGORIES) != expected or len(evidence) != expected:
-                raise CommandError("A restore provider did not verify every archived window")
-            restored_ids = {item.native_window_id for item in evidence if item.native_window_id is not None}
-            for profile, window in browser_windows(snapshot_view._browser_state(snapshot)):
-                name = profile["profile"]
-                token = f"{entry['token']}:{name}:{window['id']}"
-                status = cli.request_browser("restore_status", {"restore_token": token, "marker": _workspace_marker(token), "window": window},
-                                             profile=name, timeout=2)
-                if not isinstance(status, dict) or status.get("exists") is not True or type(status.get("window_id")) is not int:
-                    raise CommandError("Chrome's exact restored window could no longer be verified")
-                browser_ids.add((name, status["window_id"]))
-        if expected or originals:
-            final, target = _refresh(shell, slot)
-            observed = _snapshot(cli, final, target, _windows(final, target), for_close=False)
-            final, target = _refresh(shell, slot)
-            final_windows = _windows(final, target)
-            if any(wid not in final_windows or final_windows[wid]["pid"] != entry["originals"][str(wid)]["pid"]
-                   for wid in originals):
-                raise CommandError("An original window changed or moved during restoration")
-            # A recipe seen during capture counts only if the same window still
-            # belongs to this workspace after the provider returns.
-            observed = _project(observed, lambda item, _: item.get("_native_id") in final_windows,
-                                include_detached=False)
-            for profile, window in browser_windows(snapshot_view._browser_state(observed)):
-                if (profile["profile"], window.get("_browser_window_id")) in browser_ids:
-                    restored_ids.add(window["_native_id"])
-            verified = _verified_windows(snapshot, observed, final, originals, restored_ids)
-            fresh = _project(observed, lambda item, _: item.get("_native_id") in verified, include_detached=False)
-            _commit_enabled(cli, entry, final, fresh)
-        if browser_ids:
-            entry["chrome_cleanup_pending"] = True
-        _write(entry, "on")
-    except (OSError, RuntimeError, ValueError) as error:
-        _write(entry, "opening", str(error))
-        raise SwitchPartial(str(error)) from error
-    _finish_committed_on(cli, entry)
-    _restore_independent(independent, slot)
+    # A window that an interrupted Off left open stays, wherever it is now.
+    originals = {window["id"] for window in shell["windows"]
+                 if shell["enable_epoch"] == entry["epoch"]
+                 and window["pid"] == entry["originals"].get(str(window["id"]), {}).get("pid")}
+    if originals:
+        _cancel_browser_markers(_browser_windows(cli, entry), originals)
+    snapshot = _project(entry["snapshot"], lambda item, _: item.get("_native_id") not in originals,
+                        include_detached=not originals)
+    if any(_records(snapshot)):
+        try:
+            counts = cli._restore(snapshot, argparse.Namespace(
+                category=None, workspace=slot["name"], session=None, select=False, dry_run=False, no_place=False,
+                verify_codex=True, wait=45, workspace_switch=True, excluded_windows=frozenset(originals)))
+            note = counts.get("codex_alert")
+        except (OSError, RuntimeError, ValueError) as error:
+            note = str(error)
+        if note:
+            print(f"wsctl: {slot['name']}: {note}", file=sys.stderr)
+    if any(_records(entry["snapshot"])):
+        _commit_enabled(cli, entry, shell, entry["snapshot"])
+    _write(entry, "on")
 
 
 class SwitchPartial(CommandError):
@@ -1535,23 +1340,6 @@ def _sync_order(shell: dict) -> list[str]:
     return order
 
 
-def _insert_index(order: list[str], shell: dict, name: str, hint: int | None = None) -> int:
-    """Where GNOME gets the workspace: its old index when that keeps the canonical
-    order of the named workspaces (unnamed ones stay where they are), else the
-    number of present names that come before it in the order."""
-    names = [_slot_name(item) for item in shell.get("workspaces", ())]
-    rank = {item.casefold(): index for index, item in enumerate(order)}
-    me = rank.get(name.casefold())
-    if me is None:
-        return len(_present_names(shell))
-    if type(hint) is int and 0 <= hint <= len(names) \
-            and all(rank.get(item.casefold(), -1) < me for item in names[:hint] if item) \
-            and all(rank.get(item.casefold(), len(order)) > me for item in names[hint:] if item):
-        return hint
-    present = {item.casefold() for item in _present_names(shell)}
-    return sum(1 for item in order[:me] if item.casefold() in present)
-
-
 def _edit_ready(shell: dict, action: str) -> None:
     """GNOME can insert or remove a workspace.
 
@@ -1566,37 +1354,18 @@ def _edit_ready(shell: dict, action: str) -> None:
         raise CommandError("Unlock GNOME before switching a workspace")
 
 
-def _placement_retry(action, *, wait: bool = True):
-    """Run a workspace edit, waiting while GNOME has window placements pending."""
-    if not wait:
-        return action()
-    deadline = time.monotonic() + PLACEMENT_WAIT_SECONDS
-    while True:
-        try:
-            return action()
-        except desktop.PlacementsPending:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(1)
-
-
-def _insert_slot(shell: dict, name: str, order: list[str], hint: int | None = None) -> dict:
-    """Put a removed workspace back where the canonical order says; return GNOME's new state."""
-    _edit_ready(shell, "insert")
-    index = _insert_index(order, shell, name, hint)
-    _placement_retry(lambda: desktop.insert_workspace(index, name, shell["enable_epoch"]))
-    after = desktop.capture_shell()
-    names = [_slot_name(item) for item in after.get("workspaces", ())]
-    if not _usable(after) or index >= len(names) or names[index] != name or names.count(name) != 1:
-        raise CommandError(f"GNOME did not report workspace {name} at position {index + 1}")
-    return after
+def _edit_slot(shell: dict, name: str, action: str, order: list[str]) -> None:
+    """Insert or remove one empty workspace; GNOME puts a new one where the canonical order says."""
+    _edit_ready(shell, action)
+    for item in desktop.edit_workspaces(shell, **{action: [name]}, order=order):
+        raise CommandError(f"GNOME refused to {action} workspace {name}: {item['reason']}")
 
 
 def _empty(shell: dict, slot: dict) -> bool:
     return not slot.get("blocking_windows") and not _windows(shell, slot)
 
 
-def _remove_slot(name: str, *, quiet: bool = False, report=None, wait: bool = True) -> bool:
+def _remove_slot(name: str, *, quiet: bool = False, report=None) -> bool:
     """Remove a switched-off workspace from GNOME; False when it stays.
 
     Only GNOME's own refusal is an error. A workspace that cannot go yet
@@ -1624,8 +1393,7 @@ def _remove_slot(name: str, *, quiet: bool = False, report=None, wait: bool = Tr
         elif not quiet:
             print(f"wsctl: workspace {slot['name']} stays in GNOME: {reason}", file=sys.stderr)
         return False
-    _placement_retry(lambda: desktop.remove_workspace(slot["index"], slot["name"], shell["enable_epoch"]),
-                     wait=wait)
+    _edit_slot(shell, slot["name"], "remove", [])
     return True
 
 
@@ -1643,12 +1411,9 @@ def _prune_locked(report) -> int:
         if entry["phase"] != "off" or _unreadable(entry["name"]):
             continue
         try:
-            if _remove_slot(entry["name"], quiet=True, report=report, wait=False):
+            if _remove_slot(entry["name"], quiet=True, report=report):
                 removed += 1
                 report(f"removed switched-off workspace {entry['name']}")
-        except desktop.PlacementsPending as error:
-            report(f"switched-off workspace cleanup stopped: {error}")
-            break
         except CommandError as error:
             report(f"switched-off workspace cleanup of {entry['name']} failed: {error}")
     return removed
@@ -1686,9 +1451,6 @@ def _list_row(shell: dict, slot: dict, saved: dict) -> dict:
     phase = saved.get("phase", "on")
     detail = saved.get("detail", "")
     target = "on" if phase == "opening" else "off"
-    if phase == "on" and saved.get("chrome_cleanup_pending"):
-        phase, target = "opening", "on"
-        detail = detail or "Retry to remove temporary Chrome tabs from the enabled workspace"
     if phase == "off" and (_windows(shell, slot) or slot.get("blocking_windows")):
         phase, detail = "closing", "Windows are present on this switched-off workspace"
         target = "on"
@@ -1760,17 +1522,13 @@ def cmd_workspace(args: argparse.Namespace) -> int:
             if parked and args.workspace_command == "on":
                 # Interrupted between the insertion and the restoration, the
                 # workspace is in GNOME and the archive still says what to do.
-                try:
-                    shell = _insert_slot(shell, previous["name"], order, previous.get("gnome_index"))
-                except desktop.PlacementsPending as error:
-                    raise SwitchPartial(str(error)) from error
+                _edit_slot(shell, previous["name"], "insert", order)
+                shell = desktop.capture_shell()
             slot = _slot(shell, args.name)
             if _unreadable(slot["name"]):
                 raise _unreadable_error(slot["name"])
             if previous and previous["phase"] != "on" and previous["name"] != slot["name"]:
                 raise CommandError("Restore the exact GNOME workspace name before retrying")
-            if previous and previous["phase"] == "on":
-                _finish_committed_on(cli, previous)
             transition = _off if args.workspace_command == "off" else _on
             transition(cli, shell, slot, previous)
             if args.workspace_command == "off":
@@ -1782,7 +1540,7 @@ def cmd_workspace(args: argparse.Namespace) -> int:
             for other in [entry["name"] for entry in _archives().values()
                           if entry["phase"] == "off" and entry["name"].casefold() != slot["name"].casefold()]:
                 try:
-                    _remove_slot(other, quiet=True, wait=False)
+                    _remove_slot(other, quiet=True)
                 except (CommandError, OSError, RuntimeError):
                     break
     except SwitchPartial as error:
@@ -1825,7 +1583,8 @@ def _forget(name: str, *, confirmed: bool) -> int:
                            + (f"An empty workspace {name} is put back into GNOME. " if restore else "")
                            + "Repeat with --yes to confirm")
     if restore:
-        _insert_slot(shell, name, _sync_order(shell))
+        order = _sync_order(shell)
+        _edit_slot(shell, next(item for item in order if item.casefold() == name.casefold()), "insert", order)
     path.unlink()
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
