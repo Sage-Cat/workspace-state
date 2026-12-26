@@ -381,12 +381,13 @@ class Controller:
         for workspace in park:
             if self._applications(workspace):
                 jobs[workspace, "stop", None] = partial(runtime.stop_all, workspace)
+        together = [snapshot for _, snapshot in start.values()]
         for workspace, (state, snapshot) in start.items():
             services = self.store.read(workspace)["services"]
             for app in self._applications(workspace):
                 if app.stateless and app.id in services:
                     jobs[workspace, "start", app.id] = partial(runtime.start, workspace, app)
-            for position, _, row in lifecycle_save.rows(snapshot):
+            for position, _, row in lifecycle_save.rows(snapshot, together):
                 rows.append(replace(row, identifier=f"{workspace.id}/{row.identifier}",
                                     placement={**(row.placement or {}), "workspace_name": workspace.name}))
                 jobs[workspace, "open", position] = partial(

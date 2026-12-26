@@ -155,6 +155,11 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
         saved = records(steam=[placement(steam_title="Alice"), placement(steam_main=True)])
         self.assertEqual(([9, 8], []), self.run_rows(saved))
 
+    def test_a_missing_steam_window_is_named_by_its_title(self):
+        self.show(8, "steam", title="Steam")
+        self.assertEqual(self.run_rows(records(steam=[placement(steam_main=True), placement(steam_title="Alice")])),
+                         ([8], ['Steam "Alice" did not open']))
+
     def test_the_steam_updater_is_not_the_main_window(self):
         self.show(7, "steam", title="Steam")
         self.opens = [(8, "steam", {"title": "Steam"})]
@@ -340,9 +345,12 @@ class TriliumNotebookTests(unittest.TestCase):
 class LaunchReceiptTests(unittest.TestCase):
     def spawn(self, **extra):
         env = {key: value for key, value in os.environ.items() if key != util.WORKSPACE_LAUNCH_ENV}
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env={**env, **extra})
+        child = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(30)"],
+                                 env={**env, **extra}, stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        child.stdout.readline()  # Its environment is readable once it runs.
         return child.pid
 
     def test_only_the_process_that_shows_the_receipt_was_launched_here(self):

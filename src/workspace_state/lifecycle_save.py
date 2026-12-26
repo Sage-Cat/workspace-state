@@ -6,7 +6,7 @@ The window then keeps the content it had in the previous save.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 import copy
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,13 +15,12 @@ from . import (browser, cli, desktop, file_manager, lifecycle_kitty, restore, so
                workspace_switch)
 from .capture import snapshot_time
 from .checkpoint import CURRENT_VERSION
+from .file_manager import PLACEMENT_KEYS
 from .lifecycle_store import Workspace
 
 Key = tuple[str, str]  # the part of a snapshot that holds an app's windows, and the app
 LABELS = {"terminals": "Alacritty", "browsers": "Chrome", "file_manager": "Files", "vscode": "VS Code",
           "kitty_dashboards": "Kitty"}
-PLACEMENT_KEYS = ("workspace", "monitor", "monitor_identity", "monitor_intent", "monitor_geometry", "geometry",
-                  "geometry_relative", "state")
 
 
 @dataclass
@@ -45,16 +44,23 @@ def records(snapshot: dict[str, Any]) -> Iterator[tuple[Key, dict[str, Any]]]:
             yield ("social_apps", identifier), window
 
 
-def rows(snapshot: dict[str, Any]) -> Iterator[tuple[int, Key, steps.Row]]:
-    """The rows that open a snapshot, each with the position of its record and its app."""
+def rows(snapshot: dict[str, Any], together: Sequence[dict[str, Any]] = ()) -> Iterator[tuple[int, Key, steps.Row]]:
+    """The rows that open a snapshot, each with the position of its record and its app.
+
+    `together` are the snapshots of all workspaces that the same procedure opens: Chrome
+    and the editor start once for all of them and may show windows of any.
+    """
+    state = workspace_switch.snapshot_view._browser_state
+    chrome = [saved for each in together for saved in browser.browser_windows(state(each))]
+    editors = [saved for each in together for saved in (each.get("vscode") or {}).get("windows", ())]
     positions: dict[Key, list[int]] = {}
     for position, (key, _) in enumerate(records(snapshot)):
         positions.setdefault(key, []).append(position)
     for category, found in (
             ("terminals", restore.rows(snapshot)),
-            ("browsers", browser.rows(workspace_switch.snapshot_view._browser_state(snapshot))),
+            ("browsers", browser.rows(state(snapshot), together=chrome)),
             ("file_manager", file_manager.rows(snapshot.get("file_manager"))),
-            ("vscode", vscode.rows(snapshot.get("vscode"))),
+            ("vscode", vscode.rows(snapshot.get("vscode"), together=editors)),
             ("kitty_dashboards", lifecycle_kitty.rows(snapshot.get("kitty_dashboards"))),
             ("social_apps", social_apps.rows(snapshot.get("social_apps")))):
         for row in found:

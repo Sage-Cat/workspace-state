@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from urllib.parse import unquote_to_bytes, urlsplit
+from urllib.parse import unquote_to_bytes
 
 from .provider_results import ADVISORY_PREFIX
 
@@ -154,18 +154,6 @@ def pair_windows(saved, open_windows):
         if key not in result and window_id not in result.values():
             result[key] = window_id
     return result
-
-
-def _url_multiset(window):
-    """Tab URLs without HTTP(S) fragments; other schemes stay exact."""
-    urls = Counter()
-    for tab in window.get("tabs", []):
-        url = tab.get("url") if isinstance(tab, dict) else None
-        if isinstance(url, str) and url:
-            parsed = urlsplit(url)
-            web = parsed.scheme in {"http", "https"} and parsed.netloc
-            urls[url.partition("#")[0] if web else url] += 1
-    return urls
 
 
 def _timestamp(value):

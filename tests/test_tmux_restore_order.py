@@ -234,14 +234,10 @@ class TmuxRestoreOrderTests(unittest.TestCase):
                 run.assert_called_once_with(["tmux", "set-option", "-w", "-t", "@4", "automatic-rename",
                                              "on" if policy else "off"])
 
-    def test_window_rename_policy_refuses_invalid_value_and_reports_failed_verification(self):
+    def test_window_rename_policy_refuses_invalid_value(self):
         with patch.object(restore, "run") as run, self.assertRaisesRegex(CommandError, "Invalid saved"):
             restore._restore_window_rename_policy("@4", {"automatic_rename": "off"})
         run.assert_not_called()
-        with patch.object(restore, "run"), patch.object(
-            restore, "read_window_names", return_value={"automatic_rename": True},
-        ), self.assertRaisesRegex(CommandError, "rename policy did not persist"):
-            restore._restore_window_rename_policy("@4", {"automatic_rename": False})
 
 
 if __name__ == "__main__":

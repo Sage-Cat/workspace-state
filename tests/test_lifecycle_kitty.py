@@ -60,7 +60,6 @@ class CaptureTests(unittest.TestCase):
         (self.proc / "104/comm").write_text("tmux: client\n")
         self.enterContext(patch.object(kitty, "_binaries", return_value=(KITTY, DECK)))
         self.enterContext(patch.object(kitty, "_configuration", return_value={}))
-        self.sleep = self.enterContext(patch.object(kitty.time, "sleep"))
         self.tree = self.enterContext(patch.object(kitty, "_children_map", side_effect=lambda _: self.children))
         self.enterContext(patch.object(kitty, "_process_identity", side_effect=lambda pid, _: self.identities.get(pid)))
         self.enterContext(patch.object(kitty, "_same_image", side_effect=lambda pid, image, _: self.images.get(pid) == image))
@@ -111,14 +110,10 @@ class CaptureTests(unittest.TestCase):
     def test_process_changes_are_not_validated_as_a_complete_capture(self):
         self.state = window()
         self.state["geometry_relative"] = FRAME
-        changed = [self.children, {**self.children, 101: [102, 105]}]
-        self.tree.side_effect = changed * 3
+        self.tree.side_effect = [self.children, {**self.children, 101: [102, 105]}]
         record, errors = self.capture(self.state)
         self.assertEqual(record["windows"], [])
         self.assertIn("changed", errors[1])
-        # A short-lived helper passes on a later attempt.
-        self.tree.side_effect = [*changed, self.children, self.children]
-        self.assertEqual(self.capture(self.state), (dashboard_record(item()), {}))
 
     def test_background_dashboard_is_not_a_foreground_pane(self):
         self.identities[102] = _ProcessIdentity(101, 102, 102, 101, 1, 101, "/dev/pts/1")

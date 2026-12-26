@@ -301,12 +301,7 @@ def _chrome_shell_windows(profiles: list[dict[str, Any]], shell: dict[str, Any])
 
 def _active_title(window: dict[str, Any]) -> str:
     return next((str(tab.get("title") or "") for tab in window.get("tabs", [])
-                 if isinstance(tab, dict) and tab.get("active")), "")
-
-
-def _is_restoring(window: dict[str, Any]) -> bool:
-    """wsctl is still opening this window, so it does not hold all its tabs yet."""
-    return any(str(tab.get("url") or "").startswith(BOOTSTRAP) for tab in window.get("tabs", []))
+                 if isinstance(tab, dict) and tab.get("active")), str(window.get("active_title") or ""))
 
 
 def _native_windows(windows: dict[tuple[str, int], dict[str, Any]],
@@ -375,8 +370,8 @@ def capture_browser(*, shell: dict[str, Any] | None = None, names: list[str] | N
                     include_native_ids: bool = False) -> dict[str, Any]:
     """Read the windows of every connected Chrome profile once, with their place on the desktop.
 
-    GNOME tells the place. A window that wsctl is still opening, or whose
-    GNOME window is unknown, is left out; `errors` counts the latter.
+    GNOME tells the place; `errors` counts the windows that it does not show. A
+    marker tab that wsctl opened is left out, and so is a window without another tab.
     """
     profiles: list[dict[str, Any]] = []
     errors = []
@@ -397,7 +392,8 @@ def capture_browser(*, shell: dict[str, Any] | None = None, names: list[str] | N
         windows = []
         for window in profile["windows"]:
             native = natives.get((str(profile.get("profile") or "Default"), window.pop("runtime_window_id")))
-            if _is_restoring(window):
+            window["tabs"] = [tab for tab in window["tabs"] if not str(tab.get("url") or "").startswith(BOOTSTRAP)]
+            if not window["tabs"]:
                 continue
             if native is None:
                 unknown += 1
@@ -447,9 +443,16 @@ def browser_windows(chrome: dict[str, Any]) -> list[tuple[dict[str, Any], dict[s
     ]
 
 
-
-
 _RESTORABLE_TYPES = {"normal", "popup"}
+Saved = tuple[dict[str, Any], dict[str, Any]]  # A saved window after the profile that it belongs to.
+
+
+def _name(profile: dict[str, Any]) -> str:
+    return str(profile.get("profile") or "Default")
+
+
+def _reopens(window: dict[str, Any]) -> bool:
+    return not window.get("incognito") and (window.get("type") or "normal") in _RESTORABLE_TYPES and bool(window.get("tabs"))
 
 
 def _label(window: dict[str, Any]) -> str:
@@ -481,7 +484,7 @@ class _Started:
 
 
 def _start_profile(profile: dict[str, Any], replay: bool, desk: steps.Desktop) -> _Started:
-    name = str(profile.get("profile") or "Default")
+    name = _name(profile)
     started = None
     if name not in connected_profiles():
         app_id = _normalized_app_id(str(profile.get("app_id") or "google-chrome"))
@@ -501,14 +504,17 @@ def _start_profile(profile: dict[str, Any], replay: bool, desk: steps.Desktop) -
             *(["--restore-last-session"] if replay else ["--new-window", bootstrap_url(started)]),
         ], f"chrome-{directory}")
 
+    pending = False
+
     def ready() -> bool | None:
+        nonlocal pending
         if name not in connected_profiles():
             return None
         try:
             info = request_browser("ping", profile=name, timeout=2)
         except BrowserUnavailable:
             return None
-        if info.get("activation_pending"):
+        if pending := bool(info.get("activation_pending")):
             return None
         if (int(info.get("protocol_version") or 0) < BROWSER_PROTOCOL_VERSION
                 or not BROWSER_REQUIRED_CAPABILITIES.issubset(info.get("capabilities", ()))):
@@ -516,7 +522,7 @@ def _start_profile(profile: dict[str, Any], replay: bool, desk: steps.Desktop) -
         return True
 
     if desk.wait(ready, steps.COMPANION_SECONDS) is None:
-        raise steps.NotDone("Chrome did not connect")
+        raise steps.NotDone("the Chrome companion needs a reload" if pending else "Chrome did not connect")
     windows: list[dict[str, Any]] = []
     signature, since = None, 0.0
 
@@ -536,66 +542,59 @@ def _start_profile(profile: dict[str, Any], replay: bool, desk: steps.Desktop) -
 
 
 class _Restore:
-    """One call of `rows`: the saved windows and which of them a profile already shows."""
+    """The saved windows of a procedure and which of them a profile already shows."""
 
-    def __init__(self, chrome: dict[str, Any], workspace: str | None, replay: Collection[str]):
-        self.replay = frozenset(replay)
-        self.windows = dict(enumerate(browser_windows(chrome), 1))
-        self.selected = [
-            number for number, (_profile, window) in self.windows.items()
-            if workspace is None or str(window.get("workspace") or "").casefold() == workspace.casefold()
-        ]
+    def __init__(self, saved: Collection[Saved], wanted: Collection[Saved], replay: Collection[str]):
+        self.saved, self.wanted, self.replay = saved, wanted, frozenset(replay)
 
     def pairs(self, name: str, started: _Started, desk: steps.Desktop) -> dict[int, int]:
-        claimed: set[int] = desk.once(("chrome-claimed", name), set)
+        """The open Chrome window of each saved one, told once for all workspaces: the closest get each other."""
+        return desk.once(("chrome-pairs", name), lambda: pair_windows(
+            {id(window): window for profile, window in self.saved if _name(profile) == name}, started.windows))
 
-        def pair() -> dict[int, int]:
-            saved = {number: window for number, (profile, window) in self.windows.items()
-                     if str(profile.get("profile") or "Default") == name}
-            with desk.turn(("chrome-claimed", name)):
-                found = pair_windows(saved, [item for item in started.windows if item["id"] not in claimed])
-                claimed.update(found.values())
-            # Every wanted window is open already: the one Chrome was started with goes.
-            if started.spare and all(number in found for number in self.selected if number in saved):
-                _finish_window(name, started.spare.pop())
-            return found
-        return desk.once(("chrome-pairs", self, name), pair)
-
-    def open(self, number: int, desk: steps.Desktop) -> int:
-        profile, window = self.windows[number]
-        name = str(profile.get("profile") or "Default")
-        label = _label(window)
+    def open(self, profile: dict[str, Any], window: dict[str, Any], desk: steps.Desktop) -> int:
+        name, label = _name(profile), _label(window)
         try:
             started = desk.once(("chrome", name), lambda: _start_profile(profile, name in self.replay, desk))
-            chrome_id = self.pairs(name, started, desk).get(number)
-            if chrome_id is not None and (window_id := _take_open(name, chrome_id, label, desk)) is not None:
-                return window_id
-            return _reopen(name, window, started, label, desk)
+            pairs = self.pairs(name, started, desk)
+            window_id = None
+            if id(window) in pairs:
+                window_id = _take_open(name, pairs[id(window)], label, desk)
+            if window_id is None:
+                window_id = _reopen(name, window, started, label, desk)
         except steps.NotDone as error:
             if str(error).startswith(label):
                 raise
             raise steps.NotDone(f"{label} did not open: {error}") from error
         except BrowserUnavailable as error:
             raise steps.NotDone(f"{label} did not open: {error}") from error
+        # The window Chrome was started with goes when no saved one is left to take it.
+        if started.spare and all(id(other) in pairs for owner, other in self.wanted
+                                 if _name(owner) == name and _reopens(other) and other.get("type") != "popup"):
+            _finish_window(name, started.spare.pop())
+        return window_id
+
+
+def _shown(desk: steps.Desktop) -> dict[tuple[str, int], dict[str, Any]]:
+    """The GNOME window of every open Chrome window that has one by now."""
+    with desk.turn("chrome-shown"):
+        windows = {}
+        for name in connected_profiles():
+            try:
+                windows.update({(name, item["id"]): item
+                                for item in request_browser("list_windows", profile=name, timeout=2)})
+            except BrowserUnavailable:
+                pass  # Busy; it is asked again until the limit.
+        return _native_windows(windows, _chrome_shell_windows([], desk.shell()))
 
 
 def _take_open(profile: str, chrome_id: int, label: str, desk: steps.Desktop) -> int | None:
-    """The GNOME window of an open Chrome window, by its title; None when it shows on another workspace."""
-    remembered = _remembered_native_pairs().get((profile, chrome_id))
-
-    def find() -> tuple[int | None] | None:
-        if remembered is not None and desk.take(lambda item: item["id"] == remembered) is not None:
-            return (remembered,)
-        summaries = request_browser("list_windows", profile=profile, timeout=2)
-        title = next((str(item.get("active_title") or "") for item in summaries if item.get("id") == chrome_id), "")
-        if (window_id := desk.take(lambda item: _shows_title(item, title))) is not None:
-            return (window_id,)
-        return (None,) if desk.elsewhere(lambda item: _shows_title(item, title)) else None
-
-    found = desk.wait(find, steps.WINDOW_SECONDS)
-    if found is None:
+    """The GNOME window of an open Chrome window; None when another workspace has it."""
+    native = desk.wait(lambda: _shown(desk).get((profile, chrome_id)), steps.WINDOW_SECONDS)
+    if native is None:
         raise steps.NotDone(f"{label} is open but was not recognized")
-    return found[0]
+    taken = desk.elsewhere(lambda item: item["id"] == native["id"]) or not desk.claim(native["id"])
+    return None if taken else native["id"]
 
 
 def _finish_window(profile: str, token: str, window: dict[str, Any] | None = None) -> None:
@@ -612,7 +611,7 @@ def _finish_window(profile: str, token: str, window: dict[str, Any] | None = Non
 
 def _reopen(profile: str, window: dict[str, Any], started: _Started, label: str, desk: steps.Desktop) -> int:
     kind = window.get("type") or "normal"
-    if window.get("incognito") or kind not in _RESTORABLE_TYPES or not window.get("tabs"):
+    if not _reopens(window):
         raise steps.NotDone(f"{label} cannot be reopened")
     token = None
     if kind == "normal":
@@ -646,9 +645,15 @@ def _reopen(profile: str, window: dict[str, Any], started: _Started, label: str,
 
 
 def rows(browser_state: dict[str, Any] | None, *, workspace: str | None = None,
-         last_session: Collection[str] = ()) -> list[steps.Row]:
-    """The saved Chrome windows. `last_session` names profiles that start with Chrome's own session."""
-    restore = _Restore(browser_state or {}, workspace, last_session)
-    return [steps.Row(f"chrome:{number}", _label(restore.windows[number][1]), _app_ids(*restore.windows[number]),
-                      browser_window_placement(restore.windows[number][1]), partial(restore.open, number))
-            for number in restore.selected]
+         last_session: Collection[str] = (), together: Collection[Saved] = ()) -> list[steps.Row]:
+    """The saved Chrome windows. `last_session` names profiles that start with Chrome's own session.
+
+    `together` are the windows of all workspaces that the same procedure opens.
+    """
+    saved = dict(enumerate(browser_windows(browser_state or {}), 1))
+    selected = {number: item for number, item in saved.items() if workspace is None
+                or str(item[1].get("workspace") or "").casefold() == workspace.casefold()}
+    restore = _Restore(together or saved.values(), together or selected.values(), last_session)
+    return [steps.Row(f"chrome:{number}", _label(window), _app_ids(profile, window),
+                      browser_window_placement(window), partial(restore.open, profile, window))
+            for number, (profile, window) in selected.items()]

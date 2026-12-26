@@ -20,7 +20,7 @@ import time
 import uuid
 from functools import partial
 from pathlib import Path
-from typing import Callable, Any
+from typing import Callable, Any, Collection
 from urllib.parse import unquote, urlsplit
 
 from .desktop import capture_shell, serialized_identification
@@ -990,7 +990,7 @@ def _take(desk: steps.Desktop, live: _LiveWindows, item: dict, marker: str | Non
     return found.get(desk.take(lambda window: window["id"] in found))
 
 
-def _start_editor(desk: steps.Desktop, item: dict, saved: list[dict]) -> dict | None:
+def _start_editor(desk: steps.Desktop, item: dict, saved: Collection[dict]) -> dict | None:
     """Start the editor if it has no window, and wait until it has brought back its own.
 
     Returns the saved window that the start was given, if it started the editor.
@@ -1128,8 +1128,11 @@ def _open(item: dict, saved: list[dict], label: str, desk: steps.Desktop) -> int
     return window["shell"]["id"]
 
 
-def rows(record: dict | None, *, workspace: str | None = None) -> list[steps.Row]:
-    """The saved editor windows, each opened through its own row."""
+def rows(record: dict | None, *, workspace: str | None = None, together: Collection[dict] = ()) -> list[steps.Row]:
+    """The saved editor windows, each opened through its own row.
+
+    `together` are the windows of all workspaces that the same procedure opens.
+    """
     if record is None:
         return []
     validate_vscode(record)
@@ -1141,5 +1144,5 @@ def rows(record: dict | None, *, workspace: str | None = None) -> list[steps.Row
         label = _label(item)
         result.append(steps.Row(f"vscode:{index}", label,
                                 tuple(sorted(PRODUCT_ALIASES[item.get("product", "code")])), item["placement"],
-                                partial(_open, item, saved, label)))
+                                partial(_open, item, together or saved, label)))
     return result

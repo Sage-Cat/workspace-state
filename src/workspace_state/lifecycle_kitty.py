@@ -11,7 +11,6 @@ import grp
 import os
 import pwd
 import shutil
-import time
 import tomllib
 import uuid
 from collections import Counter
@@ -26,7 +25,6 @@ from .util import (CommandError, environment_path,
                    launch_graphical_service, workspace_launch_matches)
 
 # Dashboards start short-lived helper processes; a refusal must outlast them.
-ATTEMPTS, RETRY_SECONDS = 3, .3
 ALIASES = {"kitty", "kitty.desktop", "net.kovidgoyal.kitty", "net.kovidgoyal.kitty.desktop", "terminal-stack-kitty"}
 
 
@@ -212,15 +210,6 @@ def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], chil
     return {"_native_id": wid, "dashboard": scope, "placement": placement}, identities, boundaries
 
 
-def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
-    """Capture only dashboard recipes; isolate ambiguity from another workspace."""
-    for attempt in range(ATTEMPTS):
-        record, errors = _capture_once(shell, windows, proc_root)
-        if not errors or attempt == ATTEMPTS - 1:
-            return record, errors
-        time.sleep(RETRY_SECONDS)
-
-
 SHELLS = ("bash", "zsh", "fish", "sh", "dash")
 
 
@@ -248,7 +237,8 @@ def _idle_terminal(shell: dict, window: dict, kitty: Path, children: dict[int, l
     return shells > 0
 
 
-def _capture_once(shell: dict, windows: dict[int, dict], proc_root: Path) -> tuple[dict, dict[int, str]]:
+def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
+    """Capture only dashboard recipes; isolate ambiguity from another workspace."""
     targets = [window for window in windows.values() if matches(window)]
     record = {"provider": "kitty-dashboard", "version": 1, "windows": []}
     errors = {}

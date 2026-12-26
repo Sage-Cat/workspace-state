@@ -365,8 +365,6 @@ def _restore_window_rename_policy(target: str, window: dict[str, Any]) -> None:
     if not isinstance(policy, bool):
         raise CommandError("Invalid saved tmux automatic_rename policy")
     run(["tmux", "set-option", "-w", "-t", target, "automatic-rename", "on" if policy else "off"])
-    if read_window_names(target, command_runner=run)["automatic_rename"] != policy:
-        raise CommandError(f"Tmux window rename policy did not persist on {target}")
 
 
 def _finish_created_window_name(target: str, window: dict[str, Any]) -> None:

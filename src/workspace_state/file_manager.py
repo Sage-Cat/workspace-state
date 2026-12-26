@@ -201,14 +201,11 @@ def capture_file_manager(shell: dict, *, include_native_ids: bool = False,
                [item for item in live.get(strict=False) if item["shell"]["id"] in expected])
     if {item["shell"]["id"] for item in windows} != expected:
         raise CommandError("Nemo windows changed while saving; retry the checkpoint")
-    marker_prefix = _marker_directory().as_uri() + "/nemo-"
     for item in windows:
-        if any(uri.startswith(marker_prefix) for uri in item["locations"]):
-            raise CommandError("A scoped Nemo restoration is still in progress")
-        window = item["shell"]
+        window, locations = item["shell"], _saved_locations(item["locations"])
         placement = {key: window.get(key) for key in PLACEMENT_KEYS}
         placement["workspace_name"] = names.get(window.get("workspace"))
-        saved = {"locations": item["locations"], "active_tab": item["active_tab"],
+        saved = {"locations": locations, "active_tab": min(item["active_tab"], len(locations) - 1),
                  "title": window.get("title", ""), "placement": placement}
         if include_native_ids:
             saved["_native_id"] = window["id"]

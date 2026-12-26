@@ -79,6 +79,16 @@ class FileManagerTests(unittest.TestCase):
              self.assertRaisesRegex(CommandError, "ambiguous"):
             file_manager.capture_file_manager({**shell, "windows": [shell["windows"][0]]})
 
+    def test_a_leftover_marker_tab_is_not_saved_and_stops_no_save(self):
+        shell = {"available": True, "workspaces": [{"index": 0, "name": "Work"}],
+                 "windows": [{**layout(), "workspace": 0, "id": 10, "app_id": "nemo", "pid": 42}]}
+        marker = (file_manager._marker_directory() / ("nemo-" + "a" * 32)).as_uri()
+        shown = [{"id": 10, "locations": ["file:///tmp/notes", marker], "active_tab": 1, "complete": True,
+                  "shell": shell["windows"][0], "pid": 42}]
+        with patch.object(file_manager._LiveWindows, "get", return_value=shown):
+            window, = file_manager.capture_file_manager(shell)["windows"]
+        self.assertEqual((window["locations"], window["active_tab"]), (["file:///tmp/notes"], 0))
+
 
 class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
     def setUp(self):

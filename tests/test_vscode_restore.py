@@ -131,6 +131,14 @@ class Editor(FakeDesktopMixin, unittest.TestCase):
         self.assertNotIn("--folder-uri", argv)
         self.assertIn("--folder-uri", self.started[1][1])
 
+    def test_a_start_for_one_workspace_brings_back_the_untitled_text_of_another(self):
+        study, main = saved(), saved(kind="empty", dirty=1, workspace=MAIN)
+        self.recovered = [(main, "old", 8)]
+        rows = [row for item in (study, main) for row in vscode.rows(
+            {"provider": "vscode", "version": 1, "windows": [item]}, together=[study, main])]
+        self.assertEqual(self.restore(rows), ([102, 8], []))
+        self.assertNotIn("--folder-uri", self.started[0][1])
+
     def test_rows_of_all_workspaces_share_one_start(self):
         record = {"provider": "vscode", "version": 1, "windows": [saved(), saved("paper", workspace=MAIN)]}
         rows = [*vscode.rows(record, workspace=STUDY), *vscode.rows(record, workspace=MAIN)]

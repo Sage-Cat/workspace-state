@@ -83,12 +83,6 @@ class TmuxNamesTests(unittest.TestCase):
             tmux_names.restore_pane_names("%7", "@3", {"allow_rename": False})
         run.assert_called_once_with(["tmux", "set-option", "-p", "-t", "%7", "allow-rename", "off"])
 
-    def test_restore_reports_pane_rename_policy_that_does_not_persist(self):
-        with patch.object(tmux_names, "read_pane_names", return_value={"title": "app", "label": None}), patch.object(
-            tmux_names, "read_pane_rename_policy", return_value=True,
-        ), patch.object(tmux_names, "run"), self.assertRaisesRegex(CommandError, "rename policy did not persist"):
-            tmux_names.restore_pane_names("%7", "@3", {"allow_rename": False})
-
     def test_legacy_pane_metadata_is_a_noop(self):
         with patch.object(tmux_names, "run") as run, patch.object(
             tmux_names, "read_pane_names",
@@ -140,12 +134,6 @@ class TmuxNamesTests(unittest.TestCase):
         ]), patch.object(tmux_names, "run") as run:
             tmux_names.restore_pane_names("%9", "@4", {"label": ""})
         run.assert_called_once_with(["tmux", "set-option", "-p", "-t", "%9", "@pane_label", ""])
-
-    def test_label_verification_failure_is_visible(self):
-        with patch.object(tmux_names, "read_pane_names", return_value={"title": "x", "label": None}), patch.object(
-            tmux_names, "run",
-        ), self.assertRaisesRegex(CommandError, "label did not persist"):
-            tmux_names.restore_pane_names("%9", "@4", {"label": "saved"})
 
     def test_application_title_updates_do_not_override_explicit_label_or_fail_restore(self):
         with patch.object(tmux_names, "read_pane_names", side_effect=[

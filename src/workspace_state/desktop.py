@@ -73,11 +73,6 @@ def close_window(window: dict[str, Any], *, workspace: str, epoch: str) -> str |
     return str(answer.get("message") or answer.get("reason")) if answer["status"] == "refused" else None
 
 
-def list_windows() -> list[dict[str, Any]]:
-    result = capture_shell().get("windows", [])
-    return result if isinstance(result, list) else []
-
-
 def desktop_topology_signature(shell: dict[str, Any]) -> str:
     """Return the display/workspace state that must settle before login restore."""
     monitors = [

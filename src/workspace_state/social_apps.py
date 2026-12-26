@@ -406,6 +406,11 @@ def _open_notebook(app: App, notebook: str, desk: Desktop) -> None:
                              environment={"TRILIUM_ELECTRON_FLAGS": TRILIUM_NEW_WINDOW_FLAGS} if running else None)
 
 
+def _label(app: App, target: dict[str, Any]) -> str:
+    title = target.get("steam_title")
+    return f'{app.label} "{title}"' if title and title != app.label else app.label
+
+
 def _open(app: App, target: dict[str, Any], desk: Desktop) -> int:
     matches = partial(_saved_window, app, target)
     notebook = target.get("trilium_dir") if app.independent_windows else None
@@ -413,6 +418,7 @@ def _open(app: App, target: dict[str, Any], desk: Desktop) -> int:
         if (window_id := desk.take(matches)) is not None:
             return window_id
         if notebook:
+            desk.check()
             _open_notebook(app, notebook, desk)
         elif other := desk.elsewhere(matches if app.independent_windows else
                                      lambda window: bool(matching_windows(app, {"windows": [window]}))):
@@ -420,7 +426,7 @@ def _open(app: App, target: dict[str, Any], desk: Desktop) -> int:
         else:
             desk.once(app.id, lambda: _launch(app, desk))
         return desk.wait_window(_discord_window(app, matches, desk) if app.id == "discord"
-                                else lambda: desk.take(matches), app.label)
+                                else lambda: desk.take(matches), _label(app, target))
 
 
 def _discord_window(app: App, matches: Callable[[dict[str, Any]], bool], desk: Desktop) -> Callable[[], int | None]:
@@ -450,7 +456,7 @@ def rows(records: dict[str, Any] | None, *, workspace: str | None = None) -> lis
                 continue
             app = apps.get(identifier)
             result.append(Row(
-                f"{identifier}:{index}", app.label if app else identifier,
+                f"{identifier}:{index}", _label(app, target) if app else identifier,
                 (*app.aliases, *map(str.lower, app.desktop_ids)) if app else (), target,
                 partial(_open, app, target) if app else partial(_not_configured, identifier)))
     return result

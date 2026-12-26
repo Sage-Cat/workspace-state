@@ -130,11 +130,15 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([window["_native_id"] for window in result["profiles"][0]["windows"]], [1])
         self.assertEqual(result["errors"], ["1 window(s) could not be found on the desktop"])
 
-    def test_a_window_that_wsctl_is_still_opening_is_left_out(self):
+    def test_a_marker_tab_is_left_out_and_so_is_a_window_without_another_tab(self):
         title = "wsctl-bootstrap-" + "a" * 32
-        opening = chrome_window(12, title, browser.bootstrap_url("a" * 32))
-        result = self.capture({"Default": [chrome_window(11, "Mail"), opening]}, [native(1, "Mail"), native(2, title)])
-        self.assertEqual([window["id"] for window in result["profiles"][0]["windows"]], ["window-11"])
+        left = chrome_window(12, title, browser.bootstrap_url("a" * 32))
+        empty = chrome_window(13, title.replace("a", "b"), browser.bootstrap_url("b" * 32))
+        del empty["tabs"][0]
+        result = self.capture({"Default": [chrome_window(11, "Mail"), left, empty]},
+                              [native(1, "Mail"), native(2, title), native(3, title.replace("a", "b"))])
+        self.assertEqual([(window["id"], len(window["tabs"])) for window in result["profiles"][0]["windows"]],
+                         [("window-11", 2), ("window-12", 1)])
         self.assertEqual(result["errors"], [])
 
     def test_a_silent_profile_hides_no_other(self):

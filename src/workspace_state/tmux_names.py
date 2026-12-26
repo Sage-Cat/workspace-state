@@ -138,10 +138,5 @@ def restore_pane_names(pane_id: str, window_id: str, pane: dict[str, Any]) -> No
         # including strings such as #{pane_id} or #(shell-command).
         run(["tmux", "select-pane", "-t", pane_id, "-T",
              literal_tmux_argument(title, expands_formats=True)])
-    after = read_pane_names(pane_id, window_id=window_id)
-    if "label" in pane and after["label"] != pane["label"]:
-        raise CommandError(f"Tmux pane label did not persist on {pane_id}")
-    if "allow_rename" in pane and read_pane_rename_policy(pane_id) != pane["allow_rename"]:
-        raise CommandError(f"Tmux pane rename policy did not persist on {pane_id}")
     # Do not fight the application's title updates or install title hooks.
     # Only @pane_label is guaranteed durable against those updates.

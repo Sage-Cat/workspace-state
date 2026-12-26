@@ -105,6 +105,38 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual((windows, notes), ([30], []))
         self.assertEqual(self.companion.sent("restore_window"), [])
 
+    def test_open_windows_with_the_same_title_keep_their_workspaces(self):
+        study, games = window("Inbox"), window("Inbox", workspace=GAMES)
+        for number, saved in ((1, study), (2, games)):
+            saved["tabs"][0]["url"] = f"https://example.test/{number}"
+            self.companion.already(number, saved, gnome_id=10 * number, workspace=MAIN)
+        self.assertEqual(self.restore(reversed(browser.rows(chrome(study, games)))), ([20, 10], []))
+        self.assertEqual(self.moves, [(20, GAMES), (10, STUDY)])
+
+    def test_the_windows_of_all_workspaces_are_told_apart_together(self):
+        study, games = window("Mail"), window("Mail", workspace=GAMES)
+        for name, saved in (("study", study), ("games", games)):
+            saved["tabs"].append({"url": f"https://example.test/{name}", "title": name, "active": False})
+        self.companion.already(2, games, gnome_id=20, workspace=MAIN)
+        together = browser.browser_windows(chrome(study, games))
+        windows, notes = self.restore([*browser.rows(chrome(study), together=together),
+                                       *browser.rows(chrome(games), together=together)])
+        self.assertEqual((windows[1], notes), (20, []))
+        self.assertEqual([item["window"] for item in self.companion.sent("restore_window")], [study])
+
+    def test_a_companion_that_is_busy_for_a_moment_is_asked_again(self):
+        saved = window("Mail")
+        self.companion.already(3, saved, gnome_id=30)
+        request, busy = self.companion.request, [False, True]
+
+        def ask(action, *args, **kwargs):
+            if action == "list_windows" and busy and busy.pop(0):
+                raise browser.BrowserHostStalled("no answer")
+            return request(action, *args, **kwargs)
+        with patch.object(browser, "request_browser", side_effect=ask):
+            self.assertEqual(self.restore(browser.rows(chrome(saved))), ([30], []))
+        self.assertEqual(busy, [])
+
     def test_an_open_popup_is_taken_by_its_own_identity_and_bare_title(self):
         saved = window("Player", type="popup")
         self.companion.already(3, saved, gnome_id=30)
@@ -162,6 +194,23 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         finished, = self.companion.sent("finish_window")
         self.assertIn(finished["token"], self.launches[0][-1])
 
+    def test_the_start_window_goes_after_a_popup_that_cannot_take_it(self):
+        mail, player = window("Mail"), window("Player", type="popup")
+        for back in ([mail], []):
+            with self.subTest(back=len(back)):
+                self.setUp()
+                self.companion.connected = False
+                for saved in back:
+                    self.companion.already(3, saved, gnome_id=30)
+                self.assertEqual(self.restore(browser.rows(chrome(*back, player)))[1], [])
+                popup, = self.companion.sent("restore_window")
+                tokens = [item["token"] for item in self.companion.sent("finish_window")]
+                self.assertEqual(len(tokens), 2)
+                self.assertIn(popup["token"], tokens)
+                self.assertTrue(any(token in self.launches[0][-1] for token in tokens))
+                # Chrome would quit with its last window, so the popup is there first.
+                self.assertEqual("restore_window" in [name for name, _ in self.companion.requests][:-1], True)
+
     def test_chrome_can_start_with_its_own_last_session(self):
         self.companion.connected = False
         self.restore(browser.rows(chrome(window("Mail")), last_session={"Default"}))
@@ -175,6 +224,11 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(notes, ['Chrome window "Mail" did not open: Chrome did not connect',
                                  'Chrome window "Docs" did not open: Chrome did not connect'])
         self.assertEqual(len(self.launches), 1)
+
+    def test_a_companion_that_waits_for_its_reload_is_named(self):
+        with patch.object(browser, "request_browser", return_value={"activation_pending": True}):
+            _, notes = self.restore(browser.rows(chrome(window("Mail"))))
+        self.assertEqual(notes, ['Chrome window "Mail" did not open: the Chrome companion needs a reload'])
 
     def test_an_old_companion_is_named_and_asked_for_nothing(self):
         self.companion.protocol -= 1
