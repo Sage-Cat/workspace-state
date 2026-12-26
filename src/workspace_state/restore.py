@@ -6,40 +6,26 @@ import os
 import re
 import shlex
 import subprocess
-import time
 import uuid
 from collections.abc import Collection
-from dataclasses import dataclass
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from . import conversation_guard, tmux_server
-from .capture import codex_for_pane
+from .capture import _alacritty_ancestor, codex_for_pane
 from .codex_resume import resumed_session, startup_context_argument
 from .conversations import identity as conversation_identity, saved_ids as saved_conversation_ids, key as conversation_key
-from .desktop import (
-    capture_shell,
-    move_window_result,
-    remap_monitor,
-    remap_workspace,
-    wait_for_scoped_handoff,
-)
+from .snapshot_view import _named_placement, _terminal_records
+from .steps import Desktop, Row
 from .util import CommandError, launch_graphical_service, run as _run, workspace_launch_matches
 from .tmux_names import literal_tmux_argument, read_window_names, restore_pane_names
 from .tmux_names import tmux_runtime_identity as _read_tmux_runtime_identity
-from .provider_results import placement_accepted, native_handoff_token, PlacementPending, placement_frame_matches
 
 
 class SessionNeedsAttention(CommandError):
     """A saved tmux session cannot be restored safely; its items stay pending."""
-
-
-@dataclass(frozen=True)
-class RestoreResult:
-    message: str
-    success: bool = True
-    request_id: str | None = None
-    native_window_id: int | None = None
 
 
 def run(argv: list[str]) -> str:
@@ -803,133 +789,88 @@ def recreate_tmux(
     return name, actions
 
 
-def _terminal_target(placement: dict[str, Any]) -> dict[str, Any]:
-    shell = capture_shell()
-    if not shell.get("available"):
-        raise CommandError("GNOME window state is unavailable")
-    name = placement.get("workspace_name")
-    if name and sum(item.get("name") == name for item in shell.get("workspaces", [])) != 1:
-        raise CommandError(f"saved workspace is unavailable or ambiguous: {name}")
-    target = remap_monitor(
-        remap_workspace(placement),
-        require_identity=bool(placement.get("monitor_intent") or placement.get("monitor_identity")),
-    )
-    return dict(target, state=target.get("state") or "normal")
+ALACRITTY = ("alacritty", "alacritty.desktop")
 
 
-def _verify_terminal_placement(selector: dict[str, Any], target: dict[str, Any], *,
-                               timeout: float = 12, require_local: bool = False, scoped: bool = False,
-                               launch_token: str | None = None) -> int:
-    """Use one exact Alacritty; accepted/deferred requests are not completion.
-
-    With `launch_token`, only the window of the process that carries this
-    launch's receipt qualifies, whatever its title says.
-    """
-    deadline = time.monotonic() + timeout
-    detail = "the Alacritty window has not appeared"
-    while time.monotonic() < deadline:
-        shell = capture_shell()
-        if not shell.get("available"):
-            raise CommandError("GNOME window state became unavailable")
-        candidates = [
-            window for window in shell.get("windows", [])
-            if "alacritty" in {
-                str(value).casefold() for value in [
-                    *window.get("app_ids", []), window.get("app_id"), window.get("wm_class"),
-                ]
-            }
-            and all(window.get(key) == value for key, value in selector.items())
-            and (launch_token is None or workspace_launch_matches(window.get("pid"), launch_token))
-        ]
-        if len(candidates) > 1:
-            raise CommandError("Alacritty window selector is ambiguous; no windows moved")
-        if not candidates:
-            if "id" in selector:
-                detail = f"window {selector['id']} disappeared; no matching Alacritty remains"
-            time.sleep(.1)
-            continue
-        window = candidates[0]
-        if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):
-            raise CommandError("Alacritty moved to another workspace before placement")
-        if scoped and placement_frame_matches(window, target):
-            return window["id"]
-        # Pin the selected Shell window for this attempt; never retarget another
-        # terminal if it closes or its dynamic title changes during placement.
-        selector = {"id": window["id"], "pid": window["pid"]}
-        now = time.monotonic()
-        if now >= deadline:
-            break
-        if "staged_placement_handoff" in shell.get("capabilities", []):
-            result = move_window_result(window["id"], dict(target, stage_before_handoff=True),
-                                        timeout=min(10, deadline - now))
-            if not placement_accepted(result):
-                raise CommandError("GNOME rejected final Alacritty placement")
-            if result.get("status") == "verified":
-                return window["id"]
-            token = native_handoff_token(result)
-            if not token:
-                raise CommandError("GNOME did not retain the final Alacritty placement handoff")
-            if scoped and wait_for_scoped_handoff(token, deadline):
-                return window["id"]
-            raise PlacementPending("Saved Alacritty placement is owned by GNOME; awaiting compositor verification", token)
-        raise CommandError("GNOME staged placement handoff capability is unavailable")
-    raise CommandError(f"Alacritty placement verification timed out: {detail}")
+def terminal_command(name: str) -> list[str]:
+    """Alacritty on the exact saved session; tmux sets the title and follows renames."""
+    return ["/usr/bin/alacritty", "--title", name, "-o", "window.dynamic_title=true",
+            "-e", "tmux", "attach-session", "-t", f"={name}:"]
 
 
-def launch_terminal(session: dict[str, Any], *, place: bool = True, dry_run: bool = False,
-                    scoped: bool = False) -> RestoreResult:
-    """Open Alacritty on the exact saved session.
-
-    The window shows the tmux session name and follows its renames, because
-    tmux sets the title. The new window is therefore never looked up by title:
-    a random receipt travels in the environment of this launch only, and the
-    window whose process carries it is the one placed.
-    """
-    name = session["name"]
+def start_terminal(name: str) -> str:
+    """Launch one Alacritty; return the random receipt that only its processes carry."""
     token = uuid.uuid4().hex
-    command = [
-        "/usr/bin/alacritty", "--title", name, "-o", "window.dynamic_title=true",
-        "-e", "tmux", "attach-session", "-t", f"={name}:",
-    ]
-    if dry_run:
-        return RestoreResult("launch " + " ".join(shlex.quote(item) for item in command))
-    try:
-        placement = session.get("placement")
-        target = _terminal_target(placement) if place and placement else None
-        launch_graphical_service(command, f"alacritty-{name}", workspace_launch=token)
-        window_id = (_verify_terminal_placement({}, target, launch_token=token,
-                                                **({"scoped": True} if scoped else {}))
-                     if target else None)
-    except CommandError as error:
-        return RestoreResult(f"Alacritty for {name}: {error}", False,
-                             error.request_id if isinstance(error, PlacementPending) else None)
-    return RestoreResult(f"launched {name}" + ("; placement verified" if target else ""),
-                         native_window_id=window_id)
+    launch_graphical_service(terminal_command(name), f"alacritty-{name}", workspace_launch=token)
+    return token
 
 
-def place_terminal(client: dict[str, Any], placement: dict[str, Any], *, dry_run: bool = False,
-                   require_local: bool = False) -> RestoreResult:
-    """Place an already attached Alacritty window instead of launching a duplicate."""
-    session = str(client.get("session") or "terminal")
-    if dry_run:
-        return RestoreResult(f"place existing Alacritty for {session}")
-    live_placement = client.get("placement") or {}
-    window_id = live_placement.get("id")
-    pid = client.get("alacritty_pid")
+def attached_pids(name: str) -> frozenset[int]:
+    """The Alacritty processes that show this tmux session now."""
+    clients = run(["tmux", "list-clients", "-t", f"={name}:", "-F", "#{client_pid}"]).split()
+    return frozenset(pid for client in clients if (pid := _alacritty_ancestor(int(client))) is not None)
+
+
+def _is_alacritty(window: dict[str, Any]) -> bool:
+    values = [*window.get("app_ids", []), window.get("app_id"), window.get("wm_class")]
+    return any(str(value).casefold() in ALACRITTY for value in values)
+
+
+def open_terminal(name: str, attached: Collection[int], desk: Desktop) -> tuple[int, bool]:
+    """Take a window that already shows the session, or open one; also say which it was.
+
+    `attached` must be read before any launch of this procedure, so that two
+    saved windows of one session never take each other's new window.
+    """
+    window_id = desk.take(lambda window: _is_alacritty(window) and window.get("pid") in attached)
     if window_id is not None:
-        selector = {"id": int(window_id)}
-        if pid is not None:
-            selector["pid"] = int(pid)
-    elif pid is not None:
-        selector = {"pid": int(pid)}
-    elif live_placement.get("title"):
-        selector = {"title": str(live_placement["title"])}
-    else:
-        return RestoreResult(f"Alacritty for {session}: no exact window identity", False)
-    try:
-        window_id = _verify_terminal_placement(selector, _terminal_target(placement),
-                                               **({"require_local": True, "scoped": True} if require_local else {}))
-    except CommandError as error:
-        return RestoreResult(f"Alacritty for {session}: {error}", False,
-                             error.request_id if isinstance(error, PlacementPending) else None)
-    return RestoreResult(f"verified existing Alacritty placement for {session}", native_window_id=window_id)
+        return window_id, True
+    desk.check()
+    token = start_terminal(name)
+    return desk.wait_window(lambda: desk.take(
+        lambda window: _is_alacritty(window) and workspace_launch_matches(window.get("pid"), token)),
+        f"Terminal {name}"), False
+
+
+def _bring_back(session: dict[str, Any], desk: Desktop) -> str:
+    """Create a missing tmux session; a live one is attached as it is."""
+    name = session["name"]
+    if _tmux_exists(name):
+        return name
+    # The first session starts the tmux server, so only one goes first.
+    with nullcontext() if tmux_server.server_running() else desk.turn("tmux-server"):
+        return recreate_tmux(session)[0]
+
+
+def _open_row(session: dict[str, Any], deck: bool, desk: Desktop) -> int:
+    with tmux_server.workspace_socket() if deck else nullcontext():
+        name = desk.once(("tmux", session["name"]), partial(_bring_back, session, desk))
+        attached = desk.once(("attached", name), partial(attached_pids, name))
+        return open_terminal(name, attached, desk)[0]
+
+
+def rows(snapshot: dict[str, Any], *, workspace: str | None = None) -> list[Row]:
+    """The saved terminal windows. Their tabs come back as shells and dashboards.
+
+    No conversation is resumed and no old command runs; the recipe keeps the
+    native conversation IDs for a manual recovery.
+    """
+    from . import agent_deck
+    names = snapshot.get("desktop", {}).get("workspace_names", [])
+    sessions = {session["name"]: {**session, "windows": [
+        {**window, "panes": [{key: value for key, value in pane.items() if key not in {"codex", "conversation"}}
+                             for pane in window.get("panes", [])]}
+        for window in session.get("windows", [])
+    ]} for session in snapshot.get("sessions", [])}
+    deck = "agent_deck" in snapshot or agent_deck.enabled()
+    result = []
+    for index, terminal in enumerate(_terminal_records(snapshot), 1):
+        session = sessions.get(terminal["session"])
+        placement = _named_placement(terminal.get("placement"), names)
+        if not (placement or {}).get("workspace_name"):
+            placement = None  # Nothing says where it belongs: it opens and is not moved.
+        if session is None or (workspace and (placement or {}).get("workspace_name") != workspace):
+            continue
+        result.append(Row(f"alacritty:{index}", f"Terminal {session['name']}", ALACRITTY, placement,
+                          partial(_open_row, session, deck)))
+    return result

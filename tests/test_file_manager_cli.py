@@ -24,11 +24,10 @@ class FileManagerCliTests(unittest.TestCase):
         return argparse.Namespace(**values)
 
     def test_restore_routes_category_and_legacy_missing_key_is_successful(self):
-        with patch.object(file_manager, "restore_file_manager", return_value=0) as restore:
+        with patch.object(file_manager, "rows", return_value=[]) as rows:
             counts = cli._restore({"sessions": [], "desktop": {}}, self.args())
         self.assertEqual(counts["file-manager"], 0)
-        restore.assert_called_once()
-        self.assertIsNone(restore.call_args.args[0])
+        rows.assert_called_once_with(None, workspace=None)
 
     def test_capture_records_file_manager_failure_without_losing_snapshot(self):
         with patch.object(cli, "capture", side_effect=lambda **kwargs: {

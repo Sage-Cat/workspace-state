@@ -1,182 +1,121 @@
 from __future__ import annotations
 
-import copy
-import io
+import argparse
 import unittest
-from contextlib import ExitStack, redirect_stdout
 from unittest.mock import patch
 
-from workspace_state import restore
+from fake_desktop import FakeDesktopMixin, GAMES, MAIN, STUDY, placement
+from workspace_state import agent_deck, restore, steps, tmux_server
 from workspace_state.util import CommandError
 
+CONVERSATION = "11111111-1111-4111-8111-111111111111"
 
-class TerminalPlacementTests(unittest.TestCase):
+
+def session(name, *panes):
+    return {"name": name, "windows": [{"index": 0, "name": "shell", "panes": list(panes) or [{"index": 0}]}]}
+
+
+def recipe(*terminals, sessions=None):
+    names = dict.fromkeys(name for name, _ in terminals)
+    return {"desktop": {"workspace_names": [MAIN, STUDY, GAMES]},
+            "sessions": sessions or [session(name) for name in names],
+            "terminals": [{"session": name, "placement": placement(workspace)} for name, workspace in terminals]}
+
+
+class TerminalRowTests(FakeDesktopMixin, unittest.TestCase):
     def setUp(self):
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        self.stack.enter_context(redirect_stdout(io.StringIO()))
-        self.clock = 0.0
-        self.target = {
-            "workspace": 3, "workspace_name": "Study", "monitor": 1,
-            "monitor_identity": {"connector": "HDMI-1", "serial": "left-display"},
-            "monitor_geometry": {"x": 0, "y": 1080, "width": 1920, "height": 1080},
-            "state": "maximized",
-            "geometry": {"x": 0, "y": 1080, "width": 1920, "height": 1080},
-        }
-        self.window = {
-            "id": 42, "pid": 123, "app_ids": ["alacritty"],
-            "workspace": 0, "monitor": 0, "state": "normal",
-            "geometry": {"x": 1920, "y": 0, "width": 1000, "height": 700},
-        }
-        self.others = []
-        self.token = None
-        self.foreign = False
-        self.stack.enter_context(patch.object(
-            restore, "workspace_launch_matches",
-            side_effect=lambda pid, token: pid == 123 and token == self.token and not self.foreign))
-        self.shell = {"available": True, "active_workspace": 0, "windows": [], "capabilities": ["staged_placement_handoff"],
-                      "workspaces": [{"index": 3, "name": "Study"}]}
-        self.stack.enter_context(patch.object(restore, "capture_shell", side_effect=lambda: copy.deepcopy(self.shell)))
-        self.stack.enter_context(patch.object(restore, "remap_monitor", side_effect=lambda value, **kw: value))
-        self.stack.enter_context(patch.object(restore, "remap_workspace", side_effect=lambda value: value))
-        self.stack.enter_context(patch.object(restore.time, "monotonic", side_effect=lambda: self.clock))
-        self.stack.enter_context(patch.object(restore.time, "sleep", side_effect=self.sleep))
-        self.launch = self.stack.enter_context(patch.object(restore, "launch_graphical_service", side_effect=self.launch_window))
-        self.move = self.stack.enter_context(patch.object(restore, "move_window_result", side_effect=self.move_window))
-        # Keep the old implementation's unverified boolean fallbacks isolated
-        # too while demonstrating the regression before the fix.
-        self.stack.enter_context(patch.object(restore, "place_by_title", return_value=True, create=True))
-        self.stack.enter_context(patch.object(restore, "place_by_pid", return_value=True, create=True))
+        super().setUp()
+        self.live = set()  # tmux sessions that exist.
+        self.clients = {}  # Alacritty processes attached per session.
+        self.tokens = {}
+        self.launches = []
+        self.enterContext(patch.object(agent_deck, "enabled", return_value=False))
+        self.enterContext(patch.object(tmux_server, "server_running", return_value=False))
+        self.enterContext(patch.object(restore, "_tmux_exists", side_effect=lambda name: name in self.live))
+        self.create = self.enterContext(patch.object(restore, "recreate_tmux", side_effect=self.recreate))
+        self.enterContext(patch.object(restore, "attached_pids",
+                                       side_effect=lambda name: frozenset(self.clients.get(name, ()))))
+        self.enterContext(patch.object(restore, "workspace_launch_matches",
+                                       side_effect=lambda pid, token: self.tokens.get(pid) == token))
+        self.launch = self.enterContext(patch.object(restore, "launch_graphical_service", side_effect=self.start))
 
-    def sleep(self, seconds):
-        self.clock += seconds
+    def recreate(self, value):
+        if value["name"] == "broken":
+            raise CommandError("cannot create it")
+        self.live.add(value["name"])
+        return value["name"], []
 
-    def launch_window(self, command, _label, **kwargs):
-        self.command = command
-        self.token = kwargs["workspace_launch"]
-        self.window["title"] = command[command.index("--title") + 1]
-        self.shell["windows"] = [*self.others, self.window]
+    def start(self, command, _purpose, *, workspace_launch):
+        name = command[command.index("--title") + 1]
+        self.launches.append(command)
+        if name != "silent":
+            window = self.show(40 + len(self.launches), "Alacritty")
+            self.tokens[window["pid"]] = workspace_launch
+            self.clients.setdefault(name, []).append(window["pid"])
 
-    def move_window(self, window_id, target, **kwargs):
-        self.assertEqual(window_id, self.window["id"])
-        self.assertTrue(target["stage_before_handoff"])
-        self.window.update(copy.deepcopy(target))
-        return {"status": "verified", "handoff_owned": True}
-
-    def launch_saved(self, **kwargs):
-        return restore.launch_terminal({"name": "work", "placement": self.target}, **kwargs)
-
-    def existing(self):
-        self.shell["windows"] = [self.window]
-        return {"session": "work", "placement": {"id": 42}, "alacritty_pid": 123}
-
-
-    def test_locked_native_handoff_returns_exact_receipt_without_consuming_timeout(self):
-        self.shell["capabilities"] = ["staged_placement_handoff"]
-        self.move.side_effect = None
-        self.move.return_value = {"status": "deferred", "token": "owned-42", "handoff_owned": True}
-        result = self.launch_saved()
-        self.assertFalse(result.success)
-        self.assertEqual(result.request_id, "native-handoff:owned-42")
-        self.assertEqual(self.clock, 0)
-        self.move.assert_called_once_with(42, dict(self.target, stage_before_handoff=True), timeout=10)
-        self.assertEqual(self.window["workspace"], 0)
-
-    def test_launch_titles_the_window_by_session_and_follows_tmux_renames(self):
-        self.assertTrue(self.launch_saved().success)
-        self.assertEqual(self.command[self.command.index("--title") + 1], "work")
-        self.assertIn("window.dynamic_title=true", self.command)
-        self.assertNotIn("window.dynamic_title=false", self.command)
-
-    def test_launched_window_is_found_by_its_launch_receipt_not_its_title(self):
-        # Another terminal of the same session has the same title and appeared first.
-        self.others = [dict(self.window, id=7, pid=99, title="work")]
-        result = self.launch_saved()
-        self.assertTrue(result.success)
-        self.assertEqual(result.native_window_id, 42)
-        self.move.assert_called_once()
-        self.assertEqual(self.move.call_args.args[0], 42)
-
-    def test_launch_never_places_a_window_without_the_receipt(self):
-        self.foreign = True
-        result = self.launch_saved()
-        self.assertFalse(result.success)
-        self.assertIn("has not appeared", result.message)
-        self.move.assert_not_called()
-
-    def test_existing_terminal_rejects_an_unowned_native_receipt(self):
-        self.shell["capabilities"] = ["staged_placement_handoff"]
-        self.move.side_effect = None
-        self.move.return_value = {"status": "deferred", "token": "old-staging"}
-        result = restore.place_terminal(self.existing(), self.target)
-        self.assertFalse(result.success)
-        self.assertIsNone(result.request_id)
-        self.assertIn("did not retain", result.message)
-
-
-    def test_slow_window_query_cannot_submit_after_deadline(self):
-        self.existing()
-        def capture():
-            self.clock += 13
-            return copy.deepcopy(self.shell)
-        with patch.object(restore, "capture_shell", side_effect=capture):
-            with self.assertRaisesRegex(CommandError, "verification timed out"):
-                restore._verify_terminal_placement({"id": 42}, self.target)
-        self.move.assert_not_called()
-
-    def test_rejected_placement_fails_without_waiting(self):
-        self.move.side_effect = None
-        self.move.return_value = {"placed": False, "status": "not_found"}
-        result = restore.place_terminal(self.existing(), self.target)
-        self.assertFalse(result.success)
-        self.assertIn("GNOME rejected final Alacritty placement", result.message)
-        self.assertEqual(self.clock, 0)
-
-
-    def test_missing_saved_display_fails_before_launch(self):
-        with patch.object(restore, "remap_monitor", side_effect=CommandError("saved display is missing")):
-            result = self.launch_saved()
-        self.assertFalse(result.success)
-        self.assertIn("saved display is missing", result.message)
+    def test_rows_announce_label_identity_and_place_and_filter_by_workspace(self):
+        snapshot = recipe(("work", STUDY), ("play", GAMES))
+        first, second = restore.rows(snapshot)
+        self.assertEqual((first.identifier, first.label), ("alacritty:1", "Terminal work"))
+        self.assertIn("alacritty", first.app_ids)
+        self.assertEqual(second.placement["workspace_name"], GAMES)
+        self.assertEqual([row.identifier for row in restore.rows(snapshot, workspace=GAMES)], ["alacritty:2"])
         self.launch.assert_not_called()
 
-    def test_dry_run_has_no_desktop_side_effects(self):
-        self.assertTrue(self.launch_saved(dry_run=True).success)
-        self.assertTrue(restore.place_terminal(self.existing(), self.target, dry_run=True).success)
+    def test_a_missing_session_is_created_once_and_each_window_opened_and_moved_once(self):
+        windows, notes = self.restore(restore.rows(recipe(("work", STUDY), ("work", GAMES))))
+        self.assertEqual((sorted(windows), notes), ([41, 42], []))
+        self.create.assert_called_once()
+        self.assertEqual(sorted(self.moves), [(41, STUDY), (42, GAMES)])
+        self.assertEqual(self.launches[0], restore.terminal_command("work"))
+        self.assertIn("=work:", self.launches[0])
+
+    def test_attached_windows_are_taken_and_a_live_session_is_left_as_it_is(self):
+        self.live.add("work")
+        window = self.show(7, "Alacritty")
+        self.show(8, "Alacritty")  # Shows something else.
+        self.clients["work"] = [window["pid"]]
+        self.assertEqual(self.restore(restore.rows(recipe(("work", STUDY)))), ([7], []))
+        self.create.assert_not_called()
         self.launch.assert_not_called()
-        self.move.assert_not_called()
+        self.assertEqual(self.moves, [(7, STUDY)])
 
-    def test_no_place_launch_does_not_inspect_or_move_windows(self):
-        with patch.object(restore, "capture_shell") as capture:
-            self.assertTrue(self.launch_saved(place=False).success)
-        capture.assert_not_called()
-        self.move.assert_not_called()
+    def test_one_of_two_saved_windows_is_open_so_one_more_starts(self):
+        self.live.add("work")
+        self.clients["work"] = [self.show(7, "Alacritty")["pid"]]
+        windows, _ = self.restore(restore.rows(recipe(("work", STUDY), ("work", STUDY))))
+        self.assertEqual(sorted(windows), [7, 41])
+        self.launch.assert_called_once()
+
+    def test_a_window_that_does_not_appear_and_a_session_that_cannot_return_are_one_sentence_each(self):
+        rows = restore.rows(recipe(("silent", STUDY), ("broken", STUDY), ("work", STUDY)))
+        windows, notes = self.restore(rows)
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(notes, ["Terminal silent did not open",
+                                 "Terminal broken did not open: cannot create it"])
+
+    def test_tabs_come_back_without_conversations_and_dashboards_stay(self):
+        dashboard = {"profile": "example", "group": "project"}
+        saved = session("work", {"index": 0, "codex": {"session_id": CONVERSATION},
+                                 "conversation": {"provider": "codex", "session_id": CONVERSATION}},
+                        {"index": 1, "agent_deck": dashboard})
+        sockets = []
+        self.create.side_effect = lambda value: (sockets.append(tmux_server.on_workspace_socket(["tmux"])),
+                                                 self.recreate(value))[1]
+        snapshot = {**recipe(("work", STUDY), sessions=[saved]), "agent_deck": {}}
+        self.restore(restore.rows(snapshot))
+        panes = self.create.call_args.args[0]["windows"][0]["panes"]
+        self.assertEqual(panes, [{"index": 0}, {"index": 1, "agent_deck": dashboard}])
+        self.assertEqual(saved["windows"][0]["panes"][0]["codex"]["session_id"], CONVERSATION)
+        self.assertEqual(sockets, [["tmux", "-L", "default"]])
 
 
-    def test_ambiguous_pid_never_moves_either_window(self):
-        self.shell["windows"] = [self.window, dict(self.window, id=43)]
-        result = restore.place_terminal({"session": "work", "alacritty_pid": 123}, self.target)
-        self.assertFalse(result.success)
-        self.assertIn("ambiguous", result.message)
-        self.move.assert_not_called()
-        self.launch.assert_not_called()
-
-    def test_closed_window_is_not_retargeted_to_another_terminal(self):
-        client = self.existing()
-        self.shell["windows"] = [dict(self.window, id=43, pid=456)]
-        result = restore.place_terminal(client, self.target)
-        self.assertFalse(result.success)
-        self.assertIn("window 42 disappeared", result.message)
-        self.move.assert_not_called()
-
-    def test_normal_window_size_is_verified_not_just_workspace_and_monitor(self):
-        self.target["state"] = "normal"
-        self.window.update(self.target)
-        self.window["geometry"] = dict(self.target["geometry"], width=1000)
-        result = restore.place_terminal(self.existing(), self.target)
-        self.assertTrue(result.success, result.message)
-        self.assertEqual(self.window["geometry"], self.target["geometry"])
-        self.assertEqual([call.args[1]["workspace"] for call in self.move.call_args_list], [3])
+class AttachedClientTests(unittest.TestCase):
+    def test_attached_processes_come_from_the_clients_of_the_exact_session(self):
+        with patch.object(restore, "run", return_value="11\n12\n") as run, \
+                patch.object(restore, "_alacritty_ancestor", side_effect={11: 5, 12: None}.get):
+            self.assertEqual(restore.attached_pids("1"), {5})
+        self.assertEqual(run.call_args.args[0][:4], ["tmux", "list-clients", "-t", "=1:"])
 
 
 class WindowWitnessTests(unittest.TestCase):
