@@ -8,31 +8,19 @@ import os
 import re
 import shutil
 import socket
-import sys
 import time
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .desktop import (
-    serialized_identification,
-    cancel_expected_window,
-    capture_shell,
-    close_window,
-    desktop_topology_signature,
-    expect_window,
-    expected_window_status,
-    move_window_result,
-    remap_monitor,
-    remap_workspace,
-    workspace_names,
-    wait_for_scoped_handoff,
-)
-from .util import CommandError, atomic_json, environment_path, launch_graphical_service, runtime_home
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderRestoreError, ADVISORY_PREFIX, placement_accepted,
-                              native_handoff_token, placement_frame_matches)
+from . import steps
+from .browser_reconciliation import pair_windows
+from .desktop import serialized_identification, capture_shell, desktop_topology_signature, workspace_names
+from .util import atomic_json, launch_graphical_service, runtime_home
 
 
 _serialized_identification = serialized_identification()
@@ -40,10 +28,6 @@ _serialized_identification = serialized_identification()
 
 class BrowserUnavailable(RuntimeError):
     pass
-
-
-class BrowserProfileConnectionTimeout(BrowserUnavailable):
-    """The selected profile was launched but did not connect before the deadline."""
 
 
 class BrowserTransportUnavailable(BrowserUnavailable):
@@ -62,49 +46,21 @@ class _DeadlineExceeded(TimeoutError):
     pass
 
 
-class BrowserPlacementDeferred(BrowserUnavailable):
-    """Native-host transport failed before any placement was submitted."""
-
-
-class BrowserPlacementPending(BrowserUnavailable):
-    """The compositor accepted placement but has not verified its outcome."""
-    def __init__(self, message: str, request_id: str | None = None):
-        super().__init__(message)
-        self.request_id = request_id
-
-
-@dataclass(frozen=True)
-class BrowserRestoreResult:
-    message: str
-    success: bool = True
-    evidence: ProviderItemResult | None = field(default=None, compare=False)
-
-
 SUPPORTED_BROWSER_COMMANDS = {
     "google-chrome": "google-chrome",
 }
-BROWSER_PROTOCOL_VERSION = 2
+BROWSER_PROTOCOL_VERSION = 3
 BROWSER_REQUIRED_CAPABILITIES = {
     "list_windows",
     "restore_window",
-    "restore_status",
+    "finish_window",
     "identify_window",
-    "focus_window",
     "release_window_identification",
-    "scoped_creation_marker",
-    "exact_url_restore",
-    "exact_url_pending",
-    "reuse_only_groups",
-    "original_groups_required",
-    "unclaimed_original_guard",
-    "lazy_tab_restore",
     "exact_capture_identity",
     "native_mutation_status",
-    "reconciliation_reuse_only",
-    "preserve_native_fragment_navigation",
-    "asynchronous_restore_verification",
-    "cooperative_restore_abort",
 }
+CHROME_APP_IDS = ("google-chrome", "google-chrome.desktop")
+COMPANION_ID = "gnccboicpdhhhpdcogeleiegokieocmn"
 BROWSER_SETTLE_SECONDS = 2.0
 NATIVE_WINDOW_TIMEOUT = 5.0
 ACTIVE_TITLE_TIMEOUT = 1.5
@@ -228,8 +184,6 @@ def _request_path(
     if context is not None and context.mode == "startup":
         from .startup_control import check_abort
         check_abort(context)
-        if action == "restore_window":
-            payload = {**(payload or {}), "operation_context": context.to_dict()}
     request = json.dumps({"action": action, "payload": payload or {}}, separators=(",", ":"))
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     deadline = time.monotonic() + timeout
@@ -377,431 +331,29 @@ def browser_companion_info(profile: str, *, timeout: float = 10) -> dict[str, An
         time.sleep(min(.1, max(0, deadline - time.monotonic())))
 
 
-def ensure_browser_profiles(chrome: dict[str, Any], *, timeout: float = 15,
-                            workspace_switch: bool = False,
-                            unavailable: dict[str, str] | None = None) -> list[str]:
-    """Start selected profiles, suppressing native session replay for a scoped switch.
-
-    All missing profiles start together and share one deadline. With `unavailable`
-    a profile that cannot start or does not connect is recorded there; the others
-    still count. Without it any such profile raises.
-    """
-    required = {
-        str(profile.get("profile") or "Default")
-        for profile in chrome.get("profiles", [])
-    }
-    missing = required - set(connected_profiles())
-    if not missing:
-        return []
-
-    def refuse(name: str, message: str) -> None:
-        if unavailable is None:
-            raise BrowserUnavailable(message)
-        unavailable[name] = message
-        missing.discard(name)
-
-    launched: list[str] = []
-    for profile in chrome.get("profiles", []):
-        profile_name = str(profile.get("profile") or "Default")
-        if profile_name not in missing:
-            continue
-        app_id = _normalized_app_id(str(profile.get("app_id") or "google-chrome"))
-        command_name = SUPPORTED_BROWSER_COMMANDS.get(app_id)
-        command = shutil.which(command_name) if command_name else None
-        if command is None:
-            refuse(profile_name, f"cannot start unsupported browser app ID: {app_id}")
-            continue
-        profile_directory = str(profile.get("profile_directory") or "")
-        if not profile_directory:
-            if profile_name != "Default":
-                refuse(profile_name, f"Chrome profile {profile_name!r} has no saved profile directory; "
-                       "configure it in the companion options and save again")
-                continue
-            profile_directory = "Default"
-        try:
-            launch_graphical_service(
-                [
-                    command,
-                    f"--profile-directory={profile_directory}",
-                    "--no-startup-window" if workspace_switch else "--restore-last-session",
-                    # Owned startup already requests native recovery; do not
-                    # wait behind a crash bubble while creating replacements.
-                    "--hide-crash-restore-bubble",
-                ],
-                f"chrome-{profile_directory}",
-            )
-        except CommandError as error:
-            refuse(profile_name, str(error))
-            continue
-        launched.append(f"{command_name} ({profile_directory})")
-
-    deadline = time.monotonic() + timeout
-    exited = False
-    next_check = time.monotonic() + .5
-    while missing and time.monotonic() < deadline:
-        time.sleep(0.1)
-        missing -= set(connected_profiles())
-        if workspace_switch and launched and missing and time.monotonic() >= next_check:
-            # Linux Chrome without a background app quits after --no-startup-window.
-            # The launcher returns after exec, so no Chrome process means it has exited.
-            next_check = time.monotonic() + .5
-            try:
-                exited = not _chrome_process_present()
-            except BrowserUnavailable:
-                pass
-            if exited:
-                break
-    if missing:
-        message = ("Chrome companion did not connect for profile(s): " + ", ".join(sorted(missing))
-                   + ("; Chrome exited without a window" if exited else ""))
-        if unavailable is None:
-            raise BrowserProfileConnectionTimeout(message)
-        for name in missing:
-            unavailable[name] = f"Chrome companion did not connect for profile {name!r}"
-    return launched
-
-
-@dataclass(frozen=True)
-class BrowserBootstrap:
-    profile: str
-    directory: str
-    token: str
-    url: str
-    window_id: int
-    tab_id: int
-    native_id: int
-    pid: int
-    workspace: int
-    epoch: str
-
-
-def _bootstrap_inventory() -> tuple[dict, dict[int, dict]]:
-    from .lifecycle import _complete_native_inventory
-    shell = capture_shell(timeout=2)
-    try:
-        inventory = _complete_native_inventory(shell)
-    except CommandError as error:
-        raise BrowserUnavailable(str(error)) from error
-    if not isinstance(shell.get("enable_epoch"), str) or not shell["enable_epoch"]:
-        raise BrowserUnavailable("Chrome bootstrap requires the current GNOME window epoch")
-    return shell, inventory
-
-
-def _chrome_process_present() -> bool:
-    # A visible request can be redirected into a preexisting Chrome process.
-    # Refuse that path even if its windows are not currently visible or known.
-    browser_names = {"chrome", "google-chrome", "google-chrome-s", "chromium", "chromium-browse"}
-    try:
-        for process in Path("/proc").iterdir():
-            if not process.name.isdecimal():
-                continue
-            try:
-                if process.stat().st_uid != os.getuid():
-                    continue
-                name = (process / "comm").read_text().strip().casefold()
-                if name in browser_names:
-                    return True
-                try:
-                    executable = (process / "exe").readlink().name.casefold()
-                except (FileNotFoundError, PermissionError):
-                    continue
-                if executable.removesuffix(" (deleted)") in browser_names:
-                    return True
-            except FileNotFoundError:
-                continue  # Process exited during observation.
-    except OSError as error:
-        raise BrowserUnavailable("Cannot verify absence of existing Chrome processes") from error
-    return False
-
-
-def _bootstrap_windows(profile: str, directory: str | None) -> list[dict]:
-    captured = request_browser("capture", {"runtime_identity": True}, profile=profile, timeout=2)
-    if (not isinstance(captured, dict) or captured.get("profile") != profile
-            or (directory is not None and captured.get("profile_directory") != directory)
-            or not isinstance(captured.get("windows"), list)
-            or any(not isinstance(window, dict) or type(window.get("runtime_window_id")) is not int
-                   for window in captured["windows"])):
-        raise BrowserUnavailable("Chrome bootstrap cannot verify the exact companion inventory")
-    windows = captured["windows"]
-    if len({window["runtime_window_id"] for window in windows}) != len(windows):
-        raise BrowserUnavailable("Chrome bootstrap companion inventory has ambiguous window IDs")
-    return windows
-
-
-def _bootstrap_tab_id(window: dict, url: str) -> int | None:
-    tabs, identity = window.get("tabs"), window.get("runtime_identity")
-    if (window.get("type") != "normal" or window.get("incognito") is not False or window.get("groups") != []
-            or not isinstance(tabs, list) or len(tabs) != 1 or not isinstance(tabs[0], dict)
-            or tabs[0].get("url") != url or tabs[0].get("active") is not True
-            or tabs[0].get("pinned") is not False or tabs[0].get("group") is not None
-            or not isinstance(identity, dict) or identity.get("groups") != []):
-        return None
-    native_tabs = identity.get("tabs")
-    if (not isinstance(native_tabs, list) or len(native_tabs) != 1
-            or not isinstance(native_tabs[0], list) or len(native_tabs[0]) != 2
-            or type(native_tabs[0][0]) is not int or native_tabs[0][0] <= 0 or native_tabs[0][1] != -1):
-        return None
-    return native_tabs[0][0]
-
-
-# Chrome opens a command-line about:blank#fragment as chrome://newtab/, so the
-# bootstrap is a data page whose title carries its launch token into the native
-# window title. The about:blank form remains recognized for older windows.
-BOOTSTRAP_URL = re.compile(r"about:blank#wsctl-bootstrap-([0-9a-f]{32})"
-                           r"|data:text/html,<title>wsctl-bootstrap-([0-9a-f]{32})</title>")
-
-
-def bootstrap_url(token: str) -> str:
-    return f"data:text/html,<title>wsctl-bootstrap-{token}</title>"
-
-
-def _bootstrap_token(url: object) -> str | None:
-    match = BOOTSTRAP_URL.fullmatch(url) if isinstance(url, str) else None
-    return match and (match.group(1) or match.group(2))
-
-
-def is_bootstrap_url(url: object) -> bool:
-    return _bootstrap_token(url) is not None
-
-
-def _bootstrap_titled(window: dict, token: str) -> bool:
-    """Whether a native window shows the random title of this bootstrap page.
-
-    Chrome rewrites its process title over the environment block, so the
-    launch token cannot be read back from the browser process.
-    """
-    return f"wsctl-bootstrap-{token}" in str(window.get("title") or "")
-
-
-def _bootstrap_mismatch(windows: list[dict], visible: list[dict], url: str, token: str,
-                        inventory: dict, current: dict) -> str | None:
-    """Return why the launched bootstrap is not yet one exact owned window."""
-    if len(windows) != 1:
-        return f"Chrome bootstrap companion reports {len(windows)} windows instead of one"
-    if len(visible) != 1:
-        return f"Chrome bootstrap sees {len(visible)} native Chrome windows instead of one"
-    native_window = visible[0]
-    if _bootstrap_tab_id(windows[0], url) is None:
-        return "Chrome bootstrap window does not hold only its neutral tab"
-    if not _bootstrap_titled(native_window, token):
-        return "Chrome bootstrap native window does not show its launch title"
-    if (type(native_window.get("workspace")) is not int or native_window["id"] in inventory
-            or not any(window["id"] == native_window["id"] for window in current["windows"])):
-        return "Chrome bootstrap native window is not a new window on a workspace"
-    return None
-
-
-def _close_bootstrap(profile: str, blank: dict, authority_guard: Callable[[], None] | None,
-                     *, epoch: str | None = None) -> None:
-    """Close one unchanged bootstrap window.
-
-    The companion removes the legacy about:blank tab. It accepts no data page,
-    so GNOME closes that window. The caller has seen it as one unchanged tab,
-    and only that tab's random token can title exactly one native window.
-    """
-    native, shell = None, None
-    if not blank["url"].startswith("about:"):
-        shell = capture_shell(timeout=2)
-        if epoch is not None and shell.get("enable_epoch") != epoch:
-            raise BrowserUnavailable("GNOME window epoch changed")
-        token = _bootstrap_token(blank["url"])
-        titled = [window for window in _chrome_shell_windows([], shell)
-                  if f"wsctl-bootstrap-{token}" in str(window.get("title") or "")]
-        if len(titled) != 1 or type(titled[0].get("workspace")) is not int:
-            raise BrowserUnavailable("its native window is missing or ambiguous")
-        native = titled[0]
-    if authority_guard:
-        authority_guard()
-    if native is not None:
-        close_window(native["id"], workspace=native["workspace"],
-                     name=workspace_names(shell=shell)[native["workspace"]],
-                     pid=native["pid"], epoch=shell["enable_epoch"])
-        return
-    response = request_browser("dispose_bootstrap_window", blank, profile=profile, timeout=2)
-    if not isinstance(response, dict) or response.get("disposed") is not True:
-        raise BrowserUnavailable("the companion did not confirm disposal")
-
-
-def dispose_stale_bootstraps(profile: str, authority_guard: Callable[[], None]) -> int:
-    """Close unchanged bootstrap blanks while other windows keep the profile open.
-
-    The companion rechecks the exact tab. A refusal only leaves a blank behind.
-    """
-    disposed = 0
-    try:
-        windows = _bootstrap_windows(profile, None)
-        blanks = []
-        for window in windows:
-            tabs = window.get("tabs")
-            url = tabs[0].get("url") if isinstance(tabs, list) and len(tabs) == 1 and isinstance(tabs[0], dict) else None
-            if is_bootstrap_url(url) and (tab_id := _bootstrap_tab_id(window, url)) is not None:
-                blanks.append({"window_id": window["runtime_window_id"], "tab_id": tab_id, "url": url})
-        if len(blanks) == len(windows):
-            return 0
-    except BrowserUnavailable as error:
-        print(f"wsctl: Chrome bootstrap windows were not checked: {error}", file=sys.stderr, flush=True)
-        return 0
-    for blank in blanks:
-        authority_guard()
-        try:
-            _close_bootstrap(profile, blank, None)
-            disposed += 1
-        except (BrowserUnavailable, CommandError) as error:
-            print(f"wsctl: Chrome bootstrap window was kept: {error}", file=sys.stderr, flush=True)
-    return disposed
-
-
-def bootstrap_browser_profile(chrome: dict, *, timeout: float = 15,
-                              authority_guard: Callable[[], None] | None = None) -> BrowserBootstrap | None:
-    """Fallback for a cold scoped Chrome launch that exited without a companion.
-
-    Positive preconditions precede the visible launch. Any error after it is
-    an unresolved effect, even if the companion never connects.
-    """
-    profiles = chrome.get("profiles", [])
-    if len(profiles) != 1:
-        raise BrowserUnavailable("A cold visible Chrome bootstrap requires exactly one saved profile")
-    profile = str(profiles[0].get("profile") or "Default")
-    directory = str(profiles[0].get("profile_directory") or ("Default" if profile == "Default" else ""))
-    command_name = SUPPORTED_BROWSER_COMMANDS.get(_normalized_app_id(str(profiles[0].get("app_id") or "google-chrome")))
-    command = shutil.which(command_name) if command_name else None
-    if not command or not directory:
-        raise BrowserUnavailable("Chrome bootstrap has no supported saved profile directory")
-    connected = connected_profiles(strict_transport=True)
-    if profile in connected:
-        return None  # The background-only launch connected after its deadline.
-    shell, inventory = _bootstrap_inventory()
-    if connected or any(_looks_like_chrome(window) for window in inventory.values()) or _chrome_process_present():
-        raise BrowserUnavailable("Chrome is already running; open or reload the companion in the existing profile")
-    token = uuid.uuid4().hex
-    url = bootstrap_url(token)
-    if authority_guard:
-        authority_guard()
-    try:
-        launch_graphical_service([command, f"--profile-directory={directory}", "--new-window",
-                                  "--hide-crash-restore-bubble", url], f"chrome-{directory}",
-                                 workspace_launch=token)
-        deadline = time.monotonic() + timeout
-        detail = "Chrome companion did not connect"
-        while time.monotonic() < deadline:
-            if profile in connected_profiles():
-                try:
-                    current, native = _bootstrap_inventory()
-                    if current["enable_epoch"] != shell["enable_epoch"]:
-                        raise BrowserUnavailable("GNOME window epoch changed")
-                    visible = [window for window in native.values()
-                               if _looks_like_chrome(window) or _bootstrap_titled(window, token)]
-                    windows = _bootstrap_windows(profile, directory)
-                    detail = _bootstrap_mismatch(windows, visible, url, token, inventory, current)
-                    if detail is None:
-                        browser_window, native_window = windows[0], visible[0]
-                        return BrowserBootstrap(profile, directory, token, url, browser_window["runtime_window_id"],
-                                                _bootstrap_tab_id(browser_window, url), native_window["id"],
-                                                native_window.get("pid"), native_window["workspace"],
-                                                current["enable_epoch"])
-                except BrowserUnavailable as error:
-                    detail = str(error)
-            time.sleep(min(.1, max(0, deadline - time.monotonic())))
-        raise BrowserUnavailable(detail)
-    except (RuntimeError, OSError) as error:
-        raise ProviderRestoreError(f"Visible Chrome bootstrap has an unresolved effect: {error}. "
-                                   "Inspect the opened Chrome windows and companion before retrying.") from error
-
-
-def dispose_browser_bootstrap(bootstrap: BrowserBootstrap, window: dict, restore_token: str,
-                              *, timeout: float = 5, authority_guard: Callable[[], None] | None = None) -> None:
-    """Dispose only the unchanged, owned blank after a verified target restore."""
-    status = workspace_resume_status(bootstrap.profile, window, restore_token)
-    if status["window_id"] == bootstrap.window_id or status.get("workspace_placed") is not True:
-        raise BrowserUnavailable("Chrome bootstrap replacement is not a distinct verified placed window")
-    shell, native = _bootstrap_inventory()
-    if shell["enable_epoch"] != bootstrap.epoch:
-        raise BrowserUnavailable("Chrome bootstrap GNOME window epoch changed")
-    windows = _bootstrap_windows(bootstrap.profile, bootstrap.directory)
-    browser_window = next((item for item in windows if item["runtime_window_id"] == bootstrap.window_id), None)
-    native_window = native.get(bootstrap.native_id)
-    if browser_window is None and native_window is None:
-        return  # The user already closed the disposable window.
-    if (browser_window is None or native_window is None or _bootstrap_tab_id(browser_window, bootstrap.url) != bootstrap.tab_id
-            or native_window.get("pid") != bootstrap.pid or native_window.get("workspace") != bootstrap.workspace
-            or not _bootstrap_titled(native_window, bootstrap.token)):
-        raise BrowserUnavailable("Chrome bootstrap window changed; inspect and close it manually if appropriate")
-    replacement = workspace_resume_status(bootstrap.profile, window, restore_token, expected_window_id=status["window_id"])
-    if replacement.get("workspace_placed") is not True:
-        raise BrowserUnavailable("Chrome bootstrap replacement is no longer verified")
-    try:
-        _close_bootstrap(bootstrap.profile, {"window_id": bootstrap.window_id, "tab_id": bootstrap.tab_id,
-                                             "url": bootstrap.url}, authority_guard, epoch=bootstrap.epoch)
-    except (BrowserUnavailable, CommandError) as error:
-        raise BrowserUnavailable(f"Chrome bootstrap disposal was not confirmed: {error}") from error
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        current, observed = _bootstrap_inventory()
-        if current["enable_epoch"] != bootstrap.epoch:
-            raise BrowserUnavailable("GNOME epoch changed during Chrome bootstrap disposal")
-        if bootstrap.native_id not in observed:
-            # Check the replacement survives closing the last disposable window.
-            settled = workspace_resume_status(bootstrap.profile, window, restore_token,
-                                               expected_window_id=status["window_id"])
-            if settled.get("workspace_placed") is not True:
-                raise BrowserUnavailable("Chrome bootstrap replacement placement was lost during disposal")
-            return
-        time.sleep(min(.1, max(0, deadline - time.monotonic())))
-    raise BrowserUnavailable("Chrome bootstrap window disappearance was not verified")
-
-
 def _browser_session_signature(windows: Any, profile: str) -> str:
     if not isinstance(windows, list) or any(
         not isinstance(window, dict) or not isinstance(window.get("id"), int)
         for window in windows
     ):
         raise BrowserUnavailable(f"Chrome returned an invalid window list for profile {profile!r}")
-    # Loading flags, titles, focus and desktop geometry can change indefinitely
-    # after Chrome has restored its session. Only membership and ordered tab
-    # identity matter here; exact loaded URLs are verified during restore.
-    identity = [
-        {
-            "id": window["id"],
-            "signature": window.get("full_signature", window.get("signature")),
-            "tabs": window.get("tabs"),
-        }
-        for window in sorted(windows, key=lambda window: window["id"])
-    ]
+    # Loading flags, titles, focus and geometry change long after the session is back.
+    identity = [{"id": window["id"], "tabs": window.get("tabs")}
+                for window in sorted(windows, key=lambda window: window["id"])]
     return json.dumps(identity, sort_keys=True, separators=(",", ":"))
 
 
-def wait_for_browser_settle(
-    profiles: set[str],
-    *,
-    timeout: float = 15,
-    stable_for: float = BROWSER_SETTLE_SECONDS,
-) -> None:
-    """Wait until Chrome's native session restoration stops changing windows."""
-    if not profiles:
-        return
-    deadline = time.monotonic() + max(0.0, timeout)
-    previous: dict[str, str] = {}
-    stable_since: dict[str, float] = {}
-    while True:
-        now = time.monotonic()
-        for profile in sorted(profiles):
-            windows = request_browser("list_windows", {}, profile=profile, timeout=2)
-            value = _browser_session_signature(windows, profile)
-            if previous.get(profile) != value:
-                previous[profile] = value
-                stable_since[profile] = now
-        if all(now - stable_since.get(profile, now) >= stable_for for profile in profiles):
-            return
-        if now >= deadline:
-            unsettled = sorted(
-                profile for profile in profiles
-                if now - stable_since.get(profile, now) < stable_for
-            )
-            raise BrowserUnavailable(
-                "Chrome session restoration did not settle for profile(s): "
-                + ", ".join(unsettled)
-            )
-        time.sleep(0.1)
+BOOTSTRAP_URL = re.compile(r"about:blank#wsctl-bootstrap-([0-9a-f]{32})"
+                           r"|data:text/html,<title>wsctl-bootstrap-([0-9a-f]{32})</title>")
+
+
+def bootstrap_url(token: str) -> str:
+    """The page a restored window starts with; its title names the window at once."""
+    return f"data:text/html,<title>wsctl-bootstrap-{token}</title>"
+
+
+def is_bootstrap_url(url: object) -> bool:
+    return isinstance(url, str) and BOOTSTRAP_URL.fullmatch(url) is not None
 
 
 def _normalized_app_id(value: str) -> str:
@@ -843,7 +395,7 @@ def _release_window_identification(profile: str, identification: dict[str, Any])
         return  # The title match created nothing in Chrome.
     result = request_browser(
         "release_window_identification",
-        {**identification, "focus": False},
+        identification,
         profile=profile,
         timeout=2,
     )
@@ -869,23 +421,13 @@ def _unique_active_title(profile: str, chrome_window_id: int, timeout: float) ->
     return title
 
 
-def _match_active_title(
-    *,
-    profile: str,
-    chrome_window_id: int,
-    app_id: str,
-    timeout: float,
-    authority_guard: Callable[[], None] | None,
-) -> int | None:
+def _match_active_title(*, profile: str, chrome_window_id: int, app_id: str, timeout: float) -> int | None:
     """Find a normal window by its title alone; None means only a marker can tell.
 
     A marker tab makes Chrome activate its window, which can switch the workspace.
-    Only authority_guard exceptions propagate.
     """
     deadline = time.monotonic() + min(ACTIVE_TITLE_TIMEOUT, timeout)
     title = _unique_active_title(profile, chrome_window_id, timeout)
-    if authority_guard:
-        authority_guard()
     if title is None:
         return None
     consecutive_id: int | None = None
@@ -897,17 +439,26 @@ def _match_active_title(
             ]
         except Exception:
             return None
-        if authority_guard:
-            authority_guard()
         matches = [native_id for native_id, shown in titled
                    if shown == title or shown.startswith(title + " - ")]
         native_id = matches[0] if len(matches) == 1 else None
         if native_id is not None and native_id == consecutive_id:
-            confirmed = _unique_active_title(profile, chrome_window_id, timeout)
-            if authority_guard:
-                authority_guard()
-            return native_id if confirmed == title else None
+            return native_id if _unique_active_title(profile, chrome_window_id, timeout) == title else None
         consecutive_id = native_id
+        time.sleep(0.05)
+    return None
+
+
+def _stable_window(app_id: str, matches: Callable[[list[dict]], list[dict]], timeout: float) -> int | None:
+    """The GNOME window that two samples in a row name alone."""
+    deadline = time.monotonic() + timeout
+    consecutive_id: int | None = None
+    while time.monotonic() < deadline:
+        candidates = matches(_shell_browser_windows(capture_shell(), app_id))
+        window_id = int(candidates[0]["id"]) if len(candidates) == 1 else None
+        if window_id is not None and window_id == consecutive_id:
+            return window_id
+        consecutive_id = window_id
         time.sleep(0.05)
     return None
 
@@ -919,95 +470,26 @@ def _identify_native_window(
     app_id: str,
     window_type: str = "normal",
     timeout: float = NATIVE_WINDOW_TIMEOUT,
-    preserve_focus: bool = False,
-    authority_guard: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    if authority_guard:
-        authority_guard()
     token = uuid.uuid4().hex
     if window_type == "popup":
-        identification = {"window_id": chrome_window_id, "marker_tab_id": None,
-                          "previous_active_tab_id": None, "token": token,
-                          "strategy": "focused_popup"}
-        matched = False
-        try:
-            # Chrome may silently create a requested tab in a normal window even
-            # when tabs.create receives a popup windowId. Never navigate or add a
-            # marker to a popup: it may contain a non-recoverable blob/payment
-            # document. Focus plus the popup's active title gives us a safe exact
-            # native mapping without touching its tab contents.
-            if preserve_focus:
-                summaries = request_browser("list_windows", profile=profile, timeout=2)
-                summary = next((item for item in summaries if item.get("id") == chrome_window_id), None)
-                if not summary or not summary.get("focused"):
-                    raise BrowserUnavailable("Inactive Chrome popup cannot be captured without changing desktop focus; checkpoint preserved")
-            else:
-                summary = request_browser("focus_window", {"window_id": chrome_window_id, "token": token}, profile=profile, timeout=2)
-            if authority_guard:
-                authority_guard()
-            if not isinstance(summary, dict):
-                raise BrowserUnavailable("Chrome returned an invalid popup summary")
-            expected_title = str(summary.get("active_title") or "").casefold()
-            identification = {
-                "window_id": chrome_window_id,
-                "marker_tab_id": None,
-                "previous_active_tab_id": None,
-                "token": token,
-                "strategy": "focused_popup",
-            }
-            deadline = time.monotonic() + timeout
-            consecutive_id: int | None = None
-            consecutive_samples = 0
-            attempt = 0
-            while time.monotonic() < deadline:
-                candidates = _shell_browser_windows(capture_shell(), app_id)
-                if authority_guard:
-                    authority_guard()
-                titled = [
-                    window for window in candidates
-                    if expected_title and expected_title in str(window.get("title") or "").casefold()
-                ]
-                active = [window for window in titled if window.get("active")]
-                matches = active if len(active) == 1 else []
-                if len(matches) == 1:
-                    window_id = int(matches[0]["id"])
-                    if window_id == consecutive_id:
-                        consecutive_samples += 1
-                    else:
-                        consecutive_id = window_id
-                        consecutive_samples = 1
-                    if consecutive_samples >= 2:
-                        matched = True
-                        return window_id, identification
-                else:
-                    consecutive_id = None
-                    consecutive_samples = 0
-                attempt += 1
-                if attempt % 10 == 0 and not preserve_focus:
-                    if authority_guard:
-                        authority_guard()
-                    request_browser(
-                        "focus_window",
-                        {"window_id": chrome_window_id, "token": token},
-                        profile=profile,
-                        timeout=2,
-                    )
-                    if authority_guard:
-                        authority_guard()
-                time.sleep(0.05)
+        # A popup may hold a non-recoverable document, so it gets no marker tab:
+        # only the focused one can be told by its title.
+        summaries = request_browser("list_windows", profile=profile, timeout=2)
+        summary = next((item for item in summaries if item.get("id") == chrome_window_id), None)
+        if not summary or not summary.get("focused"):
+            raise BrowserUnavailable("Inactive Chrome popup cannot be captured without changing desktop focus; checkpoint preserved")
+        title = str(summary.get("active_title") or "").casefold()
+        native_id = _stable_window(app_id, lambda windows: [
+            window for window in windows
+            if title and window.get("active") and title in str(window.get("title") or "").casefold()
+        ], timeout)
+        if native_id is None:
             raise BrowserUnavailable("focused Chrome popup did not map to one GNOME window")
+        return native_id, {"window_id": chrome_window_id, "token": token, "strategy": "active_title"}
 
-        finally:
-            if not matched and not preserve_focus:
-                try:
-                    _release_window_identification(profile, identification)
-                except BrowserUnavailable:
-                    pass
-
-    native_id = _match_active_title(
-        profile=profile, chrome_window_id=chrome_window_id, app_id=app_id,
-        timeout=timeout, authority_guard=authority_guard,
-    )
+    native_id = _match_active_title(profile=profile, chrome_window_id=chrome_window_id,
+                                    app_id=app_id, timeout=timeout)
     if native_id is not None:
         return native_id, {"window_id": chrome_window_id, "token": token,
                            "marker_tab_id": None, "strategy": "active_title"}
@@ -1017,252 +499,27 @@ def _identify_native_window(
     identification = {"window_id": chrome_window_id, "token": token}
     matched = False
     try:
-        if authority_guard:
-            authority_guard()
-        response = request_browser(
-            "identify_window",
-            {**identification, "focus": not preserve_focus},
-            profile=profile,
-            timeout=min(2.0, timeout),
-        )
-        if authority_guard:
-            authority_guard()
+        response = request_browser("identify_window", identification, profile=profile, timeout=min(2.0, timeout))
         if (not isinstance(response, dict) or type(response.get("window_id")) is not int
                 or response["window_id"] != chrome_window_id or response.get("token") != token):
             raise BrowserUnavailable("Chrome returned an invalid window identification")
         identification = response
-        deadline = time.monotonic() + timeout
-        consecutive_id: int | None = None
-        consecutive_samples = 0
-        attempt = 0
-        while time.monotonic() < deadline:
-            marked = [
-                window for window in _shell_browser_windows(capture_shell(), app_id)
-                if token in str(window.get("title") or "")
-            ]
-            if authority_guard:
-                authority_guard()
-            active = [window for window in marked if window.get("active")]
-            # A private UUID also binds a window on an inactive workspace,
-            # where Mutter will not make Chrome's focus request active.
-            candidates = active if active else marked
-            if len(candidates) == 1:
-                window_id = int(candidates[0]["id"])
-                if window_id == consecutive_id:
-                    consecutive_samples += 1
-                else:
-                    consecutive_id = window_id
-                    consecutive_samples = 1
-                if consecutive_samples >= 2:
-                    matched = True
-                    return window_id, identification
-            else:
-                consecutive_id = None
-                consecutive_samples = 0
-            attempt += 1
-            if attempt % 10 == 0 and not preserve_focus:
-                if authority_guard:
-                    authority_guard()
-                request_browser(
-                    "focus_window",
-                    {"window_id": chrome_window_id, "token": token},
-                    profile=profile,
-                    timeout=2,
-                )
-                if authority_guard:
-                    authority_guard()
-            time.sleep(0.05)
-        raise BrowserUnavailable("focused Chrome window did not map to one GNOME window")
+
+        def marked(windows):
+            found = [window for window in windows if token in str(window.get("title") or "")]
+            return [window for window in found if window.get("active")] or found
+
+        native_id = _stable_window(app_id, marked, timeout)
+        if native_id is None:
+            raise BrowserUnavailable("marked Chrome window did not map to one GNOME window")
+        matched = True
+        return native_id, identification
     finally:
         if not matched:
             try:
                 _release_window_identification(profile, identification)
             except BrowserUnavailable:
                 pass  # Identification still fails; the companion retains its lease.
-
-
-@_serialized_identification
-def _learn_native_pair(
-    *,
-    profile: str,
-    chrome_window_id: int,
-    app_id: str,
-    authority_guard: Callable[[], None] | None = None,
-) -> None:
-    """Identify a window the restore will not move, only to remember its native window.
-
-    A marker, if one was needed, is released at once. Every failure is ignored: the item's evidence
-    must not depend on this extra, best-effort step.
-    """
-    try:
-        native_id, identification = _identify_native_window(
-            profile=profile, chrome_window_id=chrome_window_id, app_id=app_id, preserve_focus=True,
-            **({"authority_guard": authority_guard} if authority_guard else {}),
-        )
-    except Exception:
-        return
-    # A marker lease left behind would hold back the URL checks of the windows after this one.
-    for attempt in range(2):
-        try:
-            _release_window_identification(profile, identification)
-            break
-        except Exception:
-            if attempt:
-                return
-    _remember_native_pairs([(profile, chrome_window_id, native_id)])
-
-
-@_serialized_identification
-def _place_browser_window(
-    *,
-    profile: str,
-    chrome_window_id: int,
-    app_id: str,
-    placement: dict[str, Any],
-    window_type: str = "normal",
-    timeout: float = NATIVE_WINDOW_TIMEOUT,
-    authority_guard: Callable[[], None] | None = None,
-    content_guard: Callable[[], None] | None = None,
-    require_current_workspace: bool = False,
-    workspace_switch: bool = False,
-    observe_current_placement: bool = False,
-) -> bool:
-    from . import operations
-    owner = operations.current()
-    if owner is not None and owner.mode == "startup":
-        from .startup_control import check_abort
-        check_abort(owner)
-    identification: dict[str, Any] | None = None
-    released = False
-    try:
-        if authority_guard:
-            authority_guard()
-        try:
-            native_id, identification = _identify_native_window(
-                profile=profile,
-                chrome_window_id=chrome_window_id,
-                app_id=app_id,
-                window_type=window_type,
-                timeout=timeout,
-                # UUID title markers bind normal windows on inactive workspaces.
-                # Focusing one here would interrupt another native configure.
-                preserve_focus=window_type != "popup",
-                **({"authority_guard": authority_guard} if authority_guard else {}),
-            )
-            # The stable native ID now owns the mapping. Restore any original tab
-            # before resizing, so marker cleanup cannot change the client's frame
-            # after it has been handed to an inactive workspace.
-            _release_window_identification(profile, identification)
-            _remember_native_pairs([(profile, chrome_window_id, native_id)])
-        except BrowserTransportUnavailable as error:
-            raise BrowserPlacementDeferred(str(error)) from error
-        released = True
-        if authority_guard:
-            authority_guard()
-        shell_before = capture_shell()
-        if authority_guard:
-            authority_guard()
-        if "staged_placement_handoff" not in shell_before.get("capabilities", []):
-            raise BrowserUnavailable("GNOME staged placement handoff capability is unavailable")
-        if content_guard:
-            try:
-                content_guard()  # Revalidate after any transient identification tab is gone.
-            except BrowserTransportUnavailable as error:
-                raise BrowserPlacementDeferred(str(error)) from error
-        if workspace_switch or observe_current_placement:
-            current = next((item for item in shell_before.get("windows", []) if item.get("id") == native_id), None)
-            if current is None:
-                raise BrowserUnavailable("The Chrome window disappeared before placement")
-            if placement_frame_matches(current, placement):
-                return True
-            if require_current_workspace and current.get("workspace") != placement["workspace"]:
-                raise BrowserUnavailable("The previously reopened Chrome window is on another workspace")
-        result = move_window_result(native_id, dict(placement, stage_before_handoff=True))
-        if authority_guard:
-            authority_guard()
-        if not placement_accepted(result):
-            return False
-        if result.get("status") == "verified":
-            return True
-        token = native_handoff_token(result)
-        if not token:
-            raise BrowserUnavailable("GNOME accepted placement without owning its final workspace handoff")
-        if workspace_switch:
-            try:
-                if wait_for_scoped_handoff(token, time.monotonic() + timeout):
-                    return True
-            except CommandError as error:
-                raise BrowserUnavailable(str(error)) from error
-        raise BrowserPlacementPending("Saved placement is owned by GNOME; awaiting compositor verification after unlock", token)
-    finally:
-        if identification is not None and not released:
-            try:
-                _release_window_identification(profile, identification)
-            except BrowserUnavailable:
-                pass
-
-
-def workspace_redirect_evidence(window: dict, status: dict) -> tuple:
-    from .browser_reconciliation import claimed_redirects
-    try:
-        return claimed_redirects(window, status.get("url_redirects", []))
-    except (ValueError, KeyError, TypeError) as error:
-        raise BrowserUnavailable(str(error)) from error
-
-
-def workspace_resume_status(profile: str, window: dict, restore_token: str, *,
-                            expected_window_id: int | None = None) -> dict:
-    """Observe a live marker-bound claim without a creation-capable request."""
-    payload = {"restore_token": restore_token, "marker": _workspace_marker(restore_token),
-               "window": window, "workspace_resume": True}
-    if expected_window_id is not None:
-        payload["expected_window_id"] = expected_window_id
-    status = request_browser("restore_status", payload, profile=profile, timeout=2)
-    if (not isinstance(status, dict) or status.get("workspace_resume_verified") is not True
-            or status.get("exists") is not True or status.get("created") is not True
-            or type(status.get("window_id")) is not int or status["window_id"] <= 0
-            or (expected_window_id is not None and status["window_id"] != expected_window_id)
-            or status.get("urls_restored") is not True or status.get("group_warnings") != []
-            or type(status.get("workspace_placed")) is not bool):
-        raise BrowserUnavailable("Previous Chrome restore has no verified exact live claim; no window was opened")
-    workspace_redirect_evidence(window, status)
-    return status
-
-
-def resume_workspace_placement(*, profile: str, window: dict, restore_token: str, app_id: str,
-                               placement: dict, expected_window_id: int,
-                               authority_guard: Callable[[], None]) -> ProviderItemResult:
-    """Recover only the window already claimed by an interrupted scoped restore."""
-    authority_guard()
-    if "workspace_resume_status" not in browser_companion_info(profile).get("capabilities", []):
-        raise BrowserUnavailable("Reload the Chrome companion to verify the interrupted workspace claim")
-    authority_guard()
-    status = workspace_resume_status(profile, window, restore_token, expected_window_id=expected_window_id)
-    window_id = status["window_id"]
-    redirects = workspace_redirect_evidence(window, status)
-
-    def content_guard():
-        authority_guard()
-        current = workspace_resume_status(profile, window, restore_token, expected_window_id=window_id)
-        if (current["workspace_placed"] != status["workspace_placed"]
-                or workspace_redirect_evidence(window, current) != redirects):
-            raise BrowserUnavailable("Chrome workspace placement claim changed; retry its exact observation")
-        authority_guard()
-
-    authority_guard()
-    if not _place_browser_window(
-            profile=profile, chrome_window_id=window_id, app_id=app_id, placement=placement,
-            window_type=str(window.get("type") or "normal"), workspace_switch=True,
-            require_current_workspace=status["workspace_placed"], authority_guard=authority_guard,
-            content_guard=content_guard):
-        raise BrowserUnavailable("Existing Chrome workspace claim could not be placed")
-    content_guard()
-    verified = PhaseEvidence(EvidenceState.VERIFIED)
-    return ProviderItemResult("chrome", f"{profile}/{window['id']}", verified, verified, verified,
-                              created=False, reused=True,
-                              attention=((ADVISORY_PREFIX + "Site redirected a saved tab; original checkpoint retained",)
-                                         if redirects else ()),
-                              chrome_redirects=redirects, chrome_window_id=window_id)
 
 
 @_serialized_identification
@@ -1297,7 +554,7 @@ def _attach_desktop_placements(
             native_id, identification = _identify_native_window(
                 profile=str(profile.get("profile") or "Default"), chrome_window_id=runtime_id,
                 app_id=str(profile.get("app_id") or "google-chrome"),
-                window_type=str(window.get("type") or "normal"), preserve_focus=True,
+                window_type=str(window.get("type") or "normal"),
             )
             if native_id not in native_by_id or native_id in used_shell:
                 raise BrowserUnavailable("Chrome capture identity changed or mapped multiple windows to one native window")
@@ -1748,288 +1005,208 @@ def browser_windows(chrome: dict[str, Any]) -> list[tuple[dict[str, Any], dict[s
     ]
 
 
-def restore_browser(
-    chrome: dict[str, Any],
-    *,
-    workspace: str | None = None,
-    place: bool = True,
-    dry_run: bool = False,
-    restore_token_prefix: str | None = None,
-    restore_catalog: dict[str, Any] | None = None,
-    recreate_window: bool = False,
-    observe_current_placement: bool = False,
-    authority_guard: Callable[[], None] | None = None,
-    workspace_switch: bool = False,
-    allow_root_redirects: bool = False,
-) -> list[BrowserRestoreResult]:
-    selected = [
-        (profile, window)
-        for profile, window in browser_windows(chrome)
-        if workspace is None or str(window.get("workspace") or "").casefold() == workspace.casefold()
-    ]
-    selected.sort(key=lambda item: bool(item[1].get("focused")))
-    if not selected:
-        return []
 
-    if workspace_switch:
-        if not workspace or not restore_token_prefix or not place:
-            raise ValueError("Workspace switches require a named workspace, a stable token, and placement")
-        if not dry_run:
-            for name in {str(profile.get("profile") or "Default") for profile, _ in selected}:
-                if "workspace_switch" not in browser_companion_info(name).get("capabilities", []):
-                    raise BrowserUnavailable(f"Reload the Chrome companion for {name!r} before switching workspaces")
-    actions: list[BrowserRestoreResult] = []
-    operation_token_prefix = restore_token_prefix or uuid.uuid4().hex
-    catalogs: dict[str, list[dict[str, Any]]] = {}
-    for profile, window in browser_windows(restore_catalog if restore_catalog is not None else chrome):
-        profile_name = str(profile.get("profile") or "Default")
-        label = str(window.get("id") or "window")
-        catalogs.setdefault(profile_name, []).append({
-            "restore_token": f"{operation_token_prefix}:{profile_name}:{label}",
-            "window": window,
-        })
-    place_requested = place
-    for profile, window in selected:
-        profile_name = str(profile.get("profile") or "Default")
-        tab_count = len(window.get("tabs", []))
-        label = str(window.get("id") or "window")
-        if dry_run:
-            actions.append(BrowserRestoreResult(
-                f"restore Chrome {profile_name}/{label} ({tab_count} tabs)",
-            ))
-            continue
 
-        if authority_guard:
-            authority_guard()
-        placement = browser_window_placement(window)
-        # A window that could not be told apart from a sibling when saved has no
-        # known placement: its tabs are restored where Chrome opens it.
-        unplaced = place_requested and placement is None and window.get("placement_ambiguous") is True
-        place = place_requested and not unplaced
-        app_id = str(window.get("app_id") or profile.get("app_id") or "google-chrome")
-        expectation = None
-        creation_token = None
-        paired = "_reconcile_window_id" in window
-        if not dry_run and not (paired or workspace_switch or recreate_window):
-            actions.append(BrowserRestoreResult(
-                f"Chrome {profile_name}/{label} has no paired native window; nothing is created or navigated",
-                False,
-            ))
-            continue
-        if place and placement:
-            placement = remap_monitor(remap_workspace(placement))
-            if recreate_window:
-                creation_token = uuid.uuid4().hex
-                if authority_guard:
-                    authority_guard()
-                expectation = expect_window(
-                    app_id,
-                    placement,
-                    title=f"wsctl-create:{creation_token} - Google Chrome",
-                )
-                if not expectation:
-                    actions.append(BrowserRestoreResult(
-                        f"Chrome {profile_name}/{label} was not restored: GNOME placement is unavailable",
-                        False,
-                    ))
-                    continue
-        elif place:
-            actions.append(BrowserRestoreResult(
-                f"Chrome {profile_name}/{label} was not restored: no desktop placement was saved",
-                False,
-            ))
-            continue
-        restore_token = f"{operation_token_prefix}:{profile_name}:{label}"
+_RESTORABLE_TYPES = {"normal", "popup"}
 
+
+def _label(window: dict[str, Any]) -> str:
+    title = _active_title(window).strip()
+    return f'Chrome window "{title[:60]}"' if title else "Chrome window"
+
+
+def _app_ids(profile: dict[str, Any], window: dict[str, Any]) -> tuple[str, ...]:
+    if window.get("type") != "popup":
+        return CHROME_APP_IDS
+    # A popup that the companion opens has an identity of its own, not Chrome's.
+    directory = str(profile.get("profile_directory") or "Default").replace(" ", "_")
+    return (*CHROME_APP_IDS, f"chrome-{COMPANION_ID}-{directory}".casefold())
+
+
+def _shows_title(window: dict[str, Any], title: str) -> bool:
+    shown = str(window.get("title") or "")
+    # A popup's title has no suffix.
+    return bool(title) and _looks_like_chrome(window) and (
+        shown in (title, title + CHROME_TITLE_SUFFIX)
+        or (shown.startswith(title + " - ") and shown.endswith(CHROME_TITLE_SUFFIX)))
+
+
+@dataclass
+class _Started:
+    """A connected profile: what it had open, and the window wsctl started it with."""
+    windows: list[dict[str, Any]]
+    spare: list[str]  # The token of that window until a saved one takes it.
+
+
+def _start_profile(profile: dict[str, Any], replay: bool, desk: steps.Desktop) -> _Started:
+    name = str(profile.get("profile") or "Default")
+    started = None
+    if name not in connected_profiles():
+        app_id = _normalized_app_id(str(profile.get("app_id") or "google-chrome"))
+        command_name = SUPPORTED_BROWSER_COMMANDS.get(app_id)
+        command = shutil.which(command_name) if command_name else None
+        if command is None:
+            raise steps.NotDone("Chrome is not installed")
+        directory = str(profile.get("profile_directory") or ("Default" if name == "Default" else ""))
+        if not directory:
+            raise steps.NotDone("the directory of its Chrome profile was not saved")
+        started = uuid.uuid4().hex
+        desk.check()
+        # A closed Chrome without a window exits at once, so it starts with one:
+        # its own session, or the marker page that the first saved window takes.
+        launch_graphical_service([
+            command, f"--profile-directory={directory}", "--hide-crash-restore-bubble",
+            *(["--restore-last-session"] if replay else ["--new-window", bootstrap_url(started)]),
+        ], f"chrome-{directory}")
+
+    def ready() -> bool | None:
+        if name not in connected_profiles():
+            return None
         try:
-            if authority_guard:
-                authority_guard()
-            catalog = catalogs[profile_name]
-            if window.get("_preserve_current_content"):
-                catalog = [entry for entry in catalog if entry["window"].get("_preserve_current_content")]
-            result = request_browser(
-                "recreate_window" if recreate_window else "restore_window",
-                {
-                    "window": window,
-                    "place_expected": workspace_switch or bool(expectation),
-                    "restore_token": restore_token,
-                    "restore_catalog": catalog,
-                    "creation_token": creation_token,
-                    **({"workspace_switch": True, "marker": _workspace_marker(restore_token)} if workspace_switch else {}),
-                    **({"allow_root_redirects": True} if workspace_switch and allow_root_redirects else {}),
-                    **({"reuse_only": True, "expected_window_id": window["_reconcile_window_id"]} if paired else {}),
-                    **({"preserve_current_content": True} if window.get("_preserve_current_content") else {}),
-                },
-                profile=profile_name,
-            )
-            if authority_guard:
-                authority_guard()
-        except Exception:
-            if expectation:
-                cancel_expected_window(expectation)
-            raise
+            info = request_browser("ping", profile=name, timeout=2)
+        except BrowserUnavailable:
+            return None
+        if info.get("activation_pending"):
+            return None
+        if (int(info.get("protocol_version") or 0) < BROWSER_PROTOCOL_VERSION
+                or not BROWSER_REQUIRED_CAPABILITIES.issubset(info.get("capabilities", ()))):
+            raise steps.NotDone("the Chrome companion needs a reload")
+        return True
 
-        if not isinstance(result, dict) or not isinstance(result.get("window_id"), int):
-            if expectation:
-                cancel_expected_window(expectation)
-            raise BrowserUnavailable("Chrome did not identify the restored browser window")
-        urls_verified = result.get("urls_restored") is True
-        redirects = workspace_redirect_evidence(window, result) if result.get("url_redirects") else ()
-        if redirects and (not workspace_switch or not allow_root_redirects or not urls_verified or result.get("created") is not True):
-            raise BrowserUnavailable("Chrome redirects were not tied to a created workspace window")
-        content_preserved = (result.get("content_preserved") is True
-                             and result.get("content_basis") == "current-native-session"
-                             and result.get("created") is False and result.get("reused") is True)
-        content_verified = urls_verified or content_preserved
-        urls_waiting = not urls_verified and result.get("urls_pending") is True
-        reused = bool((result or {}).get("reused"))
-        expectation_placed = not expectation or reused
-        if expectation and (reused or not content_verified):
-            cancel_expected_window(expectation)
-        elif expectation:
-            for _ in range(50):
-                status = expected_window_status(expectation)
-                if status == "placed":
-                    expectation_placed = True
-                    break
-                if status in {"expired", "cancelled", "failed", "unknown"}:
-                    break
-                time.sleep(0.1)
-            if not expectation_placed:
-                cancel_expected_window(expectation)
-        placed = not place
-        placement_waiting = False
-        pending_request = None
-        placement_error = None
-        def redirect_guard():
-            if authority_guard:
-                authority_guard()
-            status = workspace_resume_status(profile_name, window, restore_token,
-                                             expected_window_id=result["window_id"])
-            if workspace_redirect_evidence(window, status) != redirects:
-                raise BrowserUnavailable("Chrome redirected tab evidence changed before placement")
-        def preservation_guard():
-            from .browser_reconciliation import verify_navigation_reconciliation, ReconciliationRequired
-            if authority_guard:
-                authority_guard()
-            if window.get("_preserve_current_content"):
-                try:
-                    # Only the window about to move must still exist; content and
-                    # other windows may change while pages load.
-                    verify_navigation_reconciliation(
-                        restore_catalog or chrome,
-                        {profile_name: request_browser("capture", {"runtime_identity": True},
-                                                       profile=profile_name, timeout=2)},
-                        profile_name, window.get("_reconcile_window_id"))
-                except ReconciliationRequired as error:
-                    raise BrowserUnavailable(str(error)) from error
-            status = request_browser("restore_status", {"restore_token": restore_token}, profile=profile_name, timeout=2)
-            if authority_guard:
-                authority_guard()
-            if (not isinstance(status, dict) or status.get("exists") is not True
-                    or status.get("window_id") != result["window_id"]
-                    or status.get("content_preserved") is not True
-                    or status.get("content_basis") != "current-native-session"):
-                raise BrowserUnavailable("Current Chrome content changed; placement was not submitted")
-        if place and placement and (not workspace_switch or content_verified) and (
-                not paired or (content_verified and not result.get("group_warnings"))):
-            try:
-                placed = _place_browser_window(
-                    profile=profile_name,
-                    chrome_window_id=result["window_id"],
-                    app_id=app_id,
-                    placement=placement,
-                    window_type=str(window.get("type") or "normal"),
-                    **({"authority_guard": authority_guard} if authority_guard else {}),
-                    **({"observe_current_placement": True} if observe_current_placement else {}),
-                    **({"content_guard": preservation_guard} if content_preserved else
-                       {"content_guard": redirect_guard} if redirects else {}),
-                    **({"workspace_switch": True, "require_current_workspace": bool(result.get("workspace_placed"))}
-                       if workspace_switch else {}),
-                )
-            except BrowserPlacementDeferred as error:
-                placed = False
-                placement_error = str(error)
-            except BrowserPlacementPending as error:
-                placement_waiting = True
-                pending_request = error.request_id
-                placed = False
-            except BrowserUnavailable as error:
-                placed = False
-                placement_error = str(error)
-        elif place and placement and paired:
-            placement_error = "Native placement was not submitted because exact tab URLs or groups are unverified"
-        if unplaced and content_verified and not result.get("group_warnings") and window.get("type") != "popup":
-            _learn_native_pair(profile=profile_name, chrome_window_id=result["window_id"], app_id=app_id,
-                               **({"authority_guard": authority_guard} if authority_guard else {}))
-        if authority_guard:
-            authority_guard()
-        if workspace_switch and placed and content_verified and not result.get("group_warnings"):
-            if redirects:
-                redirect_guard()
-            response = request_browser("confirm_workspace_placement", {
-                "restore_token": restore_token, "marker": _workspace_marker(restore_token),
-                "window_id": result["window_id"],
-            }, profile=profile_name)
-            if not isinstance(response, dict) or response.get("confirmed") is not True:
-                raise BrowserUnavailable("Chrome could not confirm its workspace placement claim")
-        group_warnings = tuple(str(item) for item in result.get("group_warnings", []))
-        warning_count = len((result or {}).get("warnings", []))
-        suffix = ""
-        if placement_waiting:
-            suffix = "; placement awaiting compositor verification"
-        elif place and not placed:
-            suffix = "; placement failed"
-        elif expectation and not expectation_placed and placed:
-            suffix = "; placed after expectation retry"
-        if unplaced:
-            suffix += "; placement unknown"
-        if warning_count:
-            suffix += f"; {warning_count} tab warning(s)"
-        if redirects:
-            suffix += f"; {len(redirects)} saved tab(s) redirected to their site root; original checkpoint retained"
-        if group_warnings:
-            suffix += "; " + "; ".join(group_warnings)
-        evidence = ProviderItemResult(
-            "chrome", f"{profile_name}/{label}",
-            PhaseEvidence(EvidenceState.VERIFIED, f"Chrome window {result['window_id']}"),
-            PhaseEvidence(EvidenceState.VERIFIED if content_verified else
-                          EvidenceState.WAITING if urls_waiting else EvidenceState.FAILED,
-                          "Current native tabs and groups preserved; saved tab URLs were not restored" if content_preserved else
-                          "Saved tabs verified, including identity-bound site-root redirects" if redirects else
-                          "Exact saved tab URLs" if urls_verified else "; ".join(result.get("url_errors") or ["Exact tab URLs are unverified"]),
-                          urls_waiting,
-                          json.dumps([profile_name, restore_token, result["window_id"]], separators=(",", ":"))
-                          if urls_waiting else None),
-            PhaseEvidence(EvidenceState.SKIPPED if not place else EvidenceState.VERIFIED if placed else
-                          EvidenceState.WAITING if placement_waiting else EvidenceState.FAILED,
-                          placement_error or "Native placement" + (" pending verification" if placement_waiting else ""), not placed,
-                          pending_request),
-            attention=group_warnings + (() if content_verified or urls_waiting else ("Inspect redirected or unavailable tabs",))
-            + ((ADVISORY_PREFIX + "saved placement is unknown; the window could not be told apart from another when saved",)
-               if unplaced else ())
-            + ((ADVISORY_PREFIX + "Site redirected a saved tab; original checkpoint retained",) if redirects else ()),
-            created=bool(result.get("created")), reused=reused,
-            chrome_redirects=redirects, chrome_window_id=result["window_id"] if redirects else None,
-        )
-        if not content_verified:
-            errors = result.get("url_errors") or []
-            detail = f": {errors[0]}" if isinstance(errors, list) and errors else ""
-            placement_detail = ("; window placed" if place and placed else
-                                "; placement awaiting compositor verification" if placement_waiting else
-                                "; placement failed" if place else "")
-            actions.append(BrowserRestoreResult(
-                f"Chrome {profile_name}/{label}: exact tab URLs "
-                f"{'are still loading' if urls_waiting else 'could not be verified'}{detail}"
-                f"{placement_detail}; window preserved for inspection",
-                False,
-                evidence,
-            ))
-            continue
-        verb = "preserved current" if content_preserved else "reused open" if reused else "restored"
-        actions.append(BrowserRestoreResult(
-            f"{verb} Chrome {profile_name}/{label} ({tab_count} tabs{suffix})",
-            (not place or placed) and not group_warnings,
-            evidence,
-        ))
-    return actions
+    if desk.wait(ready, steps.COMPANION_SECONDS) is None:
+        raise steps.NotDone("Chrome did not connect")
+    windows: list[dict[str, Any]] = []
+    signature, since = None, 0.0
+
+    def listed() -> bool | None:
+        nonlocal windows, signature, since
+        windows = request_browser("list_windows", profile=name, timeout=steps.COMPANION_SECONDS)
+        if started is None:
+            return True
+        # Chrome brings its own windows back after the companion has connected.
+        current = _browser_session_signature(windows, name)
+        if current != signature:
+            signature, since = current, time.monotonic()
+        return True if time.monotonic() - since >= BROWSER_SETTLE_SECONDS else None
+
+    desk.wait(listed, steps.COMPANION_SECONDS)
+    return _Started(windows, [] if started is None or replay else [started])
+
+
+class _Restore:
+    """One call of `rows`: the saved windows and which of them a profile already shows."""
+
+    def __init__(self, chrome: dict[str, Any], workspace: str | None, replay: Collection[str]):
+        self.replay = frozenset(replay)
+        self.windows = dict(enumerate(browser_windows(chrome), 1))
+        self.selected = [
+            number for number, (_profile, window) in self.windows.items()
+            if workspace is None or str(window.get("workspace") or "").casefold() == workspace.casefold()
+        ]
+
+    def pairs(self, name: str, started: _Started, desk: steps.Desktop) -> dict[int, int]:
+        claimed: set[int] = desk.once(("chrome-claimed", name), set)
+
+        def pair() -> dict[int, int]:
+            saved = {number: window for number, (profile, window) in self.windows.items()
+                     if str(profile.get("profile") or "Default") == name}
+            with desk.turn(("chrome-claimed", name)):
+                found = pair_windows(saved, [item for item in started.windows if item["id"] not in claimed])
+                claimed.update(found.values())
+            # Every wanted window is open already: the one Chrome was started with goes.
+            if started.spare and all(number in found for number in self.selected if number in saved):
+                _finish_window(name, started.spare.pop())
+            return found
+        return desk.once(("chrome-pairs", self, name), pair)
+
+    def open(self, number: int, desk: steps.Desktop) -> int:
+        profile, window = self.windows[number]
+        name = str(profile.get("profile") or "Default")
+        label = _label(window)
+        try:
+            started = desk.once(("chrome", name), lambda: _start_profile(profile, name in self.replay, desk))
+            chrome_id = self.pairs(name, started, desk).get(number)
+            if chrome_id is not None and (window_id := _take_open(name, chrome_id, label, desk)) is not None:
+                return window_id
+            return _reopen(name, window, started, label, desk)
+        except steps.NotDone as error:
+            if str(error).startswith(label):
+                raise
+            raise steps.NotDone(f"{label} did not open: {error}") from error
+        except BrowserUnavailable as error:
+            raise steps.NotDone(f"{label} did not open: {error}") from error
+
+
+def _take_open(profile: str, chrome_id: int, label: str, desk: steps.Desktop) -> int | None:
+    """The GNOME window of an open Chrome window, by its title; None when it shows on another workspace."""
+    remembered = _remembered_native_pairs().get((profile, chrome_id))
+
+    def find() -> tuple[int | None] | None:
+        if remembered is not None and desk.take(lambda item: item["id"] == remembered) is not None:
+            return (remembered,)
+        summaries = request_browser("list_windows", profile=profile, timeout=2)
+        title = next((str(item.get("active_title") or "") for item in summaries if item.get("id") == chrome_id), "")
+        if (window_id := desk.take(lambda item: _shows_title(item, title))) is not None:
+            return (window_id,)
+        return (None,) if desk.elsewhere(lambda item: _shows_title(item, title)) else None
+
+    found = desk.wait(find, steps.WINDOW_SECONDS)
+    if found is None:
+        raise steps.NotDone(f"{label} is open but was not recognized")
+    return found[0]
+
+
+def _finish_window(profile: str, token: str, window: dict[str, Any] | None = None) -> None:
+    tabs = (window or {}).get("tabs") or []
+    payload: dict[str, Any] = {"token": token, "active_index": next(
+        (index for index, tab in enumerate(tabs) if tab.get("active")), 0)}
+    if window and window.get("type") == "popup":
+        payload["url"] = tabs[0]["url"]
+    try:
+        request_browser("finish_window", payload, profile=profile, timeout=steps.COMPANION_SECONDS)
+    except BrowserUnavailable:
+        pass  # Unknown whether the marker tab went; the window is there.
+
+
+def _reopen(profile: str, window: dict[str, Any], started: _Started, label: str, desk: steps.Desktop) -> int:
+    kind = window.get("type") or "normal"
+    if window.get("incognito") or kind not in _RESTORABLE_TYPES or not window.get("tabs"):
+        raise steps.NotDone(f"{label} cannot be reopened")
+    token = None
+    if kind == "normal":
+        try:
+            token = started.spare.pop()
+        except IndexError:
+            pass
+    token = token or uuid.uuid4().hex
+    marker = f"wsctl-bootstrap-{token}"
+    desk.check()
+    try:
+        chrome_id = None
+        try:
+            answer = request_browser("restore_window", {"token": token, "window": window},
+                                     profile=profile, timeout=steps.COMPANION_SECONDS)
+            chrome_id = answer["window_id"]
+        except BrowserHostStalled:
+            pass  # No answer: the window title tells whether Chrome made it.
+
+        def find() -> int | None:
+            # Wherever GNOME or the mover holds it, only this window has the token.
+            return next((item["id"] for item in desk.shell()["windows"]
+                         if marker in str(item.get("title") or "") and desk.claim(item["id"])), None)
+
+        window_id = desk.wait_window(find, label)
+    finally:
+        _finish_window(profile, token, window)
+    if chrome_id is not None:
+        _remember_native_pairs([(profile, chrome_id, window_id)])
+    return window_id
+
+
+def rows(browser_state: dict[str, Any] | None, *, workspace: str | None = None,
+         last_session: Collection[str] = ()) -> list[steps.Row]:
+    """The saved Chrome windows. `last_session` names profiles that start with Chrome's own session."""
+    restore = _Restore(browser_state or {}, workspace, last_session)
+    return [steps.Row(f"chrome:{number}", _label(restore.windows[number][1]), _app_ids(*restore.windows[number]),
+                      browser_window_placement(restore.windows[number][1]), partial(restore.open, number))
+            for number in restore.selected]
