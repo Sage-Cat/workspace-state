@@ -49,6 +49,31 @@ TEST_METHOD = '''
             });
         else if (request.action === 'unminimize')
             global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id).unminimize();
+        else if (request.action === 'move-to-monitor')
+            // As a shortcut of the user does.
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id)
+                .move_to_monitor(request.monitor);
+        else if (request.action === 'move-frame')
+            // As an application does: GNOME does not take it as the user's choice.
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id)
+                .move_frame(false, request.x, request.y);
+        else if (request.action === 'place-next') {
+            this._early = null;
+            const created = global.display.connect('window-created', (_display, window) => {
+                global.display.disconnect(created);
+                GLib.idle_add(GLib.PRIORITY_HIGH, () => {
+                    if (!window.get_compositor_private())
+                        return GLib.SOURCE_CONTINUE;
+                    const width = window.get_frame_rect().width;
+                    const answer = JSON.parse(this.PlaceWindow(
+                        JSON.stringify({id: window.get_stable_sequence()}), JSON.stringify(request.target)));
+                    this._early = {answer, width, id: window.get_stable_sequence(),
+                        workspace: window.get_workspace().index()};
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+        } else if (request.action === 'placed-next')
+            return JSON.stringify(this._early);
         else throw new Error('unsupported test control');
         return JSON.stringify({ok: true});
     }
@@ -135,11 +160,14 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         keys = [f'saved/window-{number}' for number in range(1, len(SAVED) + 1)]
         call('QuietRestore', 'restore', '200', json.dumps({'app_ids': [APP_ID], 'windows': [
             {'key': key, 'app_ids': [APP_ID], 'workspace': names[saved[0]]} for key, saved in zip(keys, SAVED)]}))
-        launch(log, WSCTL_FIXTURE_WINDOWS=str(len(SAVED)))
-        titles = [f'{TITLE} {number}' for number in range(1, len(SAVED) + 1)]
+        # One window more than announced stands for one the user opens meanwhile.
+        launch(log, WSCTL_FIXTURE_WINDOWS=str(len(SAVED) + 1))
+        titles = [f'{TITLE} {number}' for number in range(1, len(SAVED) + 2)]
         listed = until(lambda: found if all(found := [window(title) for title in titles]) else None)
+        *titles, extra = titles
+        *listed, mine = listed
         # Several workspaces are expected, so every window waits on a hidden one.
-        assert {item['workspace_name'] for item in listed} == {names[1]}, listed
+        assert {item['workspace_name'] for item in [*listed, mine]} == {names[1]}, listed
         assert state()['active_workspace'] == 0 and control('focus')['title'] == own['title']
         passed('restored-windows-held-on-a-hidden-workspace')
 
@@ -148,6 +176,8 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
             answer = place(identifier, target(*saved, key=key))
             assert answer['status'] in ('applied', 'deferred'), answer
         time.sleep(2)
+        assert window(extra)['workspace_name'] == names[0] and not moves(mine['id']), window(extra)
+        passed('window-opened-during-the-restore-goes-home')
         assert state()['active_workspace'] == 0, 'placement changed the active workspace'
         after = control('focus')
         assert after == before, (before, after)
@@ -216,6 +246,48 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         assert all(change == (0, 0) or identifier in returned and change == (0, 1)
                    for identifier, change in changes.items()), changes
         passed('reconnect-moves-each-displaced-window-once')
+
+        # Move a window the way an application does, so GNOME still prefers the
+        # first monitor: only the mover's pass can bring it back to the third.
+        def reconnect():
+            apply(reduced)
+            until(lambda: len(state()['monitors']) == 2)
+            time.sleep(2)
+            apply(full)
+            until(lambda: len(state()['monitors']) == 3)
+            time.sleep(3)
+
+        first = identifiers[0]
+        third_screen = monitors[2]
+        control('move-frame', id=first, x=third_screen['x'] + 20, y=third_screen['y'] + 60)
+        until(lambda: next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 2)
+        time.sleep(1)
+        back = moves(first, 'moved back')
+        reconnect()
+        until(lambda: next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 2, timeout=5)
+        assert moves(first, 'moved back') == back + 1
+        passed('reconnect-pass-returns-a-window')
+
+        control('move-to-monitor', id=first, monitor=1)
+        time.sleep(1)
+        placed, back = moves(first), moves(first, 'moved back')
+        reconnect()
+        assert next(item for item in state()['windows'] if item['id'] == first)['monitor'] == 1
+        assert (moves(first), moves(first, 'moved back')) == (placed, back)
+        passed('your-move-stays-after-a-reconnect')
+
+        # Place a window as soon as it exists, before its first size.
+        control('activate', workspace=0)
+        focused = control('focus')
+        control('place-next', target=target(1, 1, 'normal'))
+        launch(log, WSCTL_FIXTURE_WINDOWS='1', WSCTL_FIXTURE_TITLE='Early fixture')
+        early = until(lambda: control('placed-next'))
+        assert early['width'] == 0 and early['answer']['status'] == 'deferred' and early['workspace'] == 1, early
+        time.sleep(1.5)
+        assert control('focus') == focused and state()['active_workspace'] == 0
+        lands(early['id'], 1, 1, 'normal')
+        assert moves(early['id']) == 1
+        passed('placed-before-the-first-size')
 
         answer = place(identifiers[0], {**target(0, 0, 'normal'), 'monitor': {**identities[2], 'connector': 'Gone-1',
                                                                              'serial': 'gone'}})

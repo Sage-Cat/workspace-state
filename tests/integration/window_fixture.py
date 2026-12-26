@@ -13,6 +13,7 @@ if os.environ.get('WAYLAND_DISPLAY') != 'wsctl-integration' or not str(Path(os.e
 external = os.environ.get('WSCTL_FIXTURE_EXTERNAL') == '1'
 app_id = 'org.sagecat.ExternalIntegration' if external else 'org.sagecat.WorkspaceIntegration'
 title = 'External integration fixture' if external else 'Workspace integration fixture'
+title = os.environ.get('WSCTL_FIXTURE_TITLE', title)
 application = Gtk.Application(application_id=app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
