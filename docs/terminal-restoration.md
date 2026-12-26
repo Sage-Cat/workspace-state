@@ -325,18 +325,15 @@ one. Restore therefore notes each Alacritty window it launches in
 record. The note holds the saved `{session, placement}` entry and is keyed by
 that entry, never by a position in the restored list, so a filtered or
 selected restore, or Workspace On, cannot overwrite another window's note; the
-same entry is noted once. A note is removed when its own launch verified the
-placement, or later when the placement-progress observer verifies the
-compositor request that this launch submitted (that observer serves only the
-login restore, and never removes a note by item name). A restore that reuses an
-existing Alacritty window settles every note of that session instead.
+same entry is noted once. A note is removed when its own window opened, whether
+or not it could be moved. A restore that reuses an existing Alacritty window
+settles every note of that session instead.
 
-A failed window no longer stops the restore: like a failed tmux session it
-becomes a failed item for that window, its note stays, and the remaining
-sessions are restored, published and counted as usual. The log says how many
-windows failed. When Alacritty fails on every start, each window waits up to
-its own 12 s; only `RuntimeMaxSec` bounds the whole stage. Workspace On names
-the first concrete Alacritty failure in its error.
+A window that does not open never stops the restore: like a failed tmux session
+it becomes a failed item for that window, its note stays, and the remaining
+sessions are restored, published and counted as usual. Each window waits up to
+60 seconds; only `RuntimeMaxSec` bounds the whole stage. Workspace On reports the
+failure as a note.
 
 Every save (the periodic checkpoint, the final save, the manual `wsctl save`
 and the tmux autosave) adds a note's entry back to

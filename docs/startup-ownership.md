@@ -77,32 +77,13 @@ never raises), so the finalizer mounts the drives and closes the operation. A
 superseded, previous-boot, completed, failed or cancelled operation changes
 nothing and starts nothing; a successful service result does nothing.
 
-Within one Chrome profile, the first window whose request spends the whole
-native-host deadline, or whose host closes without answering, fails the
-profile's remaining windows with the same reason and no further request, so a
-stalled host costs one deadline per profile, not one per window. An instant
-connect error and every other Chrome error still fail only their own window.
-
-The periodic and final saves wait for no startup helper. Chrome's accepted
-mutations and identification leases belong to the startup worker and end with
-it.
-
-Chrome identification tabs have a 60-second ownership lease. The companion
-records the token before creating the tab, cleans up failed identification,
-and retains ownership across worker or browser restarts. Expiry cleanup removes
-only the exact owned temporary page; it preserves user navigation, pinned or
-grouped tabs, and the last tab in a window. It does not steal a live lease.
-An expired lease can be cleaned up once per companion; unknown markers are
-left alone.
+The periodic and final saves wait for no startup helper. Chrome requests that the
+startup worker sent end with it.
 
 No checkpoint writes a `latest_observation` any more. One that an older
 checkpoint already carries is validated against its bound capture evidence and
 is never restored automatically; `wsctl save` explicitly adopts the current
 desktop, and the previous checkpoint remains in the private recovery history.
-
-A page that finishes loading at the verification deadline remains waiting
-until its stable completion is observed. It is not reported as a permanent
-failure merely because a second confirmation sample was still required.
 
 The login finalizer binds the startup operation before starting work. Commands
 inherit that authority and use the lesser of their local timeout and the
@@ -119,16 +100,14 @@ status and re-arms the final save without repeating startup.
 
 A repeated `wsctl startup` in the same login is a reconcile, not a retry. While
 the startup operation is `running` it compares the live desktop with the saved
-snapshot and restores what is missing; a category whose placements the
-compositor still owns (a `waiting` stage with a pending request) is left alone,
-so no second request is queued, and skips Chrome once this operation restored
-its windows. A storage category (file manager, VS Code) that waits for the cloud
+snapshot and restores what is missing, and skips Chrome once this operation
+restored its windows. A storage category (file manager, VS Code) that waits for the cloud
 drives is deferred again until the login finalizer starts, belongs to the
 finalizer while it runs (a repeat leaves it as it is) and is restored directly
 by a repeat after the finalizer ended. Once the operation has completed, failed,
 been cancelled or expired, the command is refused with a message and changes
-nothing; `wsctl restore` is the manual reconcile. A reconcile returns a window
-that the user moved to its saved place, which matters only for a manual repeat
+nothing; `wsctl restore` is the manual reconcile. A reconcile may ask for a
+window that the user moved to go back to its saved place, which matters only for a manual repeat
 or a development install in the middle of a login. `--force` is accepted and
 ignored.
 

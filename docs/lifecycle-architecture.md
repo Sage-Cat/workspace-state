@@ -17,11 +17,6 @@ directories plus the user's local binary directory. Deferred login workers use
 the same environment as the coordinator; systemd's shorter default PATH cannot
 hide the installed GNOME placement companion.
 
-Nemo, social applications and VS Code resolve each placement target from one
-current GNOME topology observation. Monitor identity and unique workspace names
-remain mandatory. Repeated observations within that calculation no longer
-produce inconsistent decisions or redundant companion calls.
-
 Every worker context contains `boot_id`, `login_generation`, `operation_id`,
 `mode`, `attempt`, and `deadline`. The deadline is an absolute monotonic time,
 valid only in its recorded boot. Context is propagated through subprocess
@@ -85,31 +80,17 @@ One shared deadline of at most three minutes bounds conversation verification
 for the restore and the finalizer together. See the
 [reference](reference.md) for details.
 
-## Application evidence and placement
+## Restoring windows
 
-Providers retain application-specific recovery and expose common phase evidence:
-identity, content and placement, plus attention and retryability. An accepted
-placement has a request token. Deferred placement retains physical monitor intent
-and that original token through replay; only observed completion is `verified`.
-Only a request for the final saved placement may be reported as waiting. A
-temporary staging move cannot prove completion of a final move that was never
-submitted; a staging timeout instead reports a retryable failure.
-Chrome identification first matches the window's unique active tab title and
-only falls back to a marker tab, because marker tabs make Chrome activate the
-window. It removes such a temporary tab before moving the window and
-requires a stable frame for 400 ms before handing it to an inactive workspace.
-The read-only observer checks at most four pending tokens per one-second budget.
-The coordinator invokes a finite child no more often than every two seconds.
-Observation never reopens applications, changes focus or resubmits moves.
-Chrome placement does not wait for page content: a paired native window is placed
-at once, so no Chrome move is represented by an unsubmitted continuation. Only
-compositor handoffs are pending evidence, and finalization retains ownership
-while they are pending.
-Polling ends after terminal startup evidence. At the shared deadline, outstanding
-work becomes an explicit failure while desired restoration intent is preserved.
+Each procedure runs once. A provider takes an open window or starts it, and asks
+the window mover for one move. The mover holds windows of hidden workspaces and
+moves a window when its missing display returns. Nothing checks afterwards where
+a window landed or what it shows. A window that does not open or cannot be moved
+is a failed item. Each item has identity, content and placement phases, where
+`verified` means that the step was done and content is `skipped`.
 
 The status document alone records the result of each category: its stage state and
-per-item phase evidence distinguish waiting, failed and verified results, and its
+per-item phase evidence distinguish failed and verified results, and its
 top-level `restored_snapshot` names the snapshot the first startup of the operation restored from. A
 repeated startup reconciles from the live desktop and needs no per-category record. Items that are not restored stay pending in every checkpoint
 until they are restored or forgotten.
@@ -145,7 +126,7 @@ working display settings are preserved.
 Unit and process integration suites exercise stale publishers, cancellation,
 concurrent writes, exact identities, topology changes, deadlines, and failed
 companions. The [disposable desktop harness](../tests/integration/README.md)
-exercises actual GNOME placement and deferred replay. Virtual displays and
+exercises actual GNOME placement. Virtual displays and
 software fixtures do not establish physical GPU/hotplug reliability. No finite
 test suite can guarantee the desktop will never stall; these contracts prevent
 the reproduced faults from being silently retried or falsely reported as success.

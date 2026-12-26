@@ -9,15 +9,14 @@ or model requests.
 [Commands](#local-regression-checks) · [Headless GNOME](#native-window-placement) ·
 [Workspace switches](#native-workspace-switches) ·
 [VM setup](#disposable-ubuntu-vm-at-desktop-scale) ·
-[Power-off procedure](#real-gnome-power-off-and-browser-adoption) ·
+[Power-off procedure](#real-power-off-and-the-bounded-final-save) ·
 [Terminal regression](#terminal-identity-and-names-2026-10-06) ·
 [Original validation](#recorded-validation-2026-10-03)
 
 ## Local regression checks
 
 Launcher tests exercise the actual finalizer entry point with systemd's minimal
-PATH. Placement tests require one topology observation per target and retain
-refusals for ambiguous workspace names and physical display mismatches. Terminal
+PATH. Terminal
 tests cover mixed verified and ambiguous identities, repeated attempts, swapped
 anchors and duplicate anchors. The native HUD harness installs all six runtime
 files, including its report and view modules, before loading real GNOME Shell.
@@ -40,8 +39,8 @@ a synthetic `host.toml`.
 
 This runs Python regression tests, JavaScript syntax and Chrome protocol checks,
 and VS Code companion tests. It does not shut down the working desktop. The
-regressions cover capture/adoption provenance, exact browser claims and ambiguity,
-loading/cancellation/retry of startup restoration, provider readiness, operation
+regressions cover capture provenance, browser window pairing, the one-pass
+restore, abort of startup restoration, provider readiness, operation
 ownership, the bounded final save, stale service sockets, the two login
 identifiers (bus-name session id and session manager process key; mocked D-Bus,
 no live bus), and the VM verifier's false-pass guards.
@@ -224,52 +223,60 @@ Bash and tmux; the tmux test uses a separate socket.
 
 ## Native window placement
 
-```sh
-python3 tests/integration/run_headless.py --run --output /tmp/window-test
-```
-
-Checks three virtual monitors, resizing a maximized window before an inactive
-workspace handoff, verified placement, deferred placement and cancellation.
-Requires GNOME Shell 46 with headless Wayland support, `gdbus`,
-`dbus-run-session`, `glib-compile-schemas`, Python GTK 3 bindings and the sibling
-`gnome-winctl` checkout.
-
-## Application companions
+The headless runner starts a private GNOME Shell with three virtual monitors and
+runs one scenario:
 
 ```sh
-python3 tests/integration/run_headless.py --run --companions --output /tmp/companion-test
+python3 tests/integration/run_headless.py --run --scenario placement --output /tmp/window-test
 ```
 
-Adds Chrome, VS Code and Nemo checks where installed. Each uses temporary
-profiles and generated content. Missing or unsupported dependencies are recorded
-as skips, not passes.
+`placement` (the default) drives the window mover alone: restored windows are
+held on a hidden workspace, a window opened during a restore goes home, no
+restored window takes focus, every window lands with one move, a reconnected
+monitor gets each displaced window back once while your own move stays, a window
+is placed before its first size, and a window of a missing monitor opens on the
+primary one. All scenarios need GNOME Shell 46 with headless Wayland support,
+`gdbus`, `dbus-run-session`, `glib-compile-schemas`, Python GTK 3 bindings and a
+`gnome-winctl` checkout (`--winctl-source`, by default the sibling one);
+`--wsctl-source` selects the workspace-state checkout. The other scenarios also
+need `gtk-launch`, `tmux` and `alacritty`. They use a private `HOME`, and
+`private_session.py` answers the systemd calls inside the private session, so no
+real unit is touched.
+
+## Lifecycle scenario
+
+```sh
+python3 tests/integration/run_headless.py --run --scenario lifecycle --output /tmp/lifecycle-test
+```
+
+Thirty windows of ten apps in three compact workspaces go through power-off and
+login, profile switches, parking, a window that does not open, the last of
+several choices, an app that refuses to close, recovery of an older save,
+power-off during a login and a missing monitor. It proves that every window
+returns with one move, that the focus and the active workspace stay, and that a
+problem is one yellow line.
+
+## Real applications scenario
+
+```sh
+python3 tests/integration/run_headless.py --run --scenario apps --output /tmp/apps-test
+```
+
+Chrome, VSCodium, Nemo and Alacritty with tmux, with disposable profiles, go
+through a power-off, a login and a switch. Chrome has windows with equal titles,
+a popup and a page that never loads. It proves that content and place return,
+that a parked workspace returns beside the open ones and that a power-off during
+a login loses no content.
 
 ## Native workspace switches
 
 ```sh
-python3 tests/integration/run_headless.py --run --workspace-switch --output /tmp/workspace-switch-test
+python3 tests/integration/run_headless.py --run --scenario switch --output /tmp/workspace-switch-test
 ```
 
-In addition to the placement test prerequisites, install GNOME Calculator,
-`gtk-launch`, Alacritty, and tmux. For separate development worktrees, `--wsctl-source`
-and `--winctl-source` select the source checkouts.
-
-The test captures a configured calculator window on an inactive named workspace
-and nonprimary virtual monitor. It verifies refusal for stale identity and a
-mismatched workspace name, turns the workspace off, and checks the archive against
-the original window. A new startup process reads the ordinary checkpoint while
-the workspace is off. The test publishes an automatic checkpoint, checks that
-the independent archive survived, and turns the workspace on. A new native
-window must match the saved workspace, monitor, state, and frame while the
-neighboring window retains its ID, process, placement, and frame. A separate
-workspace archives an Alacritty window, detaches its tmux client, and
-reattaches the original pane and running process at the saved placement.
-
-The fixture runs with a temporary `HOME`, tmux socket directory, and D-Bus with
-no activatable services. The systemd adapter dispatches the fixture's
-Calculator launch through `gtk-launch` and its Alacritty client directly. It
-reports graphical-session readiness after checking the private Shell. The application, Shell, native
-close and placement, workspace commands, checkpoint, and restoration are live.
+The older `wsctl workspace off` and `on`: a desktop app window is closed into a
+private archive and opened once in its place, a neighbor window stays unchanged,
+and an Alacritty window returns with its running tmux command.
 
 ## HUD startup
 
@@ -284,14 +291,15 @@ backend-cancelled restoration, the lock-screen session boundary (hidden, no
 grab) and disable/re-enable with a Gio load in flight (the old epoch is rejected
 and the startup status reloads). The HUD has no shutdown interface: a status
 document with `mode: "shutdown"` must be ignored, both with no prior status and
-while a startup status is shown, and no modal grab is ever taken. Requires
-sibling `login-hud` and `gnome-winctl` checkouts.
+while a startup status is shown, and no modal grab is ever taken.
+`--workspace-lifecycle` also exercises the Workspaces dialog against a private
+synthetic `wsctl`. Requires sibling `login-hud` and `gnome-winctl` checkouts.
 
 ## Results and isolation
 
 - Each native run uses its own session bus, XDG directories and Wayland socket.
-- Workspace-switch runs use an empty temporary `HOME`. Other headless modes
-  preserve `HOME` and use disposable application profiles.
+- The `lifecycle`, `switch` and `apps` scenarios use a private `HOME`; `placement`
+  keeps `HOME`.
 - Deadlines and process-group cleanup bound each run.
 - `results.json` records checks and failures; logs stay in the output directory.
 - Virtual monitors do not test physical GPU or hotplug behavior.
@@ -320,7 +328,8 @@ physical dimensions, pixel offset and resolution before seeding. Merely forcing
 disconnected DRM connectors on produces unknown identities and correctly fails
 later checkpoint safety checks.
 
-Copy `run_vm_scale.py`, `vm_scale_fixture.py` and `vm_slow_pages.py` into the disposable
+Copy `run_vm_scale.py`, `placement.py`, `vm_scale_fixture.py`, `vm_native_barrier.py`
+and `vm_slow_pages.py` into the disposable
 guest's home directory, outside its clean deployment checkout. Run the phases
 there, preserving that path for the fixture's startup launchers:
 
@@ -388,10 +397,10 @@ checkpoint data, startup status and process replacement evidence are JSON.
 Chrome's native group/window/tab IDs are compared before and after each restore;
 a native-host readiness barrier records the browser's baseline before restoration
 can mutate it. Chrome may assign new IDs when its browser process restarts. All
-coordinator stages are required to be ready with verified provider receipts; the
-status has no `virtual-machines` stage (VM profiles are retired). Social receipts require verified identity and placement; their
-explicit content skip records that message/account recovery belongs to each
-application and is outside this signed-out fixture. The running native and HUD
+coordinator stages are required to be ready, with a successful receipt and verified
+identity and placement for each Chrome, desktop app, file manager and editor window; the
+status has no `virtual-machines` stage (VM profiles are retired). Message and account recovery belongs to each application and is outside this
+signed-out fixture. The running native and HUD
 companions must expose the production extension identities and exact immutable
 release revision; experimental extension identities are rejected. A new graphical
 login is mandatory, and reboot mode requires a changed boot ID. On the same boot,
@@ -417,8 +426,8 @@ every five minutes by `wsctl-checkpoint.timer`. If the graphical session is
 already being torn down, or login restoration is running, the final save
 publishes nothing and the periodic snapshot stays current.
 
-Copy `run_vm_poweroff.py` alongside `run_vm_scale.py` in the same disposable
-guest. It uses the installed immutable release and refuses to run outside the
+Copy `run_vm_poweroff.py` alongside `run_vm_scale.py` and `placement.py` in the
+same disposable guest. It uses the installed immutable release and refuses to run outside the
 named KVM guest with the scale fixture's consent record. After seeding and
 bringing up the complete desktop, run:
 
@@ -448,9 +457,8 @@ new one:
 - retained-checkpoint upgrade: preparation runs on the old release and only
   records; `verify` re-reads the logind facts after the new release booted and
   fails on a missing delay lock or a `block` lock (`upgrade-logind.json`);
-- negative baseline (`--expect browser-retention-regression`, or
-  `run_vm_upgrade.py verify --expect-failure`): the block lock is an expected
-  divergence, recorded as `logind_expected_divergence` and never a failure.
+- negative baseline (`--expect browser-retention-regression`): the block lock is
+  an expected divergence, recorded as `logind_expected_divergence` and never a failure.
 
 The helper never requests shutdown, precloses applications, stops tmux or
 invokes the older `cycle`/`reboot` shortcut. Its watcher records changed status
@@ -475,22 +483,14 @@ was verified or accepted by a manual save. With
 `--expect browser-retention-regression` that is a reproduced regression; with
 `--expect pass` it fails.
 
-Preparation first evolves the synthetic browser and attempts the original whole
-browser catalog with placement disabled and ungrouped originals first. It requires
-the ungrouped identity refusal and exact unchanged native window, tab and group
-identities, archived separately in `stale-catalog-probe.json`. The old-version
-`--expect browser-retention-regression` run explicitly records this probe as
-skipped because that release predates the guard. Preparation also attempts a stale
-grouped restore with placement disabled and requires a real refusal with unchanged
-native browser identities. It explicitly labels these as fault injection rather
-than a naturally failed startup. It records a corresponding failed startup
-marker, performs a real manual full save, evolves the browser again and renames
-an existing synthetic tmux window. The final expected state is captured directly
-from applications and is not saved into the canonical checkpoint. Browser
-evolution measures preserved group/window IDs, seven windows, 42 tabs and one
-replaced tab; declared success strings alone cannot satisfy it.
+Preparation evolves the synthetic browser, performs a real manual full save,
+evolves the browser again and renames an existing synthetic tmux window. The
+final expected state is captured directly from applications and is not saved
+into the canonical checkpoint. Browser evolution measures preserved group and
+window IDs, seven windows, 42 tabs and one replaced tab; declared success
+strings alone cannot satisfy it.
 
-Before any fault injection, save or browser/tmux changes, preparation requires
+Before any save or browser/tmux changes, preparation requires
 the fixture's exact inventory: six Alacritty windows, ten tmux sessions, 23
 distinct fixture conversation identities, seven Chrome windows with 42 tabs and three
 groups, four Nemo windows, one Code window and one viewer. Every configured
@@ -650,8 +650,8 @@ groups with provider, open flag and count. Keep that file outside Git. All pages
 history lines and sessions are generated; conversation clients and Agent Deck sessions
 are labeled local stand-ins, and the guest receives no host profile or configuration.
 
-Copy `run_vm_mirror.py`, `run_vm_scale.py`, `vm_scale_fixture.py`, `vm_slow_pages.py`
-and `vm_native_barrier.py` to the guest home and the layout beside them, then:
+Copy `run_vm_mirror.py`, `run_vm_scale.py`, `placement.py`, `vm_scale_fixture.py`,
+`vm_slow_pages.py` and `vm_native_barrier.py` to the guest home and the layout beside them, then:
 
 ```sh
 python3 run_vm_mirror.py --disposable-guest --layout mirror-layout.json \
@@ -663,9 +663,7 @@ Phases: `seed` (`monitors`, `configure`, `deck`, `terminals`, `chrome`, `applica
 `place`, `checkpoint`), `history` (record each zsh tab's id and commands, then save),
 `verify`, `place --only terminals|nemo|vscode|social|chrome`, `vscode-extras`,
 `vscode-act`, `code-extension`, `vscode-experiment` and `vscode-experiment-reopen` (what
-VS Code restores by itself), `placement-failures` (one JSON line per failed placement:
-request record, saved target, live windows), `ticket-watch` (when each placement request
-is first seen and resolved), `sample`, `measure-chrome` and `measure-vscode`.
+VS Code restores by itself), `sample`, `measure-chrome` and `measure-vscode`.
 
 ### Verdict
 
@@ -750,38 +748,17 @@ python3 run_vm_upgrade.py --disposable-guest verify
 ```
 
 Preparation constructs a synthetic canonical recipe directly, without adoption
-metadata. It then changes real browser tabs, proves the stale grouped recipe is
-refused without mutation, and records that failed attempt. It never calls
-`wsctl save`. The shutdown save (the old release's, or the final save) must
-retain the original browser recipe unchanged; the harness requires no
-`latest_observation` and no measured newer changes, because Chrome is not
-captured by the shutdown save until the Chrome milestone.
+metadata, and changes real browser tabs. It never calls `wsctl save`. The
+shutdown save (the old release's, or the final save) must retain the original
+browser recipe unchanged; the harness requires no newer changes, because Chrome
+is not captured by the shutdown save.
 Keep fixture preparation and any guest setup recovery separate from acceptance.
 Use `--same-release-retry` explicitly for a later retained replay on the same
 release; do not describe that replay as another version upgrade.
 
-Once Chrome capture returns, the candidate may select a retained observation only after proving an exact,
-unambiguous match of all native profiles, windows, ordered URLs, pinning and
-group membership/metadata. Observation timestamps must belong to the complete
-capture, including native placement. Runtime IDs and ordinal window labels are
-not cross-boot identity evidence. Missing, extra or indistinguishable windows,
-changed content, incomplete evidence or changed operation ownership must refuse
-reconciliation and preserve both the checkpoint and native browser state.
-
-Reconciliation uses existing native window IDs only: no replacement creation,
-URL rewriting, group creation or duplicate cleanup. The full native catalog is
-rechecked during reuse and after placement. A scoped receipt records checkpoint
-and observation digests, native IDs and verification outcome. The canonical
-recipe is not rewritten during startup; a subsequent independently successful
-capture can save the current state while retaining recovery history. Terminal
-autosaves preserve the original capture evidence in a separate witness bound to
-the complete browser/observation digest. They do not assign a new capture time
-to browser data or turn unknown provenance into permission to reconcile.
-
 A passing upgrade needs genuine shutdown/boot evidence (the bounded final-save
-journal criteria above), exact live content and placement, unchanged native IDs
-throughout that boot's restoration, no extra windows, completed startup and a
-verified receipt for the current operation. The release that ran the shutdown is
+journal criteria above), exact live content and placement, unchanged native IDs,
+no extra windows and completed startup. The release that ran the shutdown is
 read from the lock mode recorded at preparation and the prepared boot's agent
 journal: a `block` lock with no `wsctl: final save started` line after preparation
 means the old release, reported as `shutdown_release: legacy` in
@@ -1139,19 +1116,7 @@ independent checkpoint, permanent-slot, owned runtime and native adapter tests.
 Use disposable GNOME sessions and a copy-on-write guest for any power-off or
 owner-handover acceptance test. Never use the production desktop for these tests.
 
-The maintained [real Ubuntu lifecycle profile and Manage suite](../tests/integration/README.md#real-lifecycle-profile-and-manage-suite)
-runs against a separately provisioned synthetic guest. It verifies the exact
-fixture and running immutable release, all named-profile pairs, individual
-state pairs (including a full per-workspace matrix), a competing switch,
-native application contents and retained identities, resource ownership, and
-Current selection after real graphical Apply, Cancel, reopen and external
-changes. The optional synthetic Nemo drift and normal relogin cases exercise
-manual-close reconciliation and restoration at a fresh graphical session.
-
-Use the existing isolated lifecycle, recovery, provider and native placement
-fixtures for deterministic busy/partial results, configuration errors,
-interrupted effects, unsaved documents and ambiguous identities. Actual
-abrupt process termination, corrupted persistent state, power-off and
-monitor detachment scenarios need their separately isolated fixture and
-the applicable verification procedure. A successful normal-profile matrix
-does not establish those fault-injection results or GPU/VRAM attribution.
+Use the headless lifecycle scenario and the lifecycle unit tests for
+deterministic results, configuration errors and interrupted procedures. Actual
+abrupt process termination, corrupted persistent state, power-off and monitor
+detachment need their own isolated fixture and verification procedure.

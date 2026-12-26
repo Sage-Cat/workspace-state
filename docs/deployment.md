@@ -90,26 +90,18 @@ the unchanged manifest key/extension ID, and verify its profile mapping. Merely
 reloading the old checkout registration cannot activate a staged release. Doctor
 reports this exact registration mismatch. Preferences are never edited automatically.
 
-The companion advertises `exact_url_pending` separately from exact URL restoration.
-A cached older worker without this capability is rejected before restore mutations,
-so an absent pending flag cannot turn an ongoing saved navigation into a terminal
-failure. New companions also support `installed_build_activation`: native-host hello
-reports the managed directory's `build-info.json` revision, separately from its own
-loaded revision. A mismatched companion attempts one extension reload per installed
-revision, with its attempt recorded in local storage to survive reload. It preserves
-all active mutations, restore ownership records and identification tabs by deferring
-activation whenever any exist; its `activation_pending` ping flag remains true and
-new mutations are refused. It does not close browser windows or tabs. Doctor must
-still observe the installed revision and required capabilities before activation is
-considered complete.
-
-Startup places Chrome's own restored windows and never creates, closes or
-navigates one. A window that cannot be paired with a saved window fails only its
-own item; `wsctl browser reopen` is the explicit way to open a missing regular
-window, and a grouped window is never reopened automatically. Companion 0.7.0 no
-longer has `repair_restored_tabs`, `inspect_original_window`,
-`recover_original_window` and `close_restored_window`. An older companion keeps
-working with this CLI, which does not call them; reload it to drop them.
+The companion speaks protocol version 3. A worker with an older protocol, or
+without the capabilities that restore needs, is rejected before anything is
+created: the window is a note that says the companion needs a reload.
+With `installed_build_activation`, native-host hello reports the managed
+directory's `build-info.json` revision, separately from the worker's own loaded
+revision. A mismatched companion attempts one extension reload per installed
+revision, with its attempt recorded in local storage to survive reload. It
+defers the reload while a `restore_window` or `finish_window` request runs; its
+`activation_pending` ping flag remains true and new such requests are refused.
+It does not close browser windows or tabs. Doctor must still observe the
+installed revision and required capabilities before activation is considered
+complete.
 
 The packaged companion worker is named with a revision, carries that build
 identity in the same bytes, and has a numeric manifest version derived from it;
@@ -118,25 +110,36 @@ identity in the same bytes, and has a numeric manifest version derived from it;
 the `chrome-extension/` sources. While they are unchanged, every release packages
 byte-identical extension files, so the registered worker URL, version and build
 stamps do not move and no extension reload is needed. Doctor compares the running
-companion and Chrome's registered version with the pinned revision, not with the
-release revision. The pin's `sha256` covers only the `chrome-extension/` sources,
-so a change to companion packaging code (the worker header, the build stamps or
-the version calculation) also needs a new pin. A private host manifest that defines its own
+companion with the pinned revision, not with the release revision. The pin's
+`sha256` covers only the `chrome-extension/` sources, so a change to companion
+packaging code (the worker header, the build stamps or the version calculation)
+also needs a new pin. A private host manifest that defines its own
 `chrome_worker` must carry the same `revision` and `sha256`; without them each
 release renames the worker again.
 
-A changed extension without a new pin fails `stage`. A new pin changes the worker
-URL, and Chrome can keep its previous registration across a browser restart.
-Design and verify that upgrade path before releasing it; releases keep no links
-for earlier worker URLs. Scheduling the previous release is safe when it uses the
-same worker URL. Rolling back to a release older than
-`r-bb061fc4c3fe92c661010641` breaks the companion until it is reloaded.
+A changed extension without a new pin fails `stage`. A new pin changes the
+worker URL. Installed while Chrome is closed, the new worker starts with the
+next Chrome start without a reload. This was tested with Google Chrome, a
+headless scratch profile and the real stage and install code, from pin
+`r-bb061fc4c3fe92c661010641` to `r-39b64fc36162a5f6a4714f7e`: the new worker
+answered right after Chrome started, also after Chrome had been killed.
+
+Chrome keeps the version of the first registered worker in its preferences even
+when a newer worker runs. Doctor therefore does not read it:
+`chrome_registration` only tells whether the managed directory is registered,
+and the running companion tells its own build.
+
+Releases keep no links for earlier worker URLs. Scheduling the previous release
+is safe when it uses the same worker URL. Rolling back to the release with the
+worker that Chrome has recorded (in the test above,
+`r-bb061fc4c3fe92c661010641`) leaves the companion unreachable, because Chrome
+believes that worker is still registered. Use **Reload** for the companion in
+`chrome://extensions`.
 
 Keep developer mode enabled for the unpacked companion. If doctor still reports
 old code or activation is deferred, use **Reload** in `chrome://extensions` only
 when restoration is idle. [Chrome storage lifecycle](https://developer.chrome.com/docs/extensions/reference/api/storage)
-explains why extension reload clears session ownership and the reload guard uses
-local storage. Installation itself never reloads a live extension.
+explains why the reload guard uses local storage. Installation itself never reloads a live extension.
 
 VS Code's unpacked companion lives in its normal
 extension directory; profiles which have disabled that companion still require
@@ -264,8 +267,7 @@ with a filesystem lock; staging and rollback never activate runtime components.
 
 The CLI sets `reload_manager=True` for scheduling/application; API defaults keep
 isolated tests free of host calls. Runtime observer test seams accept fake readers.
-Chrome ping reports queued/running mutations and identification markers; capture
-refuses either.
+Chrome ping reports whether activation is pending.
 
 ## Installation status versus running code
 

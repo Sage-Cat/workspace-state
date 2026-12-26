@@ -32,14 +32,12 @@ During capture a random title lease correlates a GTK window with its exact
 GNOME ID and Nemo PID. Titles are restored in `finally`, or after three seconds
 if the caller disappears; navigation/title changes are never overwritten.
 
-Restoration matches existing windows by exact ordered folder lists, claims each
-window at most once, and creates only missing windows. It selects the active tab
-and submits one final placement request to GNOME. GNOME owns any active-workspace
-resize staging and the final handoff, queues concurrent windows, and retains the
-saved destination while the screen is locked or the first window frame is pending.
-The HUD observes that same request until native verification completes; providers
-do not hold a shared Python placement lock or issue a temporary destination.
-Repeating restoration therefore does not duplicate correctly restored windows.
+Restoration takes an existing window with the same ordered folder list, claims
+each window at most once, and starts Nemo only for a missing window. It waits up
+to 60 seconds for the window, selects the saved tab and asks the window mover
+for one move. It does not check where the window landed. A window that does not
+open or cannot be moved is one note. Repeating restoration does not duplicate
+open windows.
 
 The category is currently Nemo-specific. If the default directory handler has
 changed, restoration reports that conflict instead of launching a different file
@@ -54,9 +52,10 @@ state, which breaks the otherwise circular dependency between folder
 restoration and mounts.
 Paths under the directory of a configured drive (`host.toml`, see
 `docs/deployment.md`) require both the matching active service and
-an actual mountpoint before any directory probe or launch. Unavailable folders
-produce a visible error, not an empty local directory or repeated launch loop.
-Other categories and metadata warmup can still finish.
+an actual mountpoint before any directory probe or launch; the restore waits for
+them up to 60 seconds. Unavailable folders produce a visible error, not an empty
+local directory or repeated launch loop. Other categories and metadata warmup
+can still finish.
 
 ## Verification and manual retry
 

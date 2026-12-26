@@ -37,27 +37,13 @@ isolated installations. Named profiles must exist in the local registry.
 
 Automatic startup uses the existing bounded category worker pool. Code is
 started only when there are saved windows, and existing matching windows are
-reused. Native windows can appear before the companion's `onStartupFinished`
-activation. Restore waits for all open Code windows to acknowledge readiness
-within the existing 30-second category deadline, including already-running
-windows; native recovery must then settle before another window is launched.
-It no longer declares the companion missing after a fixed eight-second wait.
-A short socket response timeout is also retryable inside that full readiness
-budget, including the acknowledgement after opening a missing project; it does
-not trigger another project launch or bypass the wait while extensions activate.
-After a project launch, the wait for its new window skips companions that are
-busy, so one extension host held by another extension cannot hide the new window.
-A selected window is placed as soon as its companion confirms the exact project,
-before the storage and editor checks. If its companion is busy during any of
-these requests, the window is retried after the other windows within the same
-30-second deadline. A window still busy at the deadline ends as a retryable
-failure: an identified one keeps its placement, an unidentified one is not
-moved. Nothing observes VS Code content later, so waiting would only delay
-login finalization. A companion that never becomes ready fails without
-launching duplicate windows; permission, protocol and identity errors still
-fail immediately. Readiness waits are shown in the HUD. Folder/display
-availability failures remain category-local; other applications and cloud-drive
-initialization can finish.
+taken. A missing window needs one start of the editor, which brings back its own
+windows, and one launch of the project. The restore waits up to 60 seconds for
+the editor and for each window and then asks the window mover for one move. A
+text file that VS Code did not bring back is asked for once. Nothing observes VS
+Code content afterwards. A window that does not open is one note; the other
+windows and applications continue. Storage-backed projects are restored after
+the configured drives are mounted.
 Drive-backed projects defer until the post-workspace mount phase to avoid a
 startup dependency cycle. Filesystem probes and companion requests are bounded.
 
@@ -93,21 +79,14 @@ A new companion instance, changed PID or new GNOME epoch requires identification
 again. An unresponsive companion still cannot supply a checkpoint.
 Custom `window.title` settings that omit the active editor can hide the marker;
 this produces an explicit identification failure, never title/PID guessing.
-Only Code marker identification is serialized with other Code identification.
-Other applications can submit placement while Code or Chrome is waiting for its
-companion. Normal Chrome restore markers also preserve desktop focus; popup
-identification keeps its separate content-safe focus strategy. The adapter submits one final target to GNOME, which owns resize
-staging, the configure queue and the saved-workspace handoff. A locked screen or
-an unmapped new window leaves that native request pending. The HUD observes its
-receipt after unlock, even when the original caller has finished; Ready still
-requires verified project identity, content and native placement.
+A locked screen leaves the move to the window mover.
 
 VS Code owns its editor layout, tabs, extensions and Hot Exit buffer backups.
 wsctl never runs Save All, overwrites unsaved edits, rewrites Code's databases,
 or claims that a fresh blank window recovered missing data. Unsaved edits with
 disabled or unknown Hot Exit recovery block the shutdown checkpoint even when
-a previous project recipe exists. Remote projects must also acknowledge actual
-filesystem availability; authentication/trust prompts are never bypassed.
+a previous project recipe exists. Authentication and trust prompts are never
+bypassed.
 
 Empty editor windows with files/unsaved buffers and unsaved multi-folder
 workspaces use native Code session recovery. If their exact identity is not
