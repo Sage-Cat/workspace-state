@@ -1243,7 +1243,8 @@ def _diagnostic_json(path: Path) -> dict:
         return {'_read_error': str(error)}
 
 
-def _chrome_registration(locations: Locations, companion: str | None = None) -> list[dict]:
+def _chrome_registration(locations: Locations) -> list[dict]:
+    """The directory Chrome loads the companion from; which build runs only the companion itself tells."""
     expected = locations.data / 'workspace-state/chrome-extension'
     result = []
     for path in sorted((locations.config / 'google-chrome').glob('*/Preferences'))[:32]:
@@ -1256,21 +1257,11 @@ def _chrome_registration(locations: Locations, companion: str | None = None) -> 
             if not registered:
                 continue
             managed = Path(registered).absolute() == expected.absolute() and not expected.is_symlink()
-            version = (entry.get('service_worker_registration_info') or {}).get('version')
-            if not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,5}(\.[0-9]{1,5}){0,3}', version) or any(int(part) > 65535 for part in version.split('.')):
-                version = None
-            stale = bool(managed and version and companion and
-                         _chrome_worker_version(companion) != version)
-            action = None
-            if not managed:
-                action = ('Re-register Load unpacked from the managed directory using the unchanged manifest key/ID; '
-                          'reloading the checkout path cannot activate this release.')
-            elif stale:
-                action = ('Chrome has an older worker registration. If the companion is unavailable, open Chrome '
-                          'and use Reload in chrome://extensions when restoration is idle.')
+            action = None if managed else (
+                'Re-register Load unpacked from the managed directory using the unchanged manifest key/ID; '
+                'reloading the checkout path cannot activate this release.')
             result.append({'profile': path.parent.name, 'registered_path': registered, 'managed_path': str(expected),
-                           'managed': managed, 'registered_worker_version': version,
-                           'registration_stale': stale, 'activation_action': action})
+                           'managed': managed, 'activation_action': action})
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return result
@@ -1371,7 +1362,7 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
             'components': entries, 'changed_installed_paths': changed, 'preserved_unit_masks': masked, 'host_config': _host_config_report(locations),
             'stored_releases': sum(1 for path in locations.releases.glob('r-*') if _REVISION.fullmatch(path.name)) if locations.releases.is_dir() else 0,
             'backup_directories': sum(1 for _ in (locations.releases / 'backups').iterdir()) if (locations.releases / 'backups').is_dir() else 0,
-            'chrome_registration': _chrome_registration(locations, companion_revision(installed) if installed else None),
+            'chrome_registration': _chrome_registration(locations),
             'operation_context': operation.get('operation_context', status.get('operation_context')), 'operation_state': status.get('operation_state'),
             'checkpoint_version': checkpoint.get('version'),
             'diagnostic_errors': {name: value['_read_error'] for name, value in

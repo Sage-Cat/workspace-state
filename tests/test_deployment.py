@@ -210,11 +210,9 @@ install = [{source="chrome-extension/*", target="{data}/workspace-state/chrome-e
         entry = next(item for item in report['components'] if item['component'] == 'workspace-state/chrome')
         self.assertEqual(entry['installed_revision'], pin)
         self.assertFalse(entry['pending_activation'])
-        self.assertFalse(report['chrome_registration'][0]['registration_stale'])
+        self.assertTrue(report['chrome_registration'][0]['managed'])
+        self.assertIsNone(report['chrome_registration'][0]['activation_action'])
         self.assertEqual(prefs.read_bytes(), before)
-        result = release._chrome_registration(self.locations, current)[0]
-        self.assertTrue(result['registration_stale'])
-        self.assertIn('Reload', result['activation_action'])
 
     def test_roundtrip_stage_install_upgrade_rollback_preserves_custom_config(self):
         target = self.locations.prefix / 'bin/tool'
