@@ -201,9 +201,11 @@ def place_once(window_id, placement, *, timeout=20):
 
 def chrome_native_ids():
     """The GNOME window of every Chrome window of the fixture, by its Chrome window number."""
-    from workspace_state import browser
-    browser.capture_browser(include_native_ids=True)
-    return {number: native for (_profile, number), native in browser._remembered_native_pairs().items()}
+    from workspace_state import browser, desktop
+    windows = {(profile, window['runtime_window_id']): window for profile in browser.connected_profiles()
+               for window in browser.request_browser('capture', profile=profile)['windows']}
+    natives = browser._chrome_shell_windows([], desktop.capture_shell())
+    return {number: native['id'] for (_, number), native in browser._native_windows(windows, natives).items()}
 
 
 def configure():

@@ -385,11 +385,10 @@ class AutoSaveTests(Base):
                 "id": "window-1", "workspace_index": 1, "monitor": {"index": 0}, "focused": focused,
                 "tabs": [{"url": url, "title": title, "active": True}]}]}]}
 
-    def test_periodic_checkpoint_captures_chrome_by_title(self):
+    def test_periodic_checkpoint_captures_chrome(self):
         new = self.chrome("https://example.test/new")
-        with self.real_capture({"return_value": deepcopy(new)}) as chrome:
+        with self.real_capture({"return_value": deepcopy(new)}):
             self.assertEqual(self.run_auto(), 0)
-        self.assertEqual(chrome.call_args.kwargs.get("by_title"), True)
         saved = storage.load()
         self.assertEqual(saved["browsers"]["google_chrome"], new)
         record = saved["category_provenance"]["browsers"]
@@ -522,7 +521,7 @@ class AutoSaveTests(Base):
         code, current = cli._auto_checkpoint(("terminals",))
         self.assertEqual((code, current), (0, True))
         self.assertEqual(self.capture.call_args.kwargs,
-                         {"browsers": False, "browsers_by_title": True, "only": {"terminals"}})
+                         {"browsers": False, "only": {"terminals"}})
         saved = storage.load()
         self.assertEqual(saved["desktop"], self.captured["desktop"])
         for category, field in (("file-manager", "file_manager"), ("vscode", "vscode"),

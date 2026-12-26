@@ -51,7 +51,7 @@ from .provider_results import (EvidenceState, PhaseEvidence, ProviderCount, RECI
                                ProviderEffectNotStarted, ProviderItemResult, ProviderRestoreError,
                                has_advisory)
 from .stage_state import deferred as stage_deferred, not_failed, stage_state
-from .browser_reconciliation import carry_ambiguous_placements, stale_recipe_message
+from .browser_reconciliation import stale_recipe_message
 from .snapshot_view import (
     BROWSER_KEY, _browser_state, _counts, _named_placement, _placement_workspace,
     _session_workspace, _terminal_records, _workspace_groups,
@@ -193,16 +193,11 @@ def _browser_problems(
     if failed:
         return ["Google Chrome capture failed: " + "; ".join(map(str, failed))]
     chrome = _browser_state(snapshot)
-    missing = [
-        window for _profile, window in browser_windows(chrome)
-        if (window.get("workspace_index") is None or window.get("monitor") is None)
-        and window.get("placement_ambiguous") is not True
-    ]
     problems = []
     if not chrome.get("available"):
         problems.append("the Google Chrome companion is unavailable")
     if chrome.get("errors"):
-        problems.append("a Google Chrome profile capture failed")
+        problems.append("Google Chrome was only read in part: " + "; ".join(chrome["errors"]))
     names = [str(profile.get("profile") or "Default") for profile in chrome.get("profiles", [])]
     if len(names) != len(set(names)):
         problems.append("Google Chrome profile labels are not unique")
@@ -210,8 +205,6 @@ def _browser_problems(
         missing_profiles = sorted(_profile_names(_browser_state(previous)) - set(names))
         if missing_profiles:
             problems.append("Google Chrome profiles were not captured: " + ", ".join(missing_profiles))
-    if missing:
-        problems.append(f"{len(missing)} Chrome window(s) have no placement")
     return problems
 
 
@@ -245,10 +238,8 @@ def capture_terminal_state(shell: dict[str, Any], names: list[str]) -> dict[str,
     return snapshot
 
 
-def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
-                 only: Collection[str] | None = None, context=None,
+def _capture_all(*, browsers: bool = True, only: Collection[str] | None = None, context=None,
                  include_native_ids: bool = False, native_window_ids: frozenset[int] | None = None,
-                 previous_browsers: dict[str, Any] | None = None,
                  strict_close: bool = False) -> dict[str, Any]:
     """Capture each category independently.
 
@@ -256,8 +247,7 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
     canonical recipe. A category that fails is recorded in `capture_errors`
     and never stops the others; the caller decides whether that category keeps
     its last good state. `only` names the categories to capture; terminals are
-    always captured, because the snapshot is built on them. With
-    `browsers_by_title`, Chrome windows are identified by title alone.
+    always captured, because the snapshot is built on them.
     """
     from .checkpoint import CaptureContext
     from .browser_reconciliation import digest
@@ -280,8 +270,7 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
            for provider in providers.PROVIDERS},
     }
     if browsers:
-        jobs["browsers"] = lambda: capture_browser(shell=context.shell, names=list(context.names),
-                                                   **({"by_title": True} if browsers_by_title else {}), **exact_ids)
+        jobs["browsers"] = lambda: capture_browser(shell=context.shell, names=list(context.names), **exact_ids)
     if only is not None:
         jobs = {name: job for name, job in jobs.items()
                 if name == "terminals" or name.replace("_", "-") in only}
@@ -298,7 +287,6 @@ def _capture_all(*, browsers: bool = True, browsers_by_title: bool = False,
     if isinstance(errors.get("vscode"), UnsafeEditorState):
         snapshot["capture_errors"]["vscode_unsafe"] = True
     if "browsers" in values:
-        carry_ambiguous_placements(values["browsers"], previous_browsers)
         _set_browser_state(snapshot, values["browsers"])
     for name in (provider.snapshot_key for provider in providers.PROVIDERS):
         if name in values:
@@ -664,8 +652,7 @@ def _checkpoint(skip, categories: Collection[str], *, final: bool = False) -> tu
     captured = set(categories) - ({"browsers"} if not capture_browsers else set())
     live_previous = _browser_state(previous)
     try:
-        snapshot = _capture_all(browsers=capture_browsers, browsers_by_title=True, only=captured,
-                                **({"previous_browsers": live_previous} if capture_browsers else {}))
+        snapshot = _capture_all(browsers=capture_browsers, only=captured)
     except TopologyChanged as error:
         return skip(str(error))
     conversation_warnings = list(snapshot.get("capture_warnings", {}).get("conversations", []))

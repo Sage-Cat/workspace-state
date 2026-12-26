@@ -111,13 +111,11 @@ class SaveRecipeIntegrityTests(unittest.TestCase):
         previous = self.recipe()
         observation = {"schema_version": 1, "captured_at": "earlier", "browser_state": {"profiles": []}}
         previous["browsers"]["google_chrome"]["latest_observation"] = observation
-        for failure in ("empty", "error", "unplaced"):
+        for failure in ("empty", "error"):
             current = self.empty_capture() if failure == "empty" else self.recipe()
             chrome = current["browsers"]["google_chrome"]
             if failure == "error":
                 chrome["errors"] = ["profile failed"]
-            elif failure == "unplaced":
-                del chrome["profiles"][0]["windows"][0]["monitor"]
             with self.subTest(failure=failure):
                 _, saved = self.invoke(previous, current)
                 if failure == "empty":

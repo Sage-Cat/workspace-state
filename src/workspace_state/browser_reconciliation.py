@@ -1,7 +1,6 @@
 """What tells Chrome windows apart, and the evidence a kept capture carries."""
 from __future__ import annotations
 
-from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
@@ -206,67 +205,3 @@ def stale_recipe_message(snapshot):
     reason = record.get("retained_reason") or "capture was incomplete"
     return (f"{ADVISORY_PREFIX}lagged {int(lag // 3600)} h {int(lag % 3600 // 60)} min "
             f"behind the desktop when it was saved: the last capture failed ({reason})")
-
-
-def _observed_placement(window):
-    return (window.get("workspace_index"), json.dumps(window.get("monitor", {}).get("index")),
-            json.dumps(window.get("geometry"), sort_keys=True))
-
-
-def carry_ambiguous_placements(current, previous):
-    """Give a window that could not be told apart its last known placement.
-
-    A placement is carried only when all of these hold: the window's tab URLs
-    name exactly one window in this capture and one in the previous recipe of the
-    same profile; the previous window's placement (observed or itself carried)
-    is the placement of one of the native windows this window could
-    be; and every carry of the profile together gives each window its own native
-    window. Otherwise nothing is carried for that profile, and its ambiguous
-    windows stay unplaced. The transient `_placement_options` is always removed.
-    """
-    carried = 0
-    old_profiles = {profile.get("profile"): profile for profile in (previous or {}).get("profiles", [])}
-    for profile in (current or {}).get("profiles", []):
-        windows = profile.get("windows", [])
-        old_windows = (old_profiles.get(profile.get("profile")) or {}).get("windows", [])
-
-        def key(window):
-            return tuple(sorted(_url_multiset(window).items()))
-        keys, old_keys = Counter(key(w) for w in windows), Counter(key(w) for w in old_windows)
-        wanted = {}
-        for index, window in enumerate(windows):
-            options = window.pop("_placement_options", None)
-            if window.get("placement_ambiguous") is not True or not options:
-                continue
-            if keys[key(window)] != 1 or old_keys[key(window)] != 1:
-                continue
-            old = next(w for w in old_windows if key(w) == key(window))
-            if type(old.get("workspace_index")) is not int or not isinstance(old.get("monitor"), dict):
-                continue
-            natives = [option for option in options
-                       if _observed_placement(option["fields"]) == _observed_placement(old)]
-            if natives:
-                wanted[index] = (old, natives)
-        # Every ambiguous window carried or none: a partial carry could not be told from a swap.
-        ambiguous = [i for i, w in enumerate(windows) if w.get("placement_ambiguous") is True]
-        if len(wanted) != len(ambiguous):
-            continue
-        owner = {}
-
-        def assign(index, seen):
-            for option in wanted[index][1]:
-                native = option["native_id"]
-                if native not in seen:
-                    seen.add(native)
-                    if native not in owner or assign(owner[native], seen):
-                        owner[native] = index
-                        return True
-            return False
-        if not all(assign(index, set()) for index in wanted):
-            continue
-        for index, (old, _natives) in wanted.items():
-            for field in ("workspace_index", "workspace", "monitor", "monitor_intent", "geometry"):
-                if field in old:
-                    windows[index][field] = deepcopy(old[field])
-            carried += 1
-    return carried

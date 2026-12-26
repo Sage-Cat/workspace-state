@@ -91,7 +91,7 @@ class StartupControlTests(unittest.TestCase):
         began=time.monotonic()
         try:
             with self.assertRaises(operations.StartupAborted):
-                browser._request_path(path,'restore_status',timeout=10)
+                browser._request_path(path,'restore_window',timeout=10)
             self.assertLess(time.monotonic()-began,1)
         finally:
             finish.set();thread.join(2);requester.join(2)

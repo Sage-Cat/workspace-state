@@ -147,7 +147,7 @@ def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | 
 
     jobs = {
         "terminals": lambda: _read_terminals(shell, names),
-        "browsers": lambda: browser.capture_browser(shell=shell, names=names, by_title=True, include_native_ids=True),
+        "browsers": lambda: browser.capture_browser(shell=shell, names=names, include_native_ids=True),
         "file_manager": scoped(file_manager.capture_file_manager, "file_manager"),
         "vscode": scoped(vscode.capture_vscode, "vscode"),
         "social_apps": scoped(social_apps.capture_social_apps, "social_apps"),

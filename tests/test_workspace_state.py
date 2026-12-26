@@ -20,13 +20,7 @@ from unittest.mock import patch
 import clocks
 from workspace_state import cli as workspace_state_cli, operations
 from workspace_state.cli import main as cli_main
-from workspace_state.browser import (
-    BROWSER_REQUIRED_CAPABILITIES,
-    _attach_desktop_placements,
-    _identify_native_window,
-    browser_window_placement,
-    profile_socket_path,
-)
+from workspace_state.browser import profile_socket_path
 from workspace_state.cli import (
     _autosave_from_tmux,
     _browser_problems,
@@ -520,117 +514,6 @@ class MonitorIdentityTests(unittest.TestCase):
             desktop_topology_signature(first),
             desktop_topology_signature(second),
         )
-
-
-class BrowserTests(unittest.TestCase):
-    companion_info = {
-        "protocol_version": 2,
-        "capabilities": sorted(BROWSER_REQUIRED_CAPABILITIES),
-    }
-
-    def test_matches_chrome_api_window_to_shell_placement(self):
-        profiles = [{
-            "profile": "Default",
-            "app_id": "google-chrome",
-            "windows": [{
-                "id": "window-1", "runtime_window_id": 7,
-                "bounds": {"left": 100, "top": 50, "width": 1200, "height": 800},
-                "state": "normal",
-                "tabs": [],
-            }],
-        }]
-        shell = {"windows": [{
-            "id": 42, "wm_class": "Google-chrome",
-            "workspace": 1,
-            "monitor": 2,
-            "monitor_identity": {
-                "connector": "DP-1", "edid_hash": "abc", "edid_checksum": "sum",
-            },
-            "monitor_geometry": {"index": 2, "x": 0, "y": 0, "width": 1920, "height": 1080},
-            "geometry": {"x": 102, "y": 52, "width": 1200, "height": 800},
-            "state": "maximized",
-        }]}
-        with patch("workspace_state.browser._identify_native_window", return_value=(42, {})), patch("workspace_state.browser.request_browser", return_value={"released": True}):
-            _attach_desktop_placements(profiles, shell, ["Life", "Research"])
-        window = profiles[0]["windows"][0]
-        self.assertEqual(window["workspace"], "Research")
-        self.assertEqual(window["monitor"]["connector"], "DP-1")
-        self.assertEqual(window["state"], "maximized")
-        placement = browser_window_placement(window)
-        self.assertEqual(placement["monitor_identity"]["edid_hash"], "abc")
-        self.assertEqual(placement["monitor_identity"]["edid_checksum"], "sum")
-
-    def test_focus_marker_maps_one_chrome_window_to_stable_gnome_id(self):
-        identification = {
-            "window_id": 42,
-            "marker_tab_id": 99,
-            "previous_active_tab_id": 11,
-            "token": "ignored-extension-token",
-        }
-
-        def request(action, payload=None, *, profile, timeout=60):
-            self.assertEqual(profile, "Default")
-            if action == "identify_window":
-                identification["token"] = payload["token"]
-                return identification
-            self.fail(f"unexpected action: {action}")
-
-        def shell():
-            return {
-                "windows": [{
-                    "id": 7,
-                    "app_ids": ["google-chrome"],
-                    "title": f"wsctl-identify:{identification['token']} - Google Chrome",
-                    "active": True,
-                }],
-            }
-
-        with patch("workspace_state.browser.request_browser", side_effect=request), patch(
-            "workspace_state.browser.capture_shell", side_effect=lambda: shell()
-        ), patch("workspace_state.browser.time.sleep"):
-            native_id, result = _identify_native_window(
-                profile="Default",
-                chrome_window_id=42,
-                app_id="google-chrome",
-            )
-        self.assertEqual(native_id, 7)
-        self.assertEqual(result["marker_tab_id"], 99)
-
-    def test_unique_marker_maps_a_window_already_on_an_inactive_workspace(self):
-        identification = {
-            "window_id": 42,
-            "marker_tab_id": 99,
-            "previous_active_tab_id": 11,
-            "token": "ignored-extension-token",
-        }
-
-        def request(action, payload=None, *, profile, timeout=60):
-            if action == "identify_window":
-                identification["token"] = payload["token"]
-                return identification
-            self.fail(f"unexpected action: {action}")
-
-        def shell():
-            return {
-                "windows": [{
-                    "id": 17,
-                    "app_ids": ["google-chrome"],
-                    "title": f"wsctl-identify:{identification['token']} - Google Chrome",
-                    "active": False,
-                    "workspace": 4,
-                }],
-            }
-
-        with patch("workspace_state.browser.request_browser", side_effect=request), patch(
-            "workspace_state.browser.capture_shell", side_effect=lambda: shell()
-        ), patch("workspace_state.browser.time.sleep"):
-            native_id, _result = _identify_native_window(
-                profile="Default",
-                chrome_window_id=42,
-                app_id="google-chrome",
-            )
-
-        self.assertEqual(native_id, 17)
 
 
 class NativeMessagingTests(unittest.TestCase):

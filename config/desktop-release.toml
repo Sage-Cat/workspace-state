@@ -7,11 +7,11 @@ files = ["src/**/*.py", "bin/*", "completions/_wsctl", "applications/*.desktop.i
 containers = ["{data}/workspace-state/chrome-extension"]
 # The companion keeps one worker URL and version while its sources are unchanged: Chrome
 # can retain a registration across releases. sha256 covers chrome-extension/; see docs/deployment.md.
-chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-6f3eb4de2f614cd24d7ce392", sha256="6f3eb4de2f614cd24d7ce39297ce484370d8d9f0f75cade7488520dbc8424f9d"}
+chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-39b64fc36162a5f6a4714f7e", sha256="39b64fc36162a5f6a4714f7e718ec9115be32eee80ee01c2b3ded9d9a149b441"}
 runtime = {kind="coordinator"}
 probes = [
  {name="native-host", runtime={kind="native-host"}},
- {name="chrome", protocol=3, capabilities=["exact_capture_identity", "restore_window", "finish_window", "installed_build_activation", "runtime_build", "native_mutation_status"], runtime={kind="chrome"}},
+ {name="chrome", protocol=3, capabilities=["exact_capture_identity", "restore_window", "finish_window", "installed_build_activation", "runtime_build"], runtime={kind="chrome"}},
  {name="vscode", protocol=1, capabilities=["runtime_build", "workspace_switch"], runtime={kind="vscode"}},
  {name="nemo", capabilities=["runtime_build", "workspace_launch_marker"], runtime={destination="org.sagecat.WorkspaceState.Nemo1", path="/org/sagecat/WorkspaceState/Nemo1", interface="org.sagecat.WorkspaceState.Nemo1"}},
 ]

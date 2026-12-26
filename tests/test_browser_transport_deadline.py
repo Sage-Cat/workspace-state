@@ -12,11 +12,11 @@ class TransportDeadlineTests(unittest.TestCase):
     def test_only_a_spent_deadline_or_a_silent_close_marks_the_host_stalled(self):
         missing = Path(tempfile.mkdtemp()) / "none.sock"
         with self.assertRaises(BrowserTransportUnavailable) as refused:
-            _request_path(missing, "ping", timeout=1, check_operation=False)
+            _request_path(missing, "ping", timeout=1)
         self.assertNotIsInstance(refused.exception, BrowserHostStalled)
         with patch("workspace_state.browser.time.monotonic", side_effect=[0, 100, 100, 100]), \
                 self.assertRaises(BrowserHostStalled):
-            _request_path(missing, "ping", timeout=1, check_operation=False)
+            _request_path(missing, "ping", timeout=1)
 
 
 if __name__ == "__main__":

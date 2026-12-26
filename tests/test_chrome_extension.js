@@ -5,19 +5,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const session = {};
 const localStorage = {};
 let windows = [];
 let nativeGroups = [];
 let nextWindowId = 100;
 let nextTabId = 1000;
-let onCreate = null;
-let onWindowUpdate = null;
-let onRemoveTabs = null;
-let onGetTab = null;
-let leaseClock = 1000000;
-const leaseTimers = new Map();
-let nextTimerId = 0;
 let failUrl = null;
 const createdWindows = [];
 
@@ -62,16 +54,6 @@ const chrome = {
             set: async values => Object.assign(localStorage, structuredClone(values)),
             remove: async key => delete localStorage[key],
         },
-        session: {
-            get: async key => key === null ? structuredClone(session) :
-                (Object.hasOwn(session, key) ? {[key]: structuredClone(session[key])} : {}),
-            set: async values => Object.assign(session, structuredClone(values)),
-            remove: async key => delete session[key],
-            clear: async () => {
-                for (const key of Object.keys(session))
-                    delete session[key];
-            },
-        },
     },
     windows: {
         getAll: async () => structuredClone(windows),
@@ -87,7 +69,6 @@ const chrome = {
             return window;
         },
         update: async (id, changes) => {
-            onWindowUpdate?.(id, changes);
             return Object.assign(findWindow(id), changes);
         },
         remove: async id => {
@@ -107,11 +88,10 @@ const chrome = {
         },
         query: async ({windowId}) => findWindow(windowId).tabs,
         remove: async ids => {
-            onRemoveTabs?.(ids);
             const removed = new Set(Array.isArray(ids) ? ids : [ids]);
             windows.forEach(window => { window.tabs = window.tabs.filter(tab => !removed.has(tab.id)); });
         },
-        get: async id => { onGetTab?.(id); return structuredClone(findTab(id)); },
+        get: async id => structuredClone(findTab(id)),
         update: async (id, changes) => {
             const tab = findTab(id);
             if (changes.active)
@@ -127,14 +107,11 @@ const chrome = {
                 index: window.tabs.length, active: false};
             navigate(tab, data.url);
             Object.assign(tab, {status: 'loading', pinned: Boolean(data.pinned)});
-            if (data.url.includes("identify.html?token="))
-                tab.title = new URL(data.url).searchParams.get("token");
             if (data.active) {
                 window.tabs.forEach(item => { item.active = false; });
                 tab.active = true;
             }
             window.tabs.push(tab);
-            onCreate?.(tab);
             return tab;
         },
     },
@@ -142,37 +119,16 @@ const chrome = {
 
 const workerPath = path.join(__dirname, '..', 'chrome-extension', 'service-worker.js');
 const definitions = fs.readFileSync(workerPath, 'utf8').split('\nchrome.runtime.onInstalled.addListener')[0];
-function loadWorker() {
-    const worker = vm.createContext({
-        chrome, console, URL, Date: {now: () => leaseClock}, WSCTL_BUILD_REVISION: 'test-release',
-        clearTimeout: id => leaseTimers.delete(id),
-        setTimeout: (callback, delay) => {
-            if (delay >= 1000) {
-                const id = ++nextTimerId;
-                leaseTimers.set(id, () => { leaseTimers.delete(id); return callback(); });
-                return id;
-            }
-            callback();
-        },
-    });
-    vm.runInContext(definitions, worker, {filename: workerPath});
-    return worker;
-}
-const context = loadWorker();
+const context = vm.createContext({chrome, console, URL, WSCTL_BUILD_REVISION: 'test-release', setTimeout, clearTimeout});
+vm.runInContext(definitions, context, {filename: workerPath});
 
 function reset() {
-    for (const key of Object.keys(session))
-        delete session[key];
     for (const key of Object.keys(localStorage))
         delete localStorage[key];
     windows = [];
     nativeGroups = [];
     createdWindows.length = 0;
     failUrl = null;
-    onCreate = null;
-    onWindowUpdate = onRemoveTabs = onGetTab = null;
-    leaseClock = 1000000;
-    leaseTimers.clear();
 }
 
 const TOKEN = 'a'.repeat(32);
@@ -219,6 +175,19 @@ async function testRestoreAnswersBeforePagesLoad() {
     assert.equal((await finish()).finished, false, 'a finished window has no marker left');
 }
 
+async function testCaptureShowsWhichWindowIsNotFinished() {
+    reset();
+    windows = [chromeWindow(5, ['https://example.test/open'])];
+    const running = restore(savedWindow());
+    const urls = async () => [...(await context.dispatch({action: 'capture'})).windows]
+        .map(window => [...window.tabs].map(tab => tab.url));
+    assert.deepEqual((await urls())[0], ['https://example.test/open'], 'a running restore holds up no save');
+    await running;
+    assert.equal((await urls())[1][0], MARKER);
+    await finish();
+    assert.deepEqual((await urls())[1], savedWindow().tabs.map(tab => tab.url));
+}
+
 async function testRestoreAdoptsTheStartWindow() {
     reset();
     windows = [chromeWindow(5, [MARKER])];
@@ -252,174 +221,6 @@ async function testRestoreNeedsATokenAndTabs() {
     assert.equal(createdWindows.length, 0);
 }
 
-async function testIdentificationLeases() {
-    const identify = payload => context.dispatch({action: 'identify_window', payload});
-    const release = payload => context.dispatch({action: 'release_window_identification', payload});
-    const expire = () => context.dispatch({action: 'release_expired_identifications'});
-    const ping = () => context.dispatch({action: 'ping'});
-    const setup = () => {
-        reset();
-        windows = [chromeWindow(71, ['https://example.com/original', 'https://example.com/other'])];
-        return windows[0].tabs.map(tab => tab.id);
-    };
-    for (const failure of ['title', 'create-reply']) {
-        const ids = setup();
-        if (failure === 'title') onGetTab = id => {
-            if (!ids.includes(id)) { onGetTab = null; throw new Error('Title read failed'); }
-        };
-        if (failure === 'create-reply') onCreate = () => { throw new Error('Create reply failed'); };
-        await assert.rejects(identify({window_id: 71, token: 'failed-identify'}), /failed/);
-        assert.deepEqual(windows[0].tabs.map(tab => tab.id), ids,
-            `${failure} failure must not orphan the created marker`);
-        assert.equal(windows[0].tabs[0].active, true);
-    }
-
-    let ids = setup();
-    let marker = await identify({window_id: 71, token: 'lost-caller'});
-    assert.ok(Number.isFinite(marker.expires_at));
-    await assert.rejects(identify({window_id: 71, token: 'competing-caller'}), /identification/);
-    assert.equal((await ping()).active_identifications, 1, 'a second caller cannot discard a live lease');
-    let cleanup = await expire();
-    assert.equal(cleanup.released, 0);
-    assert.equal(cleanup.live_identifications, 1, 'shutdown cleanup defers a live lease');
-    leaseClock = marker.expires_at;
-    cleanup = await expire();
-    assert.equal(cleanup.released, 1, 'a cancelled caller cannot hold an expired lease forever');
-    assert.equal(cleanup.active_identifications, 0);
-    assert.deepEqual(windows[0].tabs.map(tab => tab.id), ids);
-    assert.equal(windows[0].tabs[0].active, true);
-
-    ids = setup();
-    marker = await identify({window_id: 71, token: 'failed-release'});
-    onRemoveTabs = () => { throw new Error('Removal rejected'); };
-    assert.equal((await release(marker)).released, false, 'removal failure cannot report successful release');
-    assert.equal((await ping()).active_identifications, 1);
-    onRemoveTabs = null;
-    assert.equal((await release(marker)).released, true);
-    assert.equal((await release(marker)).released, true, 'a lost release reply is safely retryable');
-    assert.deepEqual(windows[0].tabs.map(tab => tab.id), ids);
-
-    setup();
-    marker = await identify({window_id: 71, token: 'renewed'});
-    const originalExpiry = marker.expires_at;
-    leaseClock += 30000;
-    const renewed = await context.dispatch({action: 'renew_window_identification', payload: marker});
-    assert.ok(renewed.expires_at > originalExpiry);
-    leaseClock = originalExpiry;
-    assert.equal((await expire()).released, 0, 'renewed live identification cannot expire at its old deadline');
-    leaseClock = renewed.expires_at;
-    await assert.rejects(context.dispatch({action: 'renew_window_identification', payload: marker}), /Live matching/);
-    const timers = [...leaseTimers.values()];
-    assert.equal(timers.length, 1, 'renewal replaces the original cleanup timer');
-    await timers[0]();
-    assert.equal((await ping()).active_identifications, 0, 'timer cleans an orphan without a shutdown request');
-
-    for (const failure of ['removal', 'sole-tab']) {
-        setup();
-        marker = await identify({window_id: 71, token: 'bounded-cleanup'});
-        let removalAttempts = 0;
-        if (failure === 'removal') onRemoveTabs = () => { removalAttempts += 1; throw new Error('Removal rejected'); };
-        else windows[0].tabs = [findTab(marker.marker_tab_id)];
-        leaseClock = marker.expires_at;
-        await [...leaseTimers.values()][0]();
-        assert.equal(leaseTimers.size, 0, `${failure} cannot schedule an endless expiry retry`);
-        await context.dispatch({action: 'release_expired_identifications', payload: {automatic: true}});
-        assert.equal(removalAttempts, failure === 'removal' ? 1 : 0);
-        assert.equal((await ping()).expired_identifications, 1);
-        if (failure === 'removal') {
-            onRemoveTabs = null;
-            assert.equal((await expire()).released, 1, 'explicit cleanup can retry after automatic failure');
-        }
-    }
-
-    for (const change of ['active', 'url', 'pending', 'sole-tab']) {
-        ids = setup();
-        marker = await identify({window_id: 71, token: 'user-edit'});
-        const tab = findTab(marker.marker_tab_id);
-        if (change === 'active') windows[0].tabs.forEach(item => { item.active = item.id === ids[1]; });
-        if (change === 'url') tab.url = 'https://example.com/user-page';
-        if (change === 'pending') tab.pendingUrl = 'https://example.com/user-page';
-        if (change === 'sole-tab') windows[0].tabs = [tab];
-        leaseClock = marker.expires_at;
-        cleanup = await expire();
-        if (change === 'active') {
-            assert.deepEqual(windows[0].tabs.map(item => item.id), ids);
-            assert.equal(findTab(ids[1]).active, true, 'expiry must preserve the user-selected tab');
-        } else {
-            assert.ok(windows[0].tabs.some(item => item.id === marker.marker_tab_id),
-                `${change}: cleanup must not close real content or the last tab`);
-        }
-        if (change === 'sole-tab') {
-            assert.equal(cleanup.active_identifications, 1);
-            assert.equal(cleanup.released, 0);
-        }
-    }
-
-    ids = setup();
-    marker = await identify({window_id: 71, token: 'wrong-token'});
-    assert.equal((await release({...marker, token: 'other-token'})).released, false);
-    assert.equal((await ping()).active_identifications, 1);
-    assert.equal((await release({window_id: 71, token: marker.token})).released, true,
-        'cancellation can release its known token even when the create reply was lost');
-
-    for (const browserRestart of [false, true]) {
-        setup();
-        marker = await identify({window_id: 71, token: 'restart'});
-        if (browserRestart) {
-            for (const key of Object.keys(session)) delete session[key];
-            windows[0].id = 72;
-            windows[0].tabs.forEach(tab => { tab.windowId = 72; tab.id = nextTabId++; });
-        }
-        leaseTimers.clear(); // The old service worker no longer owns a timer.
-        const restarted = vm.createContext({chrome, console, URL, Date: {now: () => leaseClock},
-            setTimeout: callback => { const id = ++nextTimerId; leaseTimers.set(id, callback); return id; },
-            clearTimeout: id => leaseTimers.delete(id)});
-        vm.runInContext(definitions, restarted);
-        leaseClock = marker.expires_at;
-        cleanup = await restarted.dispatch({action: 'release_expired_identifications'});
-        assert.equal(cleanup.released, 1, 'owned orphan remains recoverable after worker/browser restart');
-        assert.equal(cleanup.active_identifications, 0);
-        assert.equal(windows[0].tabs.length, 2);
-        if (!browserRestart)
-            assert.equal(windows[0].tabs[0].active, true, 'same-session cleanup restores the original active tab');
-    }
-
-    setup();
-    marker = await identify({window_id: 71, token: 'duplicate-after-crash'});
-    for (const key of Object.keys(session)) delete session[key];
-    windows.push(chromeWindow(72, ['https://example.com/real', findTab(marker.marker_tab_id).url]));
-    leaseClock = marker.expires_at;
-    cleanup = await expire();
-    assert.equal(cleanup.released, 0, 'durable journal cannot choose between duplicated restored markers');
-    assert.equal(cleanup.active_identifications, 2);
-    assert.equal(windows[0].tabs.length, 3);
-    assert.equal(windows[1].tabs.length, 2);
-
-    setup();
-    marker = await identify({window_id: 71, token: 'lost-session-write'});
-    // Model termination after durable commit but before the corresponding
-    // session write: the old session map exists, but lacks the new lease.
-    session.__wsctl_identification_leases = {};
-    leaseClock = marker.expires_at;
-    assert.equal((await expire()).released, 1, 'an older session map cannot hide durable ownership');
-    assert.equal(windows[0].tabs.length, 2);
-
-    setup();
-    marker = await identify({window_id: 71, token: 'invalid-journal'});
-    localStorage.__wsctl_identification_leases[marker.token].marker_url = 'https://example.com/original';
-    localStorage.__wsctl_identification_leases[marker.token].marker_tab_id = windows[0].tabs[0].id;
-    leaseClock = marker.expires_at;
-    cleanup = await expire();
-    assert.equal(cleanup.released, 0, 'journal entries cannot authorize closure of non-marker URLs');
-    assert.equal(windows[0].tabs.length, 3);
-
-    setup();
-    windows[0].tabs.push({...chromeWindow(71, ['chrome-extension://test/identify.html?token=legacy']).tabs[0], index: 2});
-    cleanup = await expire();
-    assert.equal(cleanup.released, 0, 'unknown legacy marker has no proven expiry');
-    assert.equal(cleanup.unowned_identifications, 1);
-}
-
 async function testNativeReconnect() {
     const ports = [];
     const timers = new Map();
@@ -442,7 +243,7 @@ async function testNativeReconnect() {
                 return port;
             },
         },
-        storage: {session: {get: async () => ({})}, local: {
+        storage: {local: {
             get: async () => ({...config}),
             set: async values => {
                 writes += 1;
@@ -485,7 +286,6 @@ async function testInstalledBuildActivation() {
     const oldRevision = 'r-' + '1'.repeat(24);
     const newRevision = 'r-' + '2'.repeat(24);
     const local = {};
-    let open = [];
     let reloads = 0;
     function worker() {
         const mockChrome = {
@@ -494,9 +294,7 @@ async function testInstalledBuildActivation() {
             }},
             storage: {
                 local: {get: async () => ({...local}), set: async value => Object.assign(local, value)},
-                session: {get: async () => ({})},
             },
-            windows: {getAll: async () => open},
         };
         const result = vm.createContext({chrome: mockChrome, URL, console,
             WSCTL_BUILD_REVISION: oldRevision, setTimeout, clearTimeout});
@@ -507,17 +305,13 @@ async function testInstalledBuildActivation() {
     await current.activateInstalledBuild({revision: oldRevision}, null);
     await current.activateInstalledBuild({revision: 'development'}, null);
     assert.equal(reloads, 0, 'same or unknown installed build never reloads');
-    open = [chromeWindow(7, ['chrome-extension://test/identify.html?token=held'])];
+    vm.runInContext('activeNativeMutations = 1', current);
     await current.activateInstalledBuild({revision: newRevision}, null);
-    assert.equal(reloads, 0, 'identification lease must survive mismatch');
+    assert.equal(reloads, 0, 'in-flight work must survive mismatch');
     await assert.rejects(current.dispatch({action: 'restore_window'}), /activation is pending/);
     await current.activateInstalledBuild({revision: oldRevision}, null);
     assert.equal(vm.runInContext('activationPending', current), false,
         'rollback to the loaded build clears pending activation');
-    open = [];
-    vm.runInContext('activeNativeMutations = 1', current);
-    await current.activateInstalledBuild({revision: newRevision}, null);
-    assert.equal(reloads, 0, 'in-flight work must survive mismatch');
     vm.runInContext('activeNativeMutations = 0', current);
     await current.activateInstalledBuild({revision: newRevision}, null);
     assert.equal(reloads, 1);
@@ -529,11 +323,11 @@ async function testInstalledBuildActivation() {
 
 async function main() {
     await testRestoreAnswersBeforePagesLoad();
+    await testCaptureShowsWhichWindowIsNotFinished();
     await testRestoreAdoptsTheStartWindow();
     await testRefusedAddressKeepsItsPlace();
     await testPopupTakesItsPageWhenFinished();
     await testRestoreNeedsATokenAndTabs();
-    await testIdentificationLeases();
     await testNativeReconnect();
     await testInstalledBuildActivation();
 }

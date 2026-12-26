@@ -179,7 +179,6 @@ uninstall:
 check:
 	python3 scripts/run-tests.py
 	node --check chrome-extension/service-worker.js
-	node --check chrome-extension/identify.js
 	node tests/test_chrome_extension.js
 	$(MAKE) check-vscode
 
