@@ -261,7 +261,6 @@ class WorkspaceSwitchTests(unittest.TestCase):
     def test_parked_profiles_skip_native_session_replay_after_last_window_closes(self):
         self.assertEqual(self.apply("off"), 0)
         entry = self.archive()
-        entry["snapshot"]["vscode"] = {"windows": [{"user_data_dir": "/example/editor"}]}
         cli._set_browser_state(entry["snapshot"], {"profiles": [
             {"profile": "Default", "windows": [{"id": "one"}]}]})
         for phase in ("off", "closing", "opening"):
@@ -269,7 +268,6 @@ class WorkspaceSwitchTests(unittest.TestCase):
                 switch._write(entry, phase)
                 projected = switch.suppress(recipe())
                 self.assertEqual(projected["_workspace_switch_cold_profiles"], {"Default"})
-                self.assertEqual(projected["_workspace_switch_blocked_vscode_scopes"], {"/example/editor"})
                 expected = set() if phase == "off" else {"Default"}
                 self.assertEqual(projected["_workspace_switch_blocked_profiles"], expected)
 

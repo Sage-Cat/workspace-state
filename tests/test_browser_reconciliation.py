@@ -1,48 +1,7 @@
 """What tells saved Chrome windows apart; synthetic data only."""
-from copy import deepcopy
 import unittest
 
 from workspace_state import browser_reconciliation as reconciliation
-
-
-def fixture():
-    """A saved catalog with a retained observation, and the Chrome that shows the observed one."""
-    def window(label, url, group=None):
-        return {'id': label, 'type': 'normal', 'incognito': False,
-                'tabs': [{'url': url, 'pinned': False, 'group': group}],
-                'groups': ([{'id': group, 'title': 'Work', 'color': 'blue', 'collapsed': False}]
-                           if group else []),
-                'workspace_index': 2, 'monitor': {'index': 0},
-                'geometry': {'x': 0, 'y': 0, 'width': 800, 'height': 600}}
-    profile = {'profile': 'Default', 'profile_directory': 'Default', 'app_id': 'chrome',
-               'windows': [window('window-1', 'https://example.test/new', 'g1'),
-                           window('window-2', 'https://example.test/other')]}
-    observed = {'available': True, 'errors': [], 'profiles': [profile]}
-    saved = deepcopy(observed)
-    saved['profiles'][0]['windows'][0]['tabs'][0]['url'] = 'https://example.test/old'
-    snapshot = {'created_at': '2026-10-03T20:00:00+00:00',
-                'browsers': {'google_chrome': saved},
-                'capture_context': {'schema_version': 2, 'captured_at': '2026-10-03T20:00:00.125+00:00',
-                                    'capture_id': '00000000-0000-4000-8000-000000000001',
-                                    'completed_at': '2026-10-03T20:00:04.500+00:00',
-                                    'snapshot_created_at': '2026-10-03T20:00:00+00:00',
-                                    'provider_evidence': {'browsers': {'state': 'captured',
-                                                                    'content_digest': reconciliation.digest(observed)}}},
-                'capture_errors': {'preserved_categories': [
-                    'retained the saved browsers recipe because restoration did not complete this login']}}
-    saved['latest_observation'] = {
-        'schema_version': 2, 'capture_id': snapshot['capture_context']['capture_id'],
-        'captured_at': snapshot['capture_context']['completed_at'],
-        'browser_digest': reconciliation.digest(observed),
-        'retained_recipe_digest': reconciliation.recipe_digest(saved), 'browser_state': deepcopy(observed)}
-    live = deepcopy(profile)
-    for i, item in enumerate(live['windows']):
-        item['runtime_window_id'] = 100 + i
-    return snapshot, {'Default': live}
-
-
-def observation(snapshot):
-    return snapshot['browsers']['google_chrome']['latest_observation']
 
 
 def saved(*urls, **fields):

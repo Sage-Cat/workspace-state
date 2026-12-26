@@ -252,23 +252,6 @@ async function testRestoreNeedsATokenAndTabs() {
     assert.equal(createdWindows.length, 0);
 }
 
-async function testParkingMarker() {
-    reset();
-    const target = chromeWindow(5, ['https://example.test/one', 'https://example.test/two']);
-    windows = [target];
-    const saved = await context.captureWindow(target, 0);
-    const marker = 'b'.repeat(64);
-    const prepare = {action: 'prepare_workspace_window', payload: {marker, window_id: 5, window: saved}};
-    assert.equal((await context.dispatch(prepare)).prepared, true);
-    assert.equal((await context.dispatch(prepare)).prepared, true);
-    assert.equal(target.tabs.length, 3);
-    assert.equal((await context.captureWindow(target, 0)).tabs.length, 2,
-        'the parking marker is no part of the window');
-    const cancel = {action: 'cancel_workspace_window', payload: {marker, window_id: 5}};
-    assert.equal((await context.dispatch(cancel)).cancelled, true);
-    assert.equal(target.tabs.length, 2);
-}
-
 async function testIdentificationLeases() {
     const identify = payload => context.dispatch({action: 'identify_window', payload});
     const release = payload => context.dispatch({action: 'release_window_identification', payload});
@@ -550,7 +533,6 @@ async function main() {
     await testRefusedAddressKeepsItsPlace();
     await testPopupTakesItsPageWhenFinished();
     await testRestoreNeedsATokenAndTabs();
-    await testParkingMarker();
     await testIdentificationLeases();
     await testNativeReconnect();
     await testInstalledBuildActivation();

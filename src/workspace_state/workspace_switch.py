@@ -591,10 +591,6 @@ def suppress(snapshot: dict) -> dict:
                if profile.get("windows")}
     result["_workspace_switch_cold_profiles"] = cold_profiles - (enabled - blocked_profiles)
     result["_workspace_switch_blocked_profiles"] = blocked_profiles
-    result["_workspace_switch_blocked_vscode_scopes"] = {
-        window["user_data_dir"] for entry in entries.values() if entry["phase"] != "on"
-        for window in (entry["snapshot"].get("vscode") or {}).get("windows", [])
-    }
     return result
 
 
@@ -813,21 +809,6 @@ def _closing_windows(cli, shell: dict, slot: dict, entry: dict) -> dict[int, dic
     return windows
 
 
-def _browser_windows(cli, entry: dict) -> dict:
-    from .browser import browser_windows
-    return {window["_native_id"]: (profile["profile"], window,
-            f"{entry['token']}:{profile['profile']}:{window['id']}")
-            for profile, window in browser_windows(snapshot_view._browser_state(entry["snapshot"]))}
-
-
-def _cancel_browser_markers(browser_windows: dict, still_open) -> None:
-    from . import browser
-    for wid in still_open:
-        if wid in browser_windows:
-            profile, _saved, token = browser_windows[wid]
-            browser.cancel_workspace_window(profile, token)
-
-
 # wsctl starts a configured app as wsctl-app-social-<app>-<8 hex>.service; no
 # other wsctl unit (an Alacritty window, Chrome) ever qualifies.
 APP_SCOPE = re.compile(r"app-[^/]+\.scope|snap\.[^/]+\.scope|wsctl-app-social-[A-Za-z0-9_-]+-[0-9a-f]{8}\.service")
@@ -1011,7 +992,6 @@ def _recipe_problems(cli, shell: dict, slot: dict, windows: dict[int, dict]) -> 
 def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
     if previous and previous["phase"] == "opening":
         raise CommandError("Finish turning on this workspace before switching it off again")
-    browser_windows = {}
     if previous and previous["phase"] in {"closing", "off"}:
         entry = previous
         remaining = _closing_windows(cli, shell, slot, entry)
@@ -1022,7 +1002,6 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
             _close_unknown(cli, shell, slot, entry)
             return
         if remaining:
-            _cancel_browser_markers(_browser_windows(cli, entry), remaining)
             # The first attempt may have closed a subset. Check before retrying
             # that each still-live recipe equals its archived original.
             fresh = _snapshot(cli, shell, slot, remaining)
@@ -1030,12 +1009,6 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
                                 include_detached=False)
             if _recipe(fresh) != _recipe(archived):
                 raise SwitchPartial("A live window's contents changed; turn the workspace on before archiving again")
-            browser_windows = _browser_windows(cli, entry)
-            for window in _records(fresh):
-                wid = window["_native_id"]
-                if wid in browser_windows:
-                    profile, saved, token = browser_windows[wid]
-                    browser_windows[wid] = profile, {**saved, "_browser_window_id": window["_browser_window_id"]}, token
     else:
         if EDIT_CAPABILITY in shell.get("capabilities", ()) and len(shell["workspaces"]) <= 1:
             raise CommandError(f"{slot['name']} is the last workspace and cannot be switched off")
@@ -1059,10 +1032,7 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
         entry["known_scopes"] = sorted({path for window in known_now.values()
                                         if (path := _cgroup_path(window["pid"])) is not None})
         _write(entry, "closing", "Waiting for the workspace windows to close")
-        browser_windows = _browser_windows(cli, entry)
 
-    from . import browser
-    prepared = set()
     try:
         _close_unknown(cli, shell, slot, entry)
         current, target = _refresh(shell, slot)
@@ -1072,32 +1042,21 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
             candidates = _closing_windows(cli, current, target, entry)
             if wid not in candidates:
                 continue
-            if wid in browser_windows:
-                profile, saved, token = browser_windows[wid]
-                # Track cleanup before the native call in case its response
-                # is interrupted after the marker was added.
-                prepared.add(wid)
-                browser.prepare_workspace_window(profile, saved, token)
-                current, target = _refresh(shell, slot)
-                candidates = _closing_windows(cli, current, target, entry)
-                if wid not in candidates:
-                    continue
-            else:
-                # Recheck even if the compositor title stayed the same. A
-                # background tab, editor or pane can change independently.
-                fresh = _snapshot(cli, current, target, {wid: candidates[wid]})
-                saved = _project(entry["snapshot"], lambda item, _: item.get("_native_id") == wid,
-                                 include_detached=False)
-                if _recipe(fresh) != _recipe(saved):
-                    raise CommandError("A window's contents changed after capture; its archived copy was preserved")
-                current, target = _refresh(shell, slot)
-                candidates = _closing_windows(cli, current, target, entry)
-                if wid not in candidates:
-                    continue
-                from . import file_manager, vscode
-                for provider, field in ((file_manager, "file_manager"), (vscode, "vscode")):
-                    for record in (fresh.get(field) or {}).get("windows", []):
-                        provider.verify_switch_close(record)
+            # Recheck even if the compositor title stayed the same. A
+            # background tab, editor or pane can change independently.
+            fresh = _snapshot(cli, current, target, {wid: candidates[wid]})
+            saved = _project(entry["snapshot"], lambda item, _: item.get("_native_id") == wid,
+                             include_detached=False)
+            if _recipe(fresh) != _recipe(saved):
+                raise CommandError("A window's contents changed after capture; its archived copy was preserved")
+            current, target = _refresh(shell, slot)
+            candidates = _closing_windows(cli, current, target, entry)
+            if wid not in candidates:
+                continue
+            from . import file_manager, vscode
+            for provider, field in ((file_manager, "file_manager"), (vscode, "vscode")):
+                for record in (fresh.get(field) or {}).get("windows", []):
+                    provider.verify_switch_close(record)
             if reason := desktop.close_window(candidates[wid], workspace=slot["name"], epoch=entry["epoch"]):
                 raise CommandError(f"GNOME refused to close a window: {reason}")
         deadline = time.monotonic() + CLOSE_WAIT_SECONDS
@@ -1110,15 +1069,8 @@ def _off(cli, shell: dict, slot: dict, previous: dict | None) -> None:
                 raise CommandError("A window is still open; finish any save prompt and retry")
             time.sleep(0.1)
     except (OSError, RuntimeError, ValueError) as error:
-        detail = str(error)
-        try:
-            current, _ = _refresh(shell, slot, same_capture=False)
-            _cancel_browser_markers(browser_windows, (item["id"] for item in current["windows"]
-                                                     if item["id"] in prepared))
-        except (OSError, RuntimeError, ValueError):
-            detail += ". Chrome marker cleanup will resume on retry"
-        _write(entry, "closing", detail)
-        raise SwitchPartial(detail) from error
+        _write(entry, "closing", str(error))
+        raise SwitchPartial(str(error)) from error
 
 
 def _window_recipes(snapshot: dict):
@@ -1245,8 +1197,6 @@ def _on(cli, shell: dict, slot: dict, entry: dict | None) -> None:
     originals = {window["id"] for window in shell["windows"]
                  if shell["enable_epoch"] == entry["epoch"]
                  and window["pid"] == entry["originals"].get(str(window["id"]), {}).get("pid")}
-    if originals:
-        _cancel_browser_markers(_browser_windows(cli, entry), originals)
     snapshot = _project(entry["snapshot"], lambda item, _: item.get("_native_id") not in originals,
                         include_detached=not originals)
     if any(_records(snapshot)):

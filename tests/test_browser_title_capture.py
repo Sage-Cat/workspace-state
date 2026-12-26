@@ -270,9 +270,8 @@ class TitleCaptureTests(unittest.TestCase):
         one, two, mail = self.passive_capture(windows, natives)
         for ambiguous in (one, two):
             self.assertNotIn("_native_id", ambiguous)
-            self.assertNotIn("_browser_window_id", ambiguous)
             self.assertTrue(ambiguous["placement_ambiguous"])
-        self.assertEqual((mail["_native_id"], mail["_browser_window_id"], mail["workspace_index"]), (3, 13, 1))
+        self.assertEqual((mail["_native_id"], mail["workspace_index"]), (3, 1))
 
         # Even when focus/size could distinguish the placements, those
         # signals alone cannot prove native identities for lifecycle capture.

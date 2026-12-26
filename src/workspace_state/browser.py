@@ -552,7 +552,6 @@ def _attach_desktop_placements(
             matches[index] = native_by_id[native_id]
             if include_native_ids:
                 window["_native_id"] = native_id
-                window["_browser_window_id"] = runtime_id
             used_shell.add(native_id)
             proven.append((str(profile.get("profile") or "Default"), runtime_id, native_id))
         finally:
@@ -856,10 +855,9 @@ def _attach_title_placements(profiles: list[dict[str, Any]], names: list[str], *
                             if type(names_by_index[index][1]) is int and type(native) is int],
                            epoch=second_shell.get("enable_epoch"))
     for index, window in enumerate(chrome_windows):
-        runtime_id = window.pop("runtime_window_id", None)
+        window.pop("runtime_window_id", None)
         if include_native_ids and index in second[0]:
             window["_native_id"] = second[0][index]["id"]
-            window["_browser_window_id"] = runtime_id
     _apply_browser_placements(browser_windows, second[0], names, second[1].options)
 
 
@@ -940,26 +938,6 @@ def capture_browser(
         "profiles": sorted(profiles, key=lambda item: str(item.get("profile", ""))),
         "errors": errors,
     }
-
-
-def _workspace_marker(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def prepare_workspace_window(profile: str, window: dict, restore_token: str) -> dict:
-    result = request_browser("prepare_workspace_window", {
-        "window_id": window["_browser_window_id"], "window": window,
-        "marker": _workspace_marker(restore_token),
-    }, profile=profile)
-    if not isinstance(result, dict) or result.get("prepared") is not True:
-        raise BrowserUnavailable("Chrome could not mark the exact window for native session restore")
-    return result
-
-
-def cancel_workspace_window(profile: str, restore_token: str) -> None:
-    result = request_browser("cancel_workspace_window", {"marker": _workspace_marker(restore_token)}, profile=profile)
-    if not isinstance(result, dict) or result.get("cancelled") is not True:
-        raise BrowserUnavailable("Chrome could not clear the workspace marker")
 
 
 def browser_window_placement(window: dict[str, Any]) -> dict[str, Any] | None:

@@ -8,7 +8,6 @@ const PROTOCOL_VERSION = 3;
 const IDENTIFY_PAGE = chrome.runtime.getURL('identify.html');
 // A native browser page keeps its origin after session restore, so extension
 // reload cannot close it as an extension-owned tab.
-const WORKSPACE_MARKER_PREFIX = 'chrome://version/#wsctl-workspace-';
 const IDENTIFICATION_LEASE_KEY = '__wsctl_identification_leases';
 const IDENTIFICATION_LEASE_MS = 60000;
 // A restored window starts as this page, so its title names it at once. wsctl
@@ -33,7 +32,6 @@ const MUTATING_ACTIONS = new Set([
     'restore_window', 'finish_window', 'identify_window',
     'release_window_identification', 'release_expired_identifications',
     'renew_window_identification',
-    'prepare_workspace_window', 'cancel_workspace_window',
 ]);
 
 async function configuration() {
@@ -65,9 +63,8 @@ function restoreMarker(tab) {
 
 // Tabs that are not wsctl's own. A window of nothing else is shown as it is.
 function ownContent(window) {
-    const content = workspaceContent(window);
-    const tabs = (content.tabs ?? []).filter(tab => !restoreMarker(tab));
-    return tabs.length ? {...content, tabs} : content;
+    const tabs = (window.tabs ?? []).filter(tab => !restoreMarker(tab));
+    return tabs.length ? {...window, tabs} : window;
 }
 
 function browserWindowSummary(window) {
@@ -159,17 +156,6 @@ async function captureBrowser(payload = {}) {
     };
 }
 
-function reconciliationSignature(window) {
-    const tabs = window.tabs ?? [];
-    const groups = new Map((window.groups ?? []).map(group => [group.id, [
-        tabs.flatMap((tab, index) => tab.group === group.id ? [index] : []),
-        group.title ?? '', group.color, Boolean(group.collapsed),
-    ]]));
-    return JSON.stringify([window.type, Boolean(window.incognito), tabs.map(tab => [
-        tab.url, Boolean(tab.pinned), groups.get(tab.group) ?? null,
-    ])]);
-}
-
 async function findMarkerTab(token) {
     const windows = await chrome.windows.getAll({populate: true, windowTypes: ['normal', 'popup']});
     return windows.flatMap(window => window.tabs ?? []).find(tab => restoreMarker(tab) === token) ?? null;
@@ -239,111 +225,6 @@ async function finishWindow({token, active_index: active = 0, url}) {
         await chrome.tabs.update((tabs[active] ?? tabs[0]).id, {active: true});
     await chrome.tabs.remove(marker.id);
     return {finished: true};
-}
-
-function workspaceMarkerUrl(marker) {
-    if (typeof marker !== 'string' || !/^[a-f0-9]{64}$/.test(marker))
-        throw new Error('Invalid workspace marker');
-    return WORKSPACE_MARKER_PREFIX + marker;
-}
-
-function workspaceMarkerAddress(address) {
-    if (typeof address !== 'string' || !address.startsWith(WORKSPACE_MARKER_PREFIX))
-        return null;
-    const parsed = /^([a-f0-9]{64})(?:-(rebuild|ready|placed|(?:rebuild-)?group-(?:0|[1-9][0-9]*)))?$/
-        .exec(address.slice(WORKSPACE_MARKER_PREFIX.length));
-    return parsed ? {url: WORKSPACE_MARKER_PREFIX + parsed[1], phase: parsed[2] ?? 'parked'} : null;
-}
-
-function workspaceMarkers(window) {
-    return (window.tabs ?? []).flatMap(tab => {
-        const pending = workspaceMarkerAddress(tab.pendingUrl);
-        const committed = workspaceMarkerAddress(tab.url);
-        const marker = pending ?? committed;
-        if (!marker)
-            return [];
-        return [{...marker, tab, committed, unsafeNavigation: Boolean(tab.pendingUrl &&
-            (!pending || (committed && committed.url !== pending.url)))}];
-    });
-}
-
-function disposableWorkspaceMarker(window, marker) {
-    const {tab, committed, unsafeNavigation} = marker;
-    return window.type === 'normal' && !window.incognito && !unsafeNavigation &&
-        !tab.pinned && !(tab.groupId >= 0) && committed && !tab.active && window.tabs.length > 1;
-}
-
-function workspaceContent(window, url) {
-    const markers = workspaceMarkers(window);
-    if (markers.length === 1 && (!url || markers[0].url === url) && disposableWorkspaceMarker(window, markers[0]))
-        return {...window, tabs: window.tabs.filter(tab => tab.id !== markers[0].tab.id)};
-    return window;
-}
-
-function requireWorkspaceMarker(window, url) {
-    const markers = workspaceMarkers(window);
-    if (markers.length !== 1 || markers[0].url !== url ||
-        !disposableWorkspaceMarker(window, markers[0]))
-        throw new Error('Workspace marker is absent, ambiguous or no longer a disposable tab');
-    return markers[0];
-}
-
-function markedWorkspaceWindows(windows, url) {
-    return windows.filter(window => workspaceMarkers(window).some(marker =>
-        marker.url === url || marker.committed?.url === url));
-}
-
-async function waitForWorkspaceMarker(tabId, windowId, address, previous = []) {
-    // Chrome can expose the previous committed *or pending* fragment while
-    // acknowledging a same-document navigation. Only the exact previously
-    // observed addresses of this marker are valid; a foreign navigation,
-    // altered tab or different workspace marker still fails closed.
-    const prior = new Set(previous);
-    const base = workspaceMarkerAddress(address)?.url;
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-        const tab = await chrome.tabs.get(tabId);
-        const knownCommitted = tab.url === address || prior.has(tab.url);
-        const knownPending = !tab.pendingUrl || tab.pendingUrl === address ||
-            (prior.has(tab.pendingUrl) && workspaceMarkerAddress(tab.pendingUrl)?.url === base);
-        if (tab.windowId !== windowId || !knownCommitted || !knownPending || tab.pinned || tab.groupId >= 0)
-            throw new Error('Chrome workspace marker changed before it could be saved');
-        if (!tab.pendingUrl && tab.url === address)
-            return;
-        await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    throw new Error('Chrome workspace marker navigation did not commit');
-}
-
-async function prepareWorkspaceWindow(payload) {
-    const url = workspaceMarkerUrl(payload.marker);
-    const window = await chrome.windows.get(payload.window_id, {populate: true});
-    if (window.incognito || window.type !== 'normal')
-        throw new Error('Only regular Chrome windows can be parked');
-    const existing = workspaceMarkers(window);
-    if (existing.length)
-        requireWorkspaceMarker(window, url);
-    const original = workspaceContent(window, url);
-    if (reconciliationSignature(await captureWindow(original, 0)) !== reconciliationSignature(payload.window))
-        throw new Error('Chrome tabs or groups changed after the workspace was saved');
-    if (!existing.length) {
-        const tab = await chrome.tabs.create({windowId: window.id, url, active: false});
-        await waitForWorkspaceMarker(tab.id, window.id, url, [undefined, '', 'about:blank', 'chrome://newtab/']);
-    }
-    return {prepared: true};
-}
-
-async function cancelWorkspaceWindow(payload) {
-    const url = workspaceMarkerUrl(payload.marker);
-    const windows = markedWorkspaceWindows(await chrome.windows.getAll({populate: true}), url);
-    if (windows.length > 1 || (windows.length && Number.isInteger(payload.window_id) &&
-        windows[0].id !== payload.window_id))
-        throw new Error('Workspace marker does not identify exactly the expected window');
-    if (windows.length) {
-        const window = await chrome.windows.get(windows[0].id, {populate: true});
-        const marker = requireWorkspaceMarker(window, url);
-        await chrome.tabs.remove(marker.tab.id);
-    }
-    return {cancelled: true};
 }
 
 function isIdentificationPage(value) {
@@ -501,7 +382,7 @@ async function identifyWindow(payload) {
         if (!Number.isInteger(windowId) || !token)
             throw new Error('window_id and token are required');
         const before = await chrome.windows.get(windowId, {populate: true});
-        const previousActiveTab = (workspaceContent(before).tabs ?? []).find(tab => tab.active);
+        const previousActiveTab = (before.tabs ?? []).find(tab => tab.active);
         const leases = await identificationLeases();
         if (leases[token] || (before.tabs ?? []).some(hasIdentificationPage) ||
             Object.values(leases).some(item => ownedIdentification(item) && item.window_id === windowId))
@@ -651,7 +532,6 @@ async function dispatchAction(message) {
                 'finish_window',
                 'identify_window',
                 'release_window_identification',
-                'workspace_switch',
                 'installed_build_activation',
                 'exact_capture_identity',
                 'runtime_build',
@@ -668,10 +548,6 @@ async function dispatchAction(message) {
         return restoreWindow(message.payload ?? {});
     case 'finish_window':
         return finishWindow(message.payload ?? {});
-    case 'prepare_workspace_window':
-        return prepareWorkspaceWindow(message.payload ?? {});
-    case 'cancel_workspace_window':
-        return cancelWorkspaceWindow(message.payload ?? {});
     case 'identify_window':
         return identifyWindow(message.payload ?? {});
     case 'release_window_identification':
