@@ -153,17 +153,20 @@ The window mover is a tool that moves windows. It does not inspect them.
   workspace you are looking at. Before an app starts, wsctl tells the mover
   which windows of that app to expect and on which workspaces. GNOME neither
   draws nor focuses a window that is on a hidden workspace before its first
-  show, so the mover assigns the workspace as soon as a new window names its
-  app, which is before it draws anything.
+  show, so the mover assigns the workspace just before GNOME shows a new window
+  for the first time.
 - Several windows of one app, for example of Chrome, look alike at that moment.
   Until the mover knows which saved window it has, it keeps the window on a
   hidden workspace that expects a window of this app. A window that belongs to
   the workspace you are looking at appears there once it is recognized, without
   taking the keyboard focus.
-- If you open another window of the same app yourself during a restore, the
-  mover cannot know that at first and holds it too. Once all expected windows of
-  the app are recognized, it brings yours to the workspace where you opened it.
-  If one of them never appears, your window stays on the hidden workspace.
+- If you open another window of the same app yourself during a restore, GNOME
+  tells the mover so, and the window stays where you opened it. A few apps do not
+  pass that on, for example Steam and some terminals. The mover holds their
+  windows too.
+  Once all expected windows of the app are recognized, it brings yours to the
+  workspace where you opened it. If one of them never appears, your window stays
+  on the hidden workspace.
 - Some apps take their saved size only when their workspace is shown for the
   first time; they take it at that moment. That is still the same single move.
   While the screen is locked or off, moves wait the same way. Until a waiting

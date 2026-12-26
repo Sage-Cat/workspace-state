@@ -5,7 +5,7 @@ participant "Provider\n(wsctl)" as P
 participant "Window mover\n(GNOME WinCtl)" as M
 participant "GNOME Shell" as G
 P -> M : expect these windows on these workspaces
-G -> M : a new window names its app
+G -> M : a new window has its first size
 M -> G : assign its workspace before it is shown
 ... the provider recognizes the window ...
 P -> M : move this window to a workspace,\na monitor, a size and a state
