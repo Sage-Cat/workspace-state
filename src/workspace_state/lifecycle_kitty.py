@@ -16,13 +16,13 @@ import time
 import tomllib
 import uuid
 from collections import Counter
+from functools import partial
 from pathlib import Path
 
-from . import agent_deck, desktop, graphical_stop
+from . import agent_deck, graphical_stop
 from .capture import _children_map, _pane_process_chain, _process_identity, _same_foreground_terminal
 from .file_manager import PLACEMENT_KEYS
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderEffectNotStarted, ProviderItemResult,
-                               native_handoff_token, placement_accepted, placement_frame_matches)
+from .steps import Desktop, Row
 from .util import (CommandError, WORKSPACE_LAUNCH_ENV, _launch_environment, environment_path,
                    launch_graphical_service, workspace_launch_matches)
 
@@ -431,77 +431,36 @@ def _launch_command(config: dict, binaries: tuple[Path, Path], recipe: dict) -> 
     return command
 
 
-def _problem_text(errors: dict[int, str]) -> str:
-    return "; ".join(f"window {wid}: {detail}" for wid, detail in errors.items())
+def _open(recipe: dict, desk: Desktop) -> int:
+    """Take the Kitty window that is proven to show this dashboard, or launch one."""
+    def shows(window: dict) -> bool:
+        return matches(window) and any(row["dashboard"] == recipe for row in
+                                       capture(desk.shell(), {window["id"]: window})[0]["windows"])
 
-
-def _ensure_absent(shell: dict, recipe: dict) -> None:
-    if not shell.get("available"):
-        raise CommandError("Cannot verify whether the saved Kitty dashboard is already open")
-    existing, errors = capture(shell, {window["id"]: window for window in shell["windows"]})
-    if errors:
-        raise CommandError("Cannot rule out an existing Kitty dashboard; no duplicate was launched "
-                           f"({_problem_text(errors)})")
-    if any(window["dashboard"] == recipe for window in existing["windows"]):
-        raise CommandError("The saved Kitty dashboard is already open; no duplicate was launched")
-
-
-def restore(item: dict, shell: dict, *, before_effect, timeout: float = 30) -> ProviderItemResult:
-    try:
-        validate({"provider": "kitty-dashboard", "version": 1, "windows": [item]})
-        config = _configuration()
-        binaries = _binaries(config)
-        recipe = item["dashboard"]
-        _ensure_absent(shell, recipe)
-        _verify_scope(binaries[1], recipe)
-        current = desktop.capture_shell(timeout=3)
-        if current.get("enable_epoch") != shell.get("enable_epoch"):
-            raise CommandError("GNOME changed before launching the Kitty dashboard")
-        _ensure_absent(current, recipe)
-        target = desktop.resolve_placement_target(item["placement"], provider="Kitty dashboard", shell=current)
-        command = _launch_command(config, binaries, recipe)
-    except (OSError, RuntimeError, ValueError) as error:
-        raise ProviderEffectNotStarted(str(error)) from error
+    if (window_id := desk.take(shows)) is not None:
+        return window_id
+    config = _configuration()
+    binaries = _binaries(config)
+    _verify_scope(binaries[1], recipe)
+    command = _launch_command(config, binaries, recipe)
+    desk.check()
     token = uuid.uuid4().hex
-    before_effect()
     launch_graphical_service(command, "kitty-dashboard", workspace_launch=token)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        current = desktop.capture_shell(timeout=min(3, max(.1, deadline - time.monotonic())))
-        if not current.get("available") or current.get("enable_epoch") != shell.get("enable_epoch"):
-            raise CommandError("GNOME changed while launching the Kitty dashboard")
-        rows = [window for window in current["windows"] if matches(window)
-                and workspace_launch_matches(window.get("pid"), token)]
-        if len(rows) > 1:
-            raise CommandError("Kitty launch produced ambiguous native windows")
-        if rows:
-            window = rows[0]
-            captured, problems = capture(current, {window["id"]: window})
-            if not problems and len(captured["windows"]) == 1:
-                if captured["windows"][0]["dashboard"] != recipe:
-                    raise CommandError("Kitty launch did not reopen the requested Agent Deck dashboard")
-                before_effect()
-                placed = desktop.move_window_result(window["id"], {**target, "stage_before_handoff": True},
-                                                   timeout=min(10, max(.1, deadline - time.monotonic())))
-                if not placement_accepted(placed):
-                    raise CommandError("GNOME refused the Kitty dashboard placement")
-                if placed.get("status") != "verified":
-                    handoff = native_handoff_token(placed)
-                    if not handoff or not desktop.wait_for_scoped_handoff(handoff, deadline):
-                        raise CommandError("Kitty dashboard placement is not verified")
-                final = desktop.capture_shell(timeout=min(3, max(.1, deadline - time.monotonic())))
-                candidates = [row for row in final.get("windows", []) if row.get("id") == window["id"]
-                              and row.get("pid") == window["pid"]]
-                if (final.get("enable_epoch") != shell.get("enable_epoch") or len(candidates) != 1
-                        or not placement_frame_matches(candidates[0], target)):
-                    raise CommandError("The Kitty dashboard is not at its saved placement")
-                verified, problems = capture(final, {row["id"]: row for row in final["windows"]})
-                matches_recipe = [row for row in verified["windows"] if row["dashboard"] == recipe]
-                if problems or len(matches_recipe) != 1 or matches_recipe[0]["_native_id"] != window["id"]:
-                    raise CommandError("The Kitty dashboard content changed during placement"
-                                       + (f" ({_problem_text(problems)})" if problems else ""))
-                phase = PhaseEvidence(EvidenceState.VERIFIED)
-                return ProviderItemResult("kitty-dashboard", item.get("_lifecycle_id", "dashboard"), phase, phase, phase,
-                                          created=True, native_window_id=window["id"])
-        time.sleep(min(.1, max(0, deadline - time.monotonic())))
-    raise CommandError("Kitty dashboard did not acknowledge its exact launch before the deadline")
+    return desk.wait_window(lambda: desk.take(
+        lambda window: matches(window) and workspace_launch_matches(window.get("pid"), token)),
+        _label(recipe))
+
+
+def _label(recipe: dict) -> str:
+    return f"Kitty {recipe['group']}"
+
+
+def rows(record: dict | None, *, workspace: str | None = None) -> list[Row]:
+    """The saved dashboard windows; other Kitty windows are never taken or closed."""
+    if record is None:
+        return []
+    validate(record)
+    return [Row(f"kitty:{index}", _label(item["dashboard"]), tuple(sorted(ALIASES)), item["placement"],
+                partial(_open, item["dashboard"]))
+            for index, item in enumerate(record["windows"], 1)
+            if not workspace or item["placement"]["workspace_name"] == workspace]
