@@ -123,8 +123,12 @@ def _empty(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
 
 def _read_terminals(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
     snapshot = cli.capture_terminal_state(shell, names)
-    if snapshot.get("capture_errors"):
-        raise steps.Unavailable("tmux did not answer")
+    errors = snapshot.pop("capture_errors", {}).get("tmux")
+    incomplete = {session["name"] for session in snapshot["sessions"] if session.get("incomplete")}
+    if errors and not incomplete:
+        raise steps.Unavailable(f"tmux did not answer: {errors[0]}")
+    for part, key in (("sessions", "name"), ("terminals", "session")):
+        snapshot[part] = [item for item in snapshot[part] if item[key] not in incomplete]
     for terminal in snapshot["terminals"]:
         terminal["_native_id"] = (terminal.get("placement") or {}).get("id")
     return snapshot

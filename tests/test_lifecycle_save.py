@@ -139,8 +139,10 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         sessions = {name: {"name": name, "windows": [{"name": "1", "index": 0, "layout": "", "panes": [
             {"index": 0, "cwd": "/fixture", "command": "bash"}]}]} for name in ("one", "two")}
 
+        errors = []
+
         def capture(shell, names):
-            return {"version": 8, "terminals": [{"session": name, "placement": {**placement(), "id": key}}
+            return {"version": 8, "capture_errors": {"tmux": list(errors)}, "terminals": [{"session": name, "placement": {**placement(), "id": key}}
                                                 for key, name in self.terminals.items()],
                     "sessions": [sessions[name] for name in self.terminals.values()]}
 
@@ -154,6 +156,14 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         snapshot = self.store.recipe(self.study, self.store.read(self.study)["checkpoint"])
         self.assertEqual({"one", "two"}, {item["session"] for item in snapshot["terminals"]})
         self.assertEqual({"one", "two"}, {item["name"] for item in snapshot["sessions"]})
+
+        self.terminals = {7: "one", 8: "two"}
+        errors.append("one pane has no name")
+        for incomplete, kept in (("one", "1 window keeps"), (None, "2 windows keep")):
+            sessions["one"]["incomplete"] = incomplete == "one"
+            with self.subTest(incomplete=incomplete), \
+                    patch.object(cli, "capture_terminal_state", side_effect=capture):
+                self.assertEqual([f"Study: Alacritty: {kept} the content of the previous save"], self.checkpoint())
 
 
 class RowTests(LifecycleMixin, unittest.TestCase):

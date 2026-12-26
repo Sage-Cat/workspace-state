@@ -549,6 +549,7 @@ def capture(*, shell: dict[str, Any] | None = None, names: list[str] | None = No
                 window_names = read_window_names(window_id, **naming)
             except (CommandError, OSError, ValueError) as error:
                 tmux_errors.append(f"window names for {window_id}: {error}")
+                session["incomplete"] = True
                 # Do not publish a guessed or truncated name as a complete capture.
                 continue
             session["windows"][win_idx] = {
@@ -565,6 +566,7 @@ def capture(*, shell: dict[str, Any] | None = None, names: list[str] | None = No
                 conversation["agent_deck"] = panel
             elif command == "agent-deck":
                 tmux_errors.append(f"Agent Deck dashboard in {pane_id} has no verified launch scope")
+                session["incomplete"] = True
             else:
                 # Retain evidence for a native conversation outside the Deck
                 # registry so the migration can match its exact UUID later.
@@ -576,6 +578,7 @@ def capture(*, shell: dict[str, Any] | None = None, names: list[str] | None = No
             pane_names["allow_rename"] = read_pane_rename_policy(pane_id, **naming)
         except (CommandError, OSError, ValueError) as error:
             tmux_errors.append(f"pane names for {pane_id}: {error}")
+            session["incomplete"] = True
             pane_names = {}
         entry = {
             "index": int(pane_idx), "id": pane_id, "cwd": cwd,
