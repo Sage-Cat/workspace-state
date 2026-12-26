@@ -203,9 +203,6 @@ class Controller:
                 raise StateError(f"{self.config.workspace(workspace_id).name} is not open")
             found, errors = self._save(workspaces, (lambda: None) if final else _check_session, final=final)
             notes = [f"{workspace.name}: {note}" for workspace in workspaces for note in found[workspace.id]]
-            notes += [f"{workspace.name} was not fully open, so its previous save is kept"
-                      for key, workspace in self.config.workspaces.items()
-                      if key in opened and opened[key].state == "opening" and not workspace_id]
             failure = "; ".join(f"{self.config.workspaces[key].name}: {text}" for key, text in errors.items()) or None
         except Stopped as error:
             return {"notes": [], "error": None, "skipped": str(error)}  # The final save takes over.
