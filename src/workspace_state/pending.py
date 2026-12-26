@@ -266,23 +266,6 @@ def pending_layout(snapshot: dict[str, Any] | None) -> tuple[set[str], dict[str,
     return sessions, windows
 
 
-def live_sessions_only(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return the saved sessions without pending sessions and carried windows."""
-    sessions, windows = pending_layout(snapshot)
-    result = []
-    for session in snapshot.get("sessions", []):
-        if session.get("name") in sessions:
-            continue
-        carried = windows.get(session.get("name"), set())
-        if carried:
-            session = {**session, "windows": [window for window in session.get("windows", [])
-                                              if int(window["index"]) not in carried]}
-            if not session["windows"]:
-                continue  # Only conversations of a closed session remain.
-        result.append(session)
-    return result
-
-
 def _shell_pane(pane: dict[str, Any]) -> dict[str, Any]:
     value = {key: deepcopy(item) for key, item in pane.items() if key != "conversation"}
     value["codex"] = None

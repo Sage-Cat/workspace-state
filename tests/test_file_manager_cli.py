@@ -40,19 +40,6 @@ class FileManagerCliTests(unittest.TestCase):
         self.assertEqual(snapshot["sessions"], [])
         self.assertIn("nemo unavailable", snapshot["capture_errors"]["file_manager"])
 
-    def test_tmux_autosave_preserves_file_manager_recipe(self):
-        previous = {"sessions": [], "file_manager": {"provider": "nemo", "windows": []}}
-        live = {"sessions": [], "terminals": [], "desktop": {"shell_companion": True}}
-        with patch.object(cli, "load", return_value=previous), \
-             patch.object(cli, "capture", return_value=live), \
-             patch.object(cli, "save", return_value="saved") as save, \
-             patch.object(cli, "_terminal_problems", return_value=[]), \
-             patch.object(cli, "state_lock") as lock:
-            lock.return_value.__enter__.return_value = None
-            lock.return_value.__exit__.return_value = False
-            cli._autosave_from_tmux()
-        self.assertEqual(save.call_args.args[0]["file_manager"], previous["file_manager"])
-
     def test_file_manager_startup_failure_does_not_block_workspace_publication(self):
         from workspace_state import operations
         # Startup binds an operation context; never leak it to later tests.

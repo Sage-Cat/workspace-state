@@ -40,13 +40,6 @@ def key(value: tuple[str, str]) -> str:
     return f"{value[0]}:{value[1]}"
 
 
-def from_key(value: str) -> tuple[str, str]:
-    provider, separator, session_id = value.partition(":")
-    if not separator or provider not in PROVIDERS or not UUID_RE.fullmatch(session_id):
-        raise ValueError("invalid conversation identity")
-    return provider, session_id.lower()
-
-
 def saved_ids(session: dict[str, Any]) -> dict[tuple[int, int], str]:
     return {
         (int(window["index"]), int(pane["index"])): key(found)
@@ -66,26 +59,6 @@ def live_for_pane(pane_pid: int, cwd: str, *, pane_id: str = "") -> dict[str, An
     if claude:
         return {"provider": "claude", **claude}
     return None
-
-
-def live_identity(pane_pid: int, cwd: str, *, pane_id: str = "", require_ready: bool = False) -> str | None:
-    value = live_for_pane(pane_pid, cwd, pane_id=pane_id)
-    if not value or value.get("provider") not in PROVIDERS:
-        return None
-    found = identity({"conversation": value})
-    if found is None:
-        return None
-    provider, session_id = found
-    if require_ready:
-        if provider == "codex":
-            from .codex_resume import resumed_session
-            if value.get("confidence") == "restore-wrapper" or not resumed_session(value["pid"], session_id, pane_id):
-                return None
-        else:
-            from .claude_identity import resumed_session
-            if not resumed_session(value["pid"], session_id, pane_id):
-                return None
-    return key(found)
 
 
 def capture_fields(pane_pid: int, cwd: str, *, pane_id: str = "") -> dict[str, Any]:

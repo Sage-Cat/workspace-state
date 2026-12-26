@@ -39,7 +39,7 @@ class AdvisoryAttentionTests(unittest.TestCase):
         # What was restored, without the advisory notes that only change what is shown.
         real = (stage_state.stage_state(stage["provider_results"], stage.get("provider_error")).real
                 if stage.get("provider_results") else stage["state"])
-        return stage, real, cli._browsers_capturable(login)
+        return stage, real, cli._browsers_gate(login) is not None
 
     def test_unplaced_windows_degrade_the_stage_but_are_counted_as_restored(self):
         operations.bind(self.context)

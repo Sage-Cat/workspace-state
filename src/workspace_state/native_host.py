@@ -43,11 +43,6 @@ def decode_native_messages(buffer: bytearray) -> list[Any]:
     return messages
 
 
-def _write_native(stream: BinaryIO, value: object) -> None:
-    stream.write(encode_native_message(value))
-    stream.flush()
-
-
 def _resolved_profile(message: dict[str, Any]) -> tuple[str, str]:
     profile = str(message.get("profile") or "Default")
     directory = str(message.get("profileDirectory") or "Default")

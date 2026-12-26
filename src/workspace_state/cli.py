@@ -501,17 +501,6 @@ def _browsers_gate(login: dict[str, str] | None) -> str | None:
     return None
 
 
-def _browsers_capturable(login: dict[str, str] | None) -> bool:
-    """Whether a periodic capture may replace the saved Chrome recipe.
-
-    Until this login's Chrome restore settled, saved windows that were not
-    restored exist only in the recipe; a capture of the live windows would
-    silently drop them. A capture is allowed once this login verified its
-    restore or the user saved Chrome by hand.
-    """
-    return _browsers_gate(login) is not None
-
-
 def _restorable(snapshot: dict[str, Any]) -> dict[str, Any]:
     """The recipe an ordinary restore reads: switched-off parts left out."""
     from .workspace_switch import suppress
@@ -2318,53 +2307,6 @@ def cmd_startup(args: argparse.Namespace) -> int:
             update_stage("workspace", "failed", str(error), error=str(error))
             raise
     return 0
-
-
-def _autosave_from_tmux(*, allow_unresolved_codex: bool = False) -> tuple[Path | None, list[str]]:
-    """Save only the terminal category from a tmux hook."""
-    with state_lock():
-        from . import pending
-        try:
-            previous = load()
-        except FileNotFoundError:
-            previous = {}
-        snapshot = capture()
-        held = pending.keep_unchanged_clients(snapshot, previous, carry_identity=False)
-        problems = _terminal_problems(snapshot)
-        monitor_problem = _fallback_monitor_problem(snapshot, previous)
-        if monitor_problem:
-            problems.append(monitor_problem)
-        if previous.get("sessions") and not snapshot.get("sessions"):
-            problems.append("tmux capture unexpectedly contains no sessions")
-        unsafe = [problem for problem in problems if not problem.endswith(UNRESOLVED_PROBLEM)]
-        if problems and (not allow_unresolved_codex or unsafe):
-            return None, problems
-
-        prior_chrome = _browser_state(previous)
-        candidate = copy.deepcopy(snapshot)
-        # Continuum is a terminal autosave. Browser state is checkpointed by
-        # explicit/full saves (including GNOME end-session), not by a periodic
-        # hook which may run while Chrome's own startup restoration is partial.
-        # Keeping the prior category also prevents temporary or diagnostic
-        # Chrome windows from replacing the durable browser recipe.
-        if prior_chrome:
-            _set_browser_state(candidate, copy.deepcopy(prior_chrome))
-        # Terminal-only autosave must never erase the social visibility recipe.
-        if "social_apps" in previous:
-            candidate["social_apps"] = copy.deepcopy(previous["social_apps"])
-        if "file_manager" in previous:
-            candidate["file_manager"] = copy.deepcopy(previous["file_manager"])
-        if "vscode" in previous:
-            candidate["vscode"] = copy.deepcopy(previous["vscode"])
-        login = _checkpoint_login()
-        carried_dashboards: list[str] = []
-        _carry_pending(candidate, previous, {"terminals"}, login=login, held=held,
-                       dashboards=carried_dashboards)
-        _report_carried_dashboards(carried_dashboards)
-        from .checkpoint import record_provenance
-        record_provenance(candidate, previous, source="terminal-autosave",
-                          owner=login, problems={"terminals": problems})
-        return save(candidate), problems
 
 
 def cmd_tmux_save(_args: argparse.Namespace) -> int:

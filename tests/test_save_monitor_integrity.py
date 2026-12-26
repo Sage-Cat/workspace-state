@@ -52,17 +52,6 @@ class SaveMonitorIntegrityTests(unittest.TestCase):
                 self.full_save(self.snapshot([monitor]))
         self.save.assert_not_called()
 
-    def test_tmux_autosave_rejects_fallback(self):
-        captured = self.snapshot([{"connector": "None-1"}])
-        for allow_unresolved in (False, True):
-            with self.subTest(allow_unresolved=allow_unresolved):
-                with patch.object(cli, "load", return_value=self.previous), patch.object(cli, "capture", return_value=captured):
-                    path, problems = cli._autosave_from_tmux(allow_unresolved_codex=allow_unresolved)
-                self.assertIsNone(path)
-                self.assertEqual(len(problems), 1)
-                self.assertIn("saved physical monitor layout", problems[0])
-        self.save.assert_not_called()
-
     def test_real_monitor_changes_and_partial_identity_metadata_are_allowed(self):
         for monitor in (
             {"connector": "eDP-1"},

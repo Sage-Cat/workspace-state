@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workspace_state import checkpoint, cli, operations, storage
+from workspace_state import cli, operations, storage
 
 
 class CheckpointAdoptionTests(unittest.TestCase):
@@ -50,24 +50,10 @@ class CheckpointAdoptionTests(unittest.TestCase):
             result = cli.cmd_save(argparse.Namespace(allow_partial=partial))
         return result, storage.load()
 
-    def autosave(self, label='terminal-hook'):
-        snapshot = self.recipe(label)
-        del snapshot['browsers']
-        with patch.object(cli, 'capture', return_value=snapshot):
-            path, problems = cli._autosave_from_tmux()
-        self.assertIsNotNone(path)
-        self.assertEqual(problems, [])
-        return storage.load()
-
     def test_manual_save_adopts_failed_restore(self):
         storage.save(self.recipe())
         _, adopted = self.save(self.recipe('manual'))
         self.assertIn('adoption', adopted['category_provenance']['browsers'])
-
-    def test_terminal_only_autosave_preserves_adoption_without_adopting_other_data(self):
-        _, adopted = self.save(self.recipe('manual'))
-        hook = self.autosave()
-        self.assertEqual(hook['category_provenance']['browsers'], adopted['category_provenance']['browsers'])
 
     def test_partial_save_adopts_healthy_browser_but_not_failed_terminal_capture(self):
         snapshot = self.recipe('manual')
@@ -114,31 +100,8 @@ class CheckpointAdoptionTests(unittest.TestCase):
         self.assertEqual(record['captured_at'], 'manual')
         self.assertEqual(record['adoption'], adopted['category_provenance']['browsers']['adoption'])
         self.assertIn('unavailable', record['retention_evidence']['capture_errors'][0])
-        hook = self.autosave()
-        self.assertEqual(hook['category_provenance']['browsers'], record)
         _, saved = self.save(self.recipe('healthy'), partial=True)
         self.assertEqual(saved['browsers'], self.recipe('healthy')['browsers'])
-
-    def test_legacy_hook_keeps_context_and_warning_without_claiming_capture_age(self):
-        legacy = self.recipe('old-terminal-time')
-        legacy['capture_context'] = {'schema_version': 1, 'captured_at': 'legacy-context',
-                                     'topology_signature': 'old', 'provider_evidence': {}}
-        legacy['capture_errors'] = {'preserved_categories': ['browser capture incomplete']}
-        storage.save(legacy)
-        hook = self.autosave('new-terminal-time')
-        record = hook['category_provenance']['browsers']
-        self.assertIsNone(record['captured_at'])
-        self.assertEqual(record['capture_context'], legacy['capture_context'])
-        self.assertEqual(hook['capture_errors']['preserved_categories'], legacy['capture_errors']['preserved_categories'])
-
-    def test_show_distinguishes_checkpoint_update_from_browser_capture_age(self):
-        self.save(self.recipe('browser-time'))
-        self.autosave('terminal-time')
-        output = io.StringIO()
-        with redirect_stdout(output):
-            cli.cmd_show(argparse.Namespace(json=False, details=False))
-        self.assertIn('Checkpoint updated  terminal-time', output.getvalue())
-        self.assertIn('browsers: captured browser-time', output.getvalue())
 
     def test_failed_manual_publication_cannot_change_adoption_or_checkpoint(self):
         storage.save(self.recipe('original'))
@@ -147,29 +110,6 @@ class CheckpointAdoptionTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.save(self.recipe('manual'))
         self.assertEqual(storage.path_for().read_bytes(), before)
-
-    def test_hook_preserves_latest_browser_capture_evidence(self):
-        original = self.recipe('original')
-        original['capture_context'] = {
-            'schema_version': 1, 'topology_signature': 'topology',
-            'captured_at': 'original-time',
-            'provider_evidence': {'browsers': {'state': 'captured', 'detail': 'complete'}},
-        }
-        with patch.object(checkpoint, 'verify_capture_context'):
-            _, original = self.save(original)
-        self.generation.return_value = 'c' * 16  # Adoption belongs to earlier login.
-        _, retained = self.save(self.recipe('observation'), partial=True)
-        before = copy.deepcopy(retained)
-        hook = self.autosave('new-terminal-time')
-        self.assertEqual(hook['created_at'], 'new-terminal-time')
-        self.assertEqual(hook['category_provenance']['browsers'], retained['category_provenance']['browsers'])
-        provenance = hook['category_provenance']['browsers']
-        self.assertEqual(provenance['captured_at'], 'observation')
-        self.assertEqual(provenance['capture_context'], retained['category_provenance']['browsers']['capture_context'])
-        self.assertNotIn('retained_reason', provenance)
-        self.assertNotIn('preserved_categories', hook.get('capture_errors', {}))
-        self.assertEqual(hook['browsers'], retained['browsers'])
-        self.assertEqual(retained, before)
 
     def test_partial_save_keeps_last_good_browsers_and_adopts_only_complete_categories(self):
         storage.save(self.recipe('original'))

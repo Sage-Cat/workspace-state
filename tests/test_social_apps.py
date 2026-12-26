@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fake_desktop import FakeDesktopMixin, GAMES, MAIN, STUDY, placement
-from workspace_state import cli, discord_tray, providers, social_apps as social, steps, storage, util
+from workspace_state import discord_tray, providers, social_apps as social, steps, storage, util
 from workspace_state.util import CommandError
 
 # The real check; SocialAppTests replaces it so fixture PIDs never read host processes.
@@ -295,16 +295,6 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
         saved["slack"] = {"running": True, "mode": "background", "windows": [placement()]}
         with self.assertRaises(ValueError):
             storage.validate({"sessions": [], "social_apps": saved})
-
-    def test_terminal_autosave_retains_social_checkpoint(self):
-        saved = records()
-        previous = {"sessions": [], "social_apps": saved}
-        with patch.object(cli, "load", return_value=previous), patch.object(cli, "capture", return_value={"sessions": []}), patch.object(
-            cli, "_terminal_problems", return_value=[]
-        ), patch.object(cli, "state_lock") as lock, patch.object(cli, "save") as save:
-            cli._autosave_from_tmux()
-        self.assertEqual(save.call_args.args[0]["social_apps"], saved)
-
 
 class TriliumNotebookTests(unittest.TestCase):
     """Which notebook a Trilium process works on, from a synthetic /proc."""

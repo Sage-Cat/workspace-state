@@ -22,7 +22,6 @@ from workspace_state import cli as workspace_state_cli, operations
 from workspace_state.cli import main as cli_main
 from workspace_state.browser import profile_socket_path
 from workspace_state.cli import (
-    _autosave_from_tmux,
     _browser_problems,
     _unconfigure_tmux_file,
     _publish_workspace_restored,
@@ -296,69 +295,6 @@ class GroupingTests(unittest.TestCase):
             }},
         }
         self.assertIn("Work", "; ".join(_browser_problems(captured, previous)))
-
-    def test_autosave_rejects_an_empty_tmux_regression(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_DATA_HOME": directory}, clear=False,
-        ):
-            save({
-                "created_at": "protected",
-                "sessions": [{"name": "work", "windows": []}],
-                "terminals": [],
-            })
-            degraded = {
-                "desktop": {"shell_companion": True},
-                "capture_errors": {"tmux": []},
-                "sessions": [],
-                "terminals": [],
-            }
-            with (
-                patch("workspace_state.cli.capture", return_value=degraded),
-                patch("workspace_state.cli.capture_browser", return_value={"available": False, "profiles": []}),
-            ):
-                path, problems = _autosave_from_tmux()
-            self.assertIsNone(path)
-            self.assertTrue(any("no sessions" in problem for problem in problems))
-            self.assertEqual(load()["created_at"], "protected")
-
-    def test_terminal_autosave_preserves_the_prior_browser_recipe(self):
-        prior_browser = {
-            "available": True,
-            "profiles": [{
-                "profile": "Default",
-                "windows": [{"id": "saved-browser", "tabs": [{"url": "https://example.test"}]}],
-            }],
-        }
-        previous = {
-            "created_at": "protected",
-            "desktop": {"shell_companion": True},
-            "sessions": [{"name": "work", "windows": []}],
-            "terminals": [],
-            "browsers": {"google_chrome": prior_browser},
-        }
-        captured = {
-            "created_at": "terminal-autosave",
-            "desktop": {"shell_companion": True},
-            "capture_errors": {"tmux": []},
-            "sessions": [{"name": "work", "windows": []}],
-            "terminals": [],
-        }
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_DATA_HOME": directory}, clear=False,
-        ):
-            save(previous)
-            with patch("workspace_state.cli.capture", return_value=captured), patch(
-                "workspace_state.cli.capture_browser",
-            ) as capture_chrome:
-                path, problems = _autosave_from_tmux()
-
-            self.assertEqual(problems, [])
-            self.assertIsNotNone(path)
-            self.assertEqual(
-                load()["browsers"]["google_chrome"],
-                prior_browser,
-            )
-            capture_chrome.assert_not_called()
 
     def test_startup_has_no_resurrect_wait_and_leaves_tmux_to_wsctl(self):
         args = Namespace(

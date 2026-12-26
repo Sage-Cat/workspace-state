@@ -82,20 +82,20 @@ class LoginKeyTests(unittest.TestCase):
         context = self.context()
         operations.bind(context)
         login = cli._checkpoint_login()
-        self.assertFalse(cli._browsers_capturable(login))
+        self.assertIsNone(cli._browsers_gate(login))
         write_status(login, {"browsers": {"state": "ready"}}, context=context, login_key=FIRST)
-        self.assertTrue(cli._browsers_capturable(login))
+        self.assertIsNotNone(cli._browsers_gate(login))
         # Another login with the same session id has not restored this Chrome.
         self.login(SECOND)
-        self.assertFalse(cli._browsers_capturable(cli._checkpoint_login()))
+        self.assertIsNone(cli._browsers_gate(cli._checkpoint_login()))
 
     def test_manual_acceptance_is_scoped_to_the_login_key(self):
         self.login(FIRST)
         login = cli._checkpoint_login()
         cli._accept_browsers(login)
-        self.assertTrue(cli._browsers_capturable(login))
+        self.assertIsNotNone(cli._browsers_gate(login))
         self.login(SECOND)
-        self.assertFalse(cli._browsers_capturable(cli._checkpoint_login()))
+        self.assertIsNone(cli._browsers_gate(cli._checkpoint_login()))
 
     def test_native_status_scope_follows_the_login_key(self):
         self.stack.enter_context(patch.object(native_status_evidence, "runtime_root", return_value=self.root))

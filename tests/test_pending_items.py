@@ -115,7 +115,6 @@ class CarryTerminalTests(unittest.TestCase):
         self.assertEqual(current["pending"], {f"codex:{CODEX}": {
             "category": "terminals", "since": LATER, "session": "work", "window": 1}})
         self.assertEqual(pending.pending_layout(current), (set(), {"work": {1}}))
-        self.assertEqual(pending.live_sessions_only(current), [])
 
     def test_forgetting_the_last_conversation_of_a_closed_session_removes_it(self):
         previous = snapshot(session("work", window(1, pane(0, codex=CODEX))))
@@ -329,11 +328,6 @@ class ValidateAndForgetTests(unittest.TestCase):
         self.assertEqual(current["file_manager"]["windows"], [])
         with self.assertRaises(KeyError):
             pending.forget(current, ["session:unknown"])
-
-    def test_live_sessions_only_hides_pending_data(self):
-        current = self.carried()
-        self.assertEqual([(item["name"], [w["index"] for w in item["windows"]])
-                          for item in pending.live_sessions_only(current)], [("main", [0])])
 
 class UnchangedClientTests(unittest.TestCase):
     def test_missing_evidence_keeps_the_saved_identity(self):

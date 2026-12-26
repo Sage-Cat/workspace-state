@@ -212,30 +212,6 @@ def _observe_window(shell: dict, window: dict, binaries: tuple[Path, Path], chil
     return {"_native_id": wid, "dashboard": scope, "placement": placement}, identities, boundaries
 
 
-def require_safe_close(shell: dict, window: dict, *, proc_root: Path = Path("/proc")) -> None:
-    """An independent native child or an unverified pane prevents automatic closure."""
-    for attempt in range(ATTEMPTS):
-        try:
-            return _require_safe_close(shell, window, proc_root)
-        except (OSError, RuntimeError, ValueError):
-            if attempt == ATTEMPTS - 1:
-                raise
-            time.sleep(RETRY_SECONDS)
-
-
-def _require_safe_close(shell: dict, window: dict, proc_root: Path) -> None:
-    binaries = _binaries(_configuration())
-    children = _children_map(proc_root)
-    _, identities, boundaries = _observe_window(shell, window, binaries, children, proc_root)
-    if boundaries:
-        raise CommandError("Kitty owns another independent native window; leave its parent open")
-    latest = _children_map(proc_root)
-    own, boundaries = _owned_descendants(shell, window["pid"], binaries[0], latest, proc_root)
-    if (boundaries or own != set(identities) - {window["pid"]}
-            or any(_process_identity(pid, proc_root) != identity for pid, identity in identities.items())):
-        raise CommandError("Kitty process ownership changed before close")
-
-
 def capture(shell: dict, windows: dict[int, dict], *, proc_root: Path = Path("/proc")) -> tuple[dict, dict[int, str]]:
     """Capture only dashboard recipes; isolate ambiguity from another workspace."""
     for attempt in range(ATTEMPTS):

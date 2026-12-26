@@ -165,25 +165,6 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(errors, {})
         self.assertEqual(record["windows"], [item()])
 
-    def test_parent_with_independent_kitty_window_cannot_close(self):
-        child = self.nested_window()
-        first = window()
-        with self.assertRaisesRegex(CommandError, "independent native window"):
-            kitty.require_safe_close(desktop(first, child), first, proc_root=self.proc)
-
-    def test_unverified_terminal_pane_cannot_close(self):
-        first = window()
-        self.children[100].append(105)
-        self.identities[105] = _ProcessIdentity(100, 105, 105, 105, 5, 105, "/dev/pts/5")
-        self.images[105] = Path("/usr/bin/zsh")
-        with self.assertRaisesRegex(CommandError, "another pane"):
-            kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
-        self.assertEqual(self.sleep.call_count, 2)
-        self.tree.side_effect = [dict(self.children), {**self.children, 100: [101, 103]},
-                                 {**self.children, 100: [101, 103]}]
-        kitty.require_safe_close(desktop(first), first, proc_root=self.proc)
-
-
 class RecipeTests(unittest.TestCase):
     def test_scope_requires_exact_executable_and_open_profile(self):
         with tempfile.TemporaryDirectory() as directory:
