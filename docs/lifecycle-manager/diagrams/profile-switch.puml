@@ -1,0 +1,15 @@
+@startuml profile-switch
+!include style.iuml
+start
+:You press Apply in the Workspaces dialog;
+:Record the new profile as current;
+fork
+  :Park the workspaces that close:
+  save, then close their windows;
+fork again
+  :Open the workspaces that open:
+  restore each window once;
+end fork
+:Show the result: green or yellow; <<#E8F5EE>>
+stop
+@enduml

@@ -1,0 +1,22 @@
+@startuml release-path
+!include style.iuml
+start
+:Change a component
+<size:12>workspace-state, gnome-winctl or login-hud</size>;
+:Push to the component's main branch;
+:CI runs the tests and publishes
+a build release for that commit;
+:Pin that exact commit in the parent
+repository desktop-workspace;
+:Parent checks: pinned versions, privacy,
+integration tests in temporary GNOME sessions;
+:Push the parent; its CI publishes
+a build release as well;
+:Stage a desktop release:
+a sealed, read-only release directory;
+:Schedule it for the next login;
+:Next login: switch "current" to the new release and
+link programs, extensions, units and companions;
+:GNOME Shell loads the new extensions; <<#E8F5EE>>
+stop
+@enduml

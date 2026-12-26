@@ -1,0 +1,16 @@
+@startuml window-mover
+!include style.iuml
+hide footbox
+participant "Provider\n(wsctl)" as P
+participant "Window mover\n(GNOME WinCtl)" as M
+participant "GNOME Shell" as G
+P -> M : expect these windows on these workspaces
+G -> M : a new window names its app
+M -> G : assign its workspace before it is shown
+... the provider recognizes the window ...
+P -> M : move this window to a workspace,\na monitor, a size and a state
+M --> P : accepted\n(or "not done": the window or\nthe workspace does not exist)
+... the window draws its first frame ...
+M -> G : apply the move once
+note over M, G : no measuring, no second move
+@enduml

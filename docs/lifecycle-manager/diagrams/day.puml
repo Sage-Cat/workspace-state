@@ -1,0 +1,22 @@
+@startuml day
+!include style.iuml
+hide footbox
+participant "systemd and GNOME" as S
+participant "wsctl" as W
+participant "Apps and windows" as A
+participant "Login HUD" as H
+== After login ==
+S -> W : restore
+W -> A : reopen every workspace that should be open
+W -> H : progress, then the result
+== While you work ==
+loop two minutes after login, then every five minutes
+  S -> W : autosave
+  W -> A : read the windows
+  W -> W : write a new save for each workspace
+end
+== Power-off ==
+S -> W : final save, at most 20 seconds
+W -> A : read the windows once
+W -> W : write the last saves and the current profile
+@enduml

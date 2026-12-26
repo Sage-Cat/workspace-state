@@ -1,0 +1,22 @@
+@startuml save-sequence
+!include style.iuml
+hide footbox
+participant "Autosave\ntimer" as T
+participant "GNOME session\nmanager, logind" as L
+participant "Final-save\nclient" as F
+participant "wsctl" as W
+participant "Providers\nand companions" as P
+database "Workspace\ndata" as D
+== Every five minutes ==
+T -> W : wsctl lifecycle checkpoint --auto
+W -> P : read every open workspace once
+W -> D : write all new saves together\n(an unchanged one adds nothing)
+== Log-out or power-off ==
+L -> F : the session is ending
+F -> W : final save, at once, at most 20 seconds
+note right of W : a running restore or switch\nbegins no new step
+W -> P : read once every workspace on the\nlist of open ones
+W -> D : write the saves together
+F -> L : done: release the power-off delay
+L -> L : stop the apps, end the session
+@enduml

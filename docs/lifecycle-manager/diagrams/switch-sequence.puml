@@ -1,0 +1,24 @@
+@startuml switch-sequence
+!include style.iuml
+hide footbox
+actor "You" as U
+participant "Workspaces dialog\n(Login HUD)" as H
+participant "wsctl lifecycle apply" as W
+participant "Providers\nand apps" as P
+participant "Window mover\n(GNOME WinCtl)" as M
+database "Workspace\ndata" as D
+U -> H : pick a profile, press Apply
+H -> W : wsctl lifecycle apply, all choices at once
+W -> D : record the profile as current
+W -> M : add the slots that are needed
+par workspaces that close
+  W -> P : save, then close their windows
+else workspaces that open
+  W -> P : open each window once
+  P -> M : move each window once
+end
+W -> M : remove the empty slots
+W -> D : outcome of every workspace
+D --> H : the dialog watches these files
+H -> U : green, or short yellow lines
+@enduml

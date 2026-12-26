@@ -1,0 +1,19 @@
+@startuml one-way-procedure
+!include style.iuml
+start
+:Procedure starts;
+while (Any step left?) is (yes)
+  :Do the next step once;
+  switch (What happened?)
+  case (done or unknown)
+    :Nothing to show;
+  case (surely not done)
+    :Add a yellow note; <<#FFF4CC>>
+  case (the system does not respond)
+    :Stop and show red; <<#FBE3E4>>
+    stop
+  endswitch
+endwhile (no)
+:Show the result: green or yellow; <<#E8F5EE>>
+stop
+@enduml

@@ -1,0 +1,31 @@
+@startuml login-sequence
+!include style.iuml
+hide footbox
+participant "systemd\nuser session" as S
+participant "Release\nactivation" as R
+participant "GNOME Shell\nWinCtl · Login HUD" as G
+participant "Final-save\nclient" as F
+participant "wsctl lifecycle login" as W
+participant "Providers\nand apps" as P
+== Log in ==
+opt a release is scheduled
+  S -> R : apply the pending release
+  R -> R : switch "current" to it
+end
+S -> G : start GNOME Shell with its extensions
+S -> F : start: register with the session\nmanager, hold the power-off delay
+S -> S : start the autosave timer
+S -> W : start the restore
+W -> G : wait until the window mover answers\nand the saved monitors are connected
+W -> W : take the operation lock; finish a\nswitch that power-off interrupted
+W -> G : HUD status: restoring
+W -> G : add slots for the open workspaces
+W -> G : announce the windows to expect
+par every open workspace at the same time
+  W -> P : open each window once
+  G -> G : a new window gets its workspace\nbefore it is shown
+  P -> G : move each window once
+end
+W -> G : remove the empty slots of parked workspaces
+W -> G : HUD status: green, yellow or red
+@enduml

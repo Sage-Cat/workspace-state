@@ -1,0 +1,21 @@
+@startuml power-cycle
+!include style.iuml
+hide footbox
+participant "systemd" as S
+participant "wsctl" as W
+participant "Providers" as P
+participant "Window mover" as M
+participant "Startup HUD" as H
+== Power-off ==
+S -> W : final save
+W -> P : read every open workspace once
+W -> W : write the saves together
+== Power-on, after login ==
+S -> W : restore
+W -> H : progress
+par every open workspace at the same time
+  W -> P : open each window once
+  P -> M : move each window once
+end
+W -> H : result: green, yellow or red
+@enduml

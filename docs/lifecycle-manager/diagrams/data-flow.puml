@@ -1,0 +1,23 @@
+@startuml data-flow
+!include style.iuml
+left to right direction
+skinparam ranksep 60
+actor "You" as You
+database "Configuration\n<size:11>workspaces · profiles · apps</size>" as Config
+component "wsctl" as W
+database "State of each workspace\n<size:11>chosen state · current save</size>" as State
+database "Saves and history\n<size:11>unchangeable generations</size>" as Saves
+database "Current profile" as Profile
+database "HUD status file" as Status
+component "Login HUD\n<size:11>only reads</size>" as HUD
+You --> Config : edit
+Config --> W
+W --> State : read, write
+W --> Saves : write each save,\nread to restore
+W --> Profile : read, write
+W --> Status : progress
+Config ..> HUD
+State ..> HUD
+Profile ..> HUD
+Status ..> HUD
+@enduml

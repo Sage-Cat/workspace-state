@@ -1,0 +1,44 @@
+@startuml repositories
+!include style.iuml
+skinparam nodesep 40
+skinparam ranksep 60
+skinparam legendBackgroundColor #FFFFFF
+skinparam legendBorderColor #8AA9BF
+skinparam legendFontSize 12
+
+component "desktop-workspace\n<size:11>parent repository</size>\n<size:11>pins one commit of each component</size>\n<size:11>runs all their checks together</size>\n<size:11>publishes the full source bundle</size>" as Parent
+
+package "Workspace Lifecycle Manager" as WLM {
+  component "login-hud\n<size:11>startup HUD</size>\n<size:11>Workspaces dialog</size>" as HUD
+  component "workspace-state\n<size:11>wsctl · providers · companions</size>\n<size:11>systemd units · final-save client</size>\n<size:11>release manifest · installer</size>\n<size:11>joint tests in GNOME sessions</size>" as WS
+  component "gnome-winctl\n<size:11>window mover</size>\n<size:11>extension + command</size>" as WinCtl
+}
+
+package "Other desktop tools" as Tools {
+  component "gc-profiled\n<size:11>runs cleanup scripts</size>\n<size:11>on a schedule</size>" as GC
+  component "hide-suspend\n<size:11>hides Suspend</size>\n<size:11>in the power menu</size>" as Suspend
+  component "input-source-popup-guard\n<size:11>closes stuck</size>\n<size:11>keyboard-layout popups</size>" as Guard
+}
+GC -[hidden]down- Suspend
+Suspend -[hidden]down- Guard
+
+component "Activity Workspaces\n<size:11>separate repository, not pinned</size>\n<size:11>optional</size>" as AW #FFFFFF
+database "Desktop release\n<size:11>sealed release directory</size>\n<size:11>switched on at the next login</size>" as Release
+
+Parent -[#8AA9BF,dotted]-> WLM : pins each
+Parent -[#8AA9BF,dotted]-> Tools : pins each
+Parent -[#285879,bold]-> WS : make integration:\njoint tests\nmake stage, make install:\ninstaller
+
+HUD -down-> WS : runs wsctl commands;\nreads its status,\nalert and data files
+WS -down-> WinCtl : gnome-winctl\ncommand, D-Bus
+HUD -down-> GC : reads its\nstatus file
+WS -down-> AW : D-Bus:\nmanaged mode?
+
+WLM -[#2E7D4F,dashed]-> Release : packed by the installer\nof workspace-state
+Tools -[#2E7D4F,dashed]-> Release : packed
+
+legend bottom
+  <color:#285879><b>——></b></color> uses: runs its command, calls it over D-Bus or reads its files     <color:#8AA9BF><b>·······</b></color> the parent pins each commit     <color:#2E7D4F><b>– – –</b></color> pinned files packed into the release
+  Each repository has its own CI: every push to its main branch publishes a release build-<commit>. Only the parent tests the components together.
+endlegend
+@enduml

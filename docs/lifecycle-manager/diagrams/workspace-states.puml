@@ -1,0 +1,11 @@
+@startuml workspace-states
+!include style.iuml
+hide empty description
+[*] --> Parked
+Parked --> Active : open:\nrestore once
+Parked --> Background : open:\nrestore once
+Active --> Background : lower\npriority
+Background --> Active : normal\npriority
+Active --> Parked : park:\nsave, then close
+Background --> Parked : park:\nsave, then close
+@enduml

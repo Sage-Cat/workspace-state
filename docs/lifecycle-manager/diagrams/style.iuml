@@ -1,0 +1,36 @@
+' Shared look of the lifecycle-manager diagrams.
+' Render every diagram with: plantuml -tsvg -nometadata docs/lifecycle-manager/diagrams/*.puml
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 14
+skinparam roundCorner 8
+skinparam ArrowColor #285879
+skinparam ArrowFontColor #1F3B4D
+skinparam componentStyle rectangle
+skinparam componentBackgroundColor #EAF4FA
+skinparam componentBorderColor #285879
+skinparam databaseBackgroundColor #E8F5EE
+skinparam databaseBorderColor #2E7D4F
+skinparam actorBorderColor #285879
+skinparam packageBorderColor #8AA9BF
+skinparam packageFontColor #1F3B4D
+skinparam rectangleBorderColor #8AA9BF
+skinparam ActivityBackgroundColor #EAF4FA
+skinparam ActivityBorderColor #285879
+skinparam ActivityDiamondBackgroundColor #FFFFFF
+skinparam ActivityDiamondBorderColor #285879
+skinparam ActivityStartColor #285879
+skinparam ActivityEndColor #285879
+skinparam ActivityBarColor #285879
+skinparam ParticipantBackgroundColor #EAF4FA
+skinparam ParticipantBorderColor #285879
+skinparam SequenceLifeLineBorderColor #8AA9BF
+skinparam SequenceGroupBorderColor #8AA9BF
+skinparam SequenceGroupHeaderFontColor #1F3B4D
+skinparam SequenceDividerBackgroundColor #EEF3F7
+skinparam StateBackgroundColor #EAF4FA
+skinparam StateBorderColor #285879
+skinparam NoteBackgroundColor #FFFBEA
+skinparam NoteBorderColor #C9A227

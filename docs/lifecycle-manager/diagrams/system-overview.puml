@@ -1,0 +1,56 @@
+@startuml system-overview
+!include style.iuml
+left to right direction
+skinparam nodesep 25
+skinparam ranksep 70
+actor "You" as You
+
+package "systemd user session" {
+  component "Login restore\n<size:11>wsctl-lifecycle-restore</size>" as RestoreUnit
+  component "Autosave timer\n<size:11>every 5 minutes</size>" as Timer
+  component "Power-off save\n<size:11>wsctl-lifecycle-shutdown</size>" as ShutdownUnit
+}
+
+package "GNOME Shell" {
+  component "Login HUD\n<size:11>startup HUD · Workspaces button</size>\n<size:11>Workspaces dialog</size>" as HUD
+  component "GNOME WinCtl\n<size:11>window mover · window list</size>\n<size:11>workspace slots</size>" as WinCtl
+  component "Activity Workspaces\n<size:11>optional</size>" as AW
+}
+
+package "wsctl (workspace-state)" {
+  component "Lifecycle controller\n<size:11>one procedure at a time</size>" as Controller
+  component "Final-save client\n<size:11>waits for log-out and power-off</size>" as FinalSave
+  component "Providers\n<size:11>Chrome · VS Code · terminals · Kitty</size>\n<size:11>chat apps · Steam · files · other apps</size>" as Providers
+}
+
+package "Applications, one systemd unit each" {
+  component "Chrome\n<size:11>companion extension + native host</size>" as Chrome
+  component "VS Code / VSCodium\n<size:11>companion extension</size>" as Code
+  component "Files (Nemo)\n<size:11>bridge extension</size>" as Nemo
+  component "Kitty · Agent Deck · tmux\n<size:11>Alacritty</size>" as Terms
+  component "Chat apps · Steam\n<size:11>other desktop apps</size>" as Others
+}
+
+database "Workspace data\n<size:11>configuration · states</size>\n<size:11>saves and history · profile</size>" as Data
+database "Runtime files\n<size:11>HUD status · sockets</size>\n<size:11>launch markers</size>" as Runtime
+
+You --> HUD : choose a profile\nor workspace states
+HUD --> Controller : wsctl commands
+RestoreUnit --> Controller : restore after login
+Timer --> Controller : autosave
+ShutdownUnit --> FinalSave : starts at login
+FinalSave --> Controller : final save
+Controller --> Data : read and write
+Controller --> Runtime : progress, result
+Runtime ..> HUD : status file
+Data ..> HUD : rows, current profile
+Controller --> Providers : steps
+Controller --> WinCtl : slots
+Controller --> AW : managed mode?
+Providers --> WinCtl : list, move,\nclose windows
+Providers --> Chrome : native messaging
+Providers --> Code : local socket
+Providers --> Nemo : D-Bus
+Providers --> Terms : start, read sessions
+Providers --> Others : start, close
+@enduml
