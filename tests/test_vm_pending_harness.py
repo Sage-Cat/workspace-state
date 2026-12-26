@@ -14,30 +14,23 @@ sys.path.remove(str(HERE))
 
 
 def item(number, **changes):
-    value = {'item_id': f'Default/window-{number}', 'created': False, 'reused': True,
-             'identity': {'state': 'verified'}, 'content': {'state': 'verified'},
-             'placement': {'state': 'verified'}}
+    value = {'item_id': f'Default/window-{number}', 'success': True, 'identity': {'state': 'verified'}}
     value.update(changes)
     return value
 
 
-class SlowPagePlacementProofTests(unittest.TestCase):
-    def test_placed_windows_with_gated_pages_pass(self):
-        self.assertEqual(harness.placement_problems([item(number) for number in range(1, 4)]), [])
+class SlowPageRestoreProofTests(unittest.TestCase):
+    def test_opened_windows_with_gated_pages_pass(self):
+        self.assertEqual(harness.restore_problems([item(number) for number in range(1, 4)]), [])
 
     def test_too_few_windows_cannot_pass(self):
-        self.assertTrue(harness.placement_problems([item(1), item(2)]))
+        self.assertTrue(harness.restore_problems([item(1), item(2)]))
 
-    def test_waiting_content_or_placement_fails(self):
-        for phase in ('content', 'placement', 'identity'):
+    def test_a_window_that_did_not_open_fails(self):
+        for change in ({'success': False}, {'identity': {'state': 'failed'}}):
             results = [item(number) for number in range(1, 4)]
-            results[0][phase] = {'state': 'waiting'}
-            self.assertTrue(harness.placement_problems(results), phase)
-
-    def test_a_created_window_fails(self):
-        results = [item(number) for number in range(1, 4)]
-        results[0]['created'] = True
-        self.assertTrue(harness.placement_problems(results))
+            results[0].update(change)
+            self.assertTrue(harness.restore_problems(results), change)
 
 
 if __name__ == '__main__':

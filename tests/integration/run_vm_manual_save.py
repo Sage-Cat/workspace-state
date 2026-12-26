@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Verify three strict manual saves in the existing disposable desktop fixture.
 
-Copy this file with run_vm_tmux_names.py, run_vm_poweroff.py, run_vm_scale.py and
-vm_scale_fixture.py, then run inside the consented wsctl-validation KVM guest:
+Copy this file with run_vm_tmux_names.py, run_vm_poweroff.py, run_vm_scale.py,
+placement.py and vm_scale_fixture.py, then run inside the consented wsctl-validation KVM guest:
 
   python3 run_vm_manual_save.py --disposable-guest --expected-release r-<24hex>
 
@@ -84,7 +84,7 @@ def candidate_release(identifier: str, active: Path) -> Path:
 
 
 def verify(release: Path, active: Path, directory: Path) -> dict:
-    from workspace_state import cli, snapshot_view, storage
+    from workspace_state import snapshot_view, storage
     from workspace_state.checkpoint import CAPTURE_CATEGORIES
     result = {'scenario': SCENARIO, 'release_used': str(release), 'active_release': str(active),
               'artifact_directory': str(directory), 'iterations': [], 'passed': False,

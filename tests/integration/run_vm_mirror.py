@@ -109,19 +109,6 @@ def target_of(layout, placement):
     return target
 
 
-def place_window(window_id, target):
-    """Stage on the active workspace, then hand off to the saved one (GNOME owns the handoff)."""
-    from workspace_state.desktop import move_window_result
-    from workspace_state.provider_results import placement_accepted, placement_frame_matches
-    for placement in ({**target, 'workspace': scale.shell()['active_workspace']}, target):
-        result = move_window_result(window_id, placement)
-        if not placement_accepted(result):
-            raise RuntimeError(f'Placement rejected: {result}')
-        resolved = result.get('resolved_target') or placement
-        wait_for(lambda: any(w['id'] == window_id and placement_frame_matches(w, resolved)
-                             for w in scale.shell()['windows']), timeout=20)
-
-
 def conversation_id(session, index):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f'wsctl-mirror/{session}/{index}'))
 
@@ -269,7 +256,6 @@ def terminals(layout):
         live = run('tmux', 'list-windows', '-t', f'={name}:', '-F', '#{window_index}').split()
         if live != [str(w['index']) for w in term['windows']]:
             raise RuntimeError(f'Window indices differ in {name}: {live}')
-        placement = target_of(layout, term['placement'])
         scale.launch(['/usr/bin/alacritty', '--title', name, '-o', 'window.dynamic_title=false',
                       '-e', 'tmux', 'attach-session', '-t', '=' + name], 'alacritty-' + name)
         time.sleep(.5)
@@ -368,23 +354,15 @@ def chrome_host(layout):
 
 
 def place_chrome(layout):
-    from workspace_state import browser
     created = json.loads((ROOT / 'chrome-original-groups.json').read_text())
-    live = {w['runtime_window_id']: w for w in browser.request_browser('capture', profile='Default')['windows']}
+    natives = scale.chrome_native_ids()
     for entry, spec in zip(created, layout['chrome']):
-        if entry['window'] not in live:
+        if entry['window'] not in natives:
             raise RuntimeError('Chrome window missing after seeding')
-        target = {'workspace': layout['workspaces'].index(spec['workspace']),
-                  'monitor': monitor_index(layout, spec['monitor']), 'state': spec['state'],
-                  'coordinate_space': 'monitor',
-                  'geometry': {'x': 80, 'y': 60, 'width': 960, 'height': 600}}
-        try:
-            placed = browser._place_browser_window(profile='Default', chrome_window_id=entry['window'],
-                                                   app_id='google-chrome', placement=target)
-        except browser.BrowserPlacementPending as pending:
-            placed = scale.await_placement_handoff(pending.request_id)
-        if not placed:
-            raise RuntimeError('Chrome placement did not verify')
+        scale.place_once(natives[entry['window']], {
+            'workspace': layout['workspaces'].index(spec['workspace']),
+            'monitor': monitor_index(layout, spec['monitor']), 'state': spec['state'],
+            'coordinate_space': 'monitor', 'geometry': {'x': 80, 'y': 60, 'width': 960, 'height': 600}})
 
 
 # ---------------------------------------------------------------- applications
@@ -557,7 +535,7 @@ def vscode_windows(layout, extras_workspace):
 
 
 def applications(layout, extras_workspace, skip_apps=()):
-    from workspace_state import file_manager, vscode
+    from workspace_state import file_manager
     from workspace_state.social_apps import APPS, desktop_id, matching_windows
     wanted = {app['app'] for app in layout['social']}
     for name in sorted(wanted - set(SOCIAL_APPS)):
@@ -584,19 +562,19 @@ def place(layout, only=None, skip_apps=()):
     if only in (None, 'terminals'):
         for term in layout['terminals']:
             window = next(w for w in state['windows'] if w.get('wm_class') == 'Alacritty' and terminal_name(w['title']) == term['session'])
-            place_window(window['id'], target_of(layout, term['placement']))
+            scale.place_once(window['id'], target_of(layout, term['placement']))
     if only in (None, 'nemo'):
         nemo = [w for w in state['windows'] if w.get('wm_class') == 'nemo']
         if len(nemo) != len(layout['nemo']):
             raise RuntimeError(f'Expected {len(layout["nemo"])} file-manager windows, found {len(nemo)}')
         for window, entry in zip(sorted(nemo, key=lambda w: w['id']), layout['nemo']):
-            place_window(window['id'], target_of(layout, entry['placement']))
+            scale.place_once(window['id'], target_of(layout, entry['placement']))
     if only in (None, 'vscode'):
         code = sorted((w for w in state['windows'] if w.get('wm_class') == 'com.microsoft.VSCode'), key=lambda w: w['id'])
         for index, entry in enumerate(layout['vscode']):
             project, _files = code_project(layout, index)
             match = next(w for w in code if w['title'] == project.name or w['title'].startswith(project.name + ' - '))
-            place_window(match['id'], target_of(layout, entry['placement']))
+            scale.place_once(match['id'], target_of(layout, entry['placement']))
     if only in (None, 'social'):
         by_app = {}
         for entry in layout['social']:
@@ -611,7 +589,7 @@ def place(layout, only=None, skip_apps=()):
             if len(windows) != len(entries):
                 raise RuntimeError(f'{name}: layout has {len(entries)} windows, found {len(windows)}')
             for window, entry in zip(windows, entries):
-                place_window(window['id'], target_of(layout, entry['placement']))
+                scale.place_once(window['id'], target_of(layout, entry['placement']))
     if only in (None, 'chrome'):
         place_chrome(layout)
     save('seed-desktop', scale.shell())
@@ -659,10 +637,9 @@ def measure_chrome(layout):
     """Extension bounds against Mutter's frame rectangle, for maximized and one normal window."""
     result = {'maximized': chrome_rows()}
     window = next(w for w in scale.shell()['windows'] if 'google-chrome' in str(w.get('app_ids')))
-    monitor = scale.shell()['monitors'][window['monitor']]
     target = {'workspace': scale.shell()['active_workspace'], 'monitor': window['monitor'], 'state': 'normal',
               'coordinate_space': 'monitor', 'geometry': {'x': 200, 'y': 200, 'width': 1200, 'height': 800}}
-    place_window(window['id'], target)
+    scale.place_once(window['id'], target)
     time.sleep(2)
     result['one_normal_window'] = chrome_rows()
     save('chrome-measure', result)
@@ -702,81 +679,6 @@ def saved_placement(snapshot, provider, item):
     except (KeyError, IndexError, ValueError, TypeError):
         return None
     return None
-
-
-def placement_failures():
-    """JSON lines, one per failed placement in the login status: raw request record, saved target, live windows."""
-    status = json.loads(Path(f'/run/user/{os.getuid()}/workspace-state/login-hud-status.json').read_text())
-    snapshot = json.loads((Path.home() / '.local/share/workspace-state/snapshots/current.json').read_text())
-    windows = json.loads(run('gnome-winctl', 'windows', '--json', timeout=30))
-    classes = {'alacritty': 'Alacritty', 'chrome': 'google-chrome', 'vscode': 'com.microsoft.VSCode',
-               'nemo': 'nemo', 'file-manager': 'nemo'}
-    for stage in status.get('stages', []):
-        for result in stage.get('provider_results') or []:
-            placement = result.get('placement') or {}
-            if placement.get('state') not in ('failed', 'expired', 'cancelled', 'rejected'):
-                continue
-            request = placement.get('request_id') or ''
-            token = request.split(':', 1)[1] if ':' in request else request
-            raw = subprocess.run(['gnome-winctl', 'expectation', token], text=True, capture_output=True, timeout=30) if token else None
-            try:
-                record = json.loads(raw.stdout) if raw and raw.stdout.strip() else None
-            except ValueError:
-                record = None
-            provider, item = result.get('provider', ''), result.get('item_id', '')
-            wanted = classes.get(provider)
-            live = [w for w in windows if (wanted and (w.get('wm_class') == wanted or wanted in str(w.get('app_ids'))))
-                    or (provider in item.split(':')[0] or item.split(':')[0] in (w.get('wm_class') or ''))]
-            print(json.dumps({'stage': stage.get('id'), 'provider': provider, 'item_id': item, 'result': result,
-                              'request_id': request, 'request_record': record,
-                              'request_stdout': (raw.stdout if raw else None), 'request_stderr': (raw.stderr if raw else None),
-                              'saved_placement': saved_placement(snapshot, provider, item), 'windows_now': live,
-                              'time': time.time()}))
-
-
-def ticket_watch(duration, tag):
-    """After login: when each placement request is first seen, when it resolves and how (HUD state alongside)."""
-    directory = MIRROR / 'ticket-watch'
-    directory.mkdir(parents=True, exist_ok=True)
-    out = (directory / f'{tag}.jsonl').open('w')
-    status_path = Path(f'/run/user/{os.getuid()}/workspace-state/login-hud-status.json')
-    seen, done, start = {}, {}, time.time()
-    while time.time() - start < duration:
-        try:
-            status = json.loads(status_path.read_text())
-        except (OSError, ValueError):
-            time.sleep(.5)
-            continue
-        for stage in status.get('stages', []):
-            for result in stage.get('provider_results') or []:
-                placement = result.get('placement') or {}
-                request = placement.get('request_id') or ''
-                if not request:
-                    continue
-                token = request.split(':', 1)[1] if ':' in request else request
-                hud_state = placement.get('state')
-                if token in done and done[token] == hud_state:
-                    continue
-                now = time.time()
-                seen.setdefault(token, now)
-                try:
-                    raw = subprocess.run(['gnome-winctl', 'expectation', token], text=True, capture_output=True, timeout=20)
-                    record = json.loads(raw.stdout)
-                except (subprocess.TimeoutExpired, ValueError):
-                    record = {}
-                verification = record.get('verification') or {}
-                key = (record.get('status'), hud_state)
-                if seen.get(('last', token)) != key:
-                    seen[('last', token)] = key
-                    out.write(json.dumps({'wall': now, 't': round(now - start, 2), 'first_seen': seen[token], 'token': token,
-                                          'stage': stage.get('id'), 'item_id': result.get('item_id'), 'hud_placement': hud_state,
-                                          'status': record.get('status'), 'placed': record.get('placed'),
-                                          'message': record.get('message'), 'elapsed_us': verification.get('elapsed_us'),
-                                          'attempts': verification.get('attempts'), 'stable_us': verification.get('stable_us')}) + '\n')
-                    out.flush()
-                if record.get('status') in ('verified', 'failed', 'expired', 'cancelled') and hud_state not in ('waiting', 'pending', None):
-                    done[token] = hud_state
-        time.sleep(.5)
 
 
 def checkpoint(layout):
@@ -1343,8 +1245,7 @@ def main():
     parser.add_argument('--extras-workspace', help='workspace whose VS Code window gets diff, preview, settings and terminal')
     parser.add_argument('phase', choices=['seed', 'monitors', 'configure', 'deck', 'terminals', 'chrome', 'chrome-host',
                                           'applications', 'vscode', 'place', 'checkpoint', 'vscode-extras', 'vscode-experiment',
-                                          'vscode-experiment-reopen', 'history', 'vscode-act', 'code-extension', 'sample', 'measure-chrome', 'measure-vscode', 'placement-failures', 'ticket-watch', 'verify'])
-    parser.add_argument('--tag', default='login')
+                                          'vscode-experiment-reopen', 'history', 'vscode-act', 'code-extension', 'sample', 'measure-chrome', 'measure-vscode', 'verify'])
     parser.add_argument('--expect-without', action='append', metavar='SESSION:INDEX', help='verify: this saved window is intentionally absent')
     parser.add_argument('--save-windows', metavar='FILE', help='verify: write the observed window frames for a later --before-windows')
     parser.add_argument('--before-windows', metavar='FILE', help='verify: frames of normal windows must match this earlier observation')
@@ -1365,7 +1266,7 @@ def main():
               'applications': lambda: applications(layout, args.extras_workspace, tuple(args.expect_without or ())), 'place': lambda: place(layout, args.only, tuple(args.expect_without or ())),
               'checkpoint': lambda: checkpoint(layout), 'verify': lambda: verify(layout, args.extras_workspace, tuple(args.expect_without or ()), args.save_windows, args.before_windows),
               'vscode-extras': lambda: vscode_extras(layout, args.extras_workspace, args.with_untitled),
-              'history': lambda: history(layout), 'code-extension': code_settings, 'placement-failures': placement_failures, 'ticket-watch': lambda: ticket_watch(args.duration, args.tag), 'measure-chrome': lambda: measure_chrome(layout),
+              'history': lambda: history(layout), 'code-extension': code_settings, 'measure-chrome': lambda: measure_chrome(layout),
               'measure-vscode': measure_vscode_checkpoint, 'sample': lambda: sample(args.duration),
               'vscode-act': lambda: vscode_actions(code_project(layout, next(i for i, e in enumerate(layout['vscode']) if e['placement']['workspace'] == args.extras_workspace))[0], json.loads(args.actions)), 'vscode-experiment': vscode_experiment, 'vscode-experiment-reopen': vscode_experiment_reopen,
               'vscode': lambda: vscode_windows(layout, args.extras_workspace)}

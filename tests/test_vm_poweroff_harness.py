@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 HERE = Path(__file__).parent / 'integration'
 sys.path.insert(0, str(HERE))
@@ -52,72 +52,6 @@ class JournalRecordsTests(unittest.TestCase):
 
 
 class PoweroffHarnessTests(unittest.TestCase):
-    def catalog_probe_fixture(self):
-        catalog = {'profiles': [{'profile': 'Default', 'windows': [
-            {'id': 'grouped', 'groups': [{'id': 4}]}, {'id': 'single', 'groups': []}]}]}
-        live = [{'id': 8, 'groups': [{'id': 4, 'title': 'Work', 'color': 'blue', 'collapsed': False}],
-                 'tabs': [{'id': 20, 'url': 'https://example.test/changed', 'groupId': 4, 'index': 0}]}]
-        return catalog, live
-
-    def test_stale_catalog_probe_exercises_ungrouped_refusal_with_entire_catalog(self):
-        from workspace_state import browser
-        catalog, live = self.catalog_probe_fixture()
-        original = copy.deepcopy(catalog)
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / 'test-run'
-            with patch.object(harness.f, 'observe_chrome', side_effect=[live, live]), \
-                 patch.object(browser, 'restore_browser', side_effect=browser.BrowserUnavailable(
-                     'Original Chrome window identity is unresolved: existing tabs may have changed.')) as restore:
-                receipt = harness.stale_catalog_probe(root, catalog, 'pass')
-            self.assertTrue(receipt['refused'])
-            self.assertTrue(receipt['browser_unchanged'])
-            self.assertTrue(receipt['ungrouped_identity_refusal'])
-            self.assertEqual(harness.read(root / 'stale-catalog-probe.json'), json.loads(json.dumps(receipt)))
-            self.assertEqual([w['id'] for w in restore.call_args.args[0]['profiles'][0]['windows']],
-                             ['single', 'grouped'])
-            self.assertEqual(restore.call_args.kwargs,
-                             {'place': False, 'restore_token_prefix': 'catalog-fault-injection-test-run'})
-            self.assertEqual(catalog, original)
-
-    def test_stale_catalog_probe_rejects_duplicates_or_unrelated_refusal(self):
-        from workspace_state import browser
-        catalog, live = self.catalog_probe_fixture()
-        for mode in ('duplicate', 'tab-change', 'group-change', 'unrelated', 'success'):
-            after = copy.deepcopy(live)
-            failure = browser.BrowserUnavailable('Original Chrome window identity is unresolved')
-            if mode == 'duplicate':
-                after.append({**copy.deepcopy(live[0]), 'id': 9})
-            elif mode == 'tab-change':
-                after[0]['tabs'][0]['url'] = 'https://example.test/replaced'
-            elif mode == 'group-change':
-                after[0]['groups'][0]['id'] = 10
-            elif mode == 'unrelated':
-                failure = browser.BrowserUnavailable('Original grouped Chrome window does not match')
-            else:
-                failure = None
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                with patch.object(harness.f, 'observe_chrome', side_effect=[live, after]), \
-                     patch.object(browser, 'restore_browser', side_effect=failure,
-                                  return_value=[browser.BrowserRestoreResult('restored')]):
-                    with self.assertRaises(RuntimeError):
-                        harness.stale_catalog_probe(root, catalog, 'pass')
-                receipt = harness.read(root / 'stale-catalog-probe.json')
-                self.assertFalse(receipt['browser_unchanged'] if mode in {'duplicate', 'tab-change', 'group-change'}
-                                 else receipt['ungrouped_identity_refusal'])
-
-    def test_old_negative_explicitly_skips_stale_catalog_probe_without_browser_calls(self):
-        from workspace_state import browser
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with patch.object(harness.f, 'observe_chrome') as observe, \
-                 patch.object(browser, 'restore_browser') as restore:
-                receipt = harness.stale_catalog_probe(root, {}, 'browser-retention-regression')
-            self.assertTrue(receipt['skipped'])
-            self.assertEqual(harness.read(root / 'stale-catalog-probe.json'), receipt)
-            observe.assert_not_called()
-            restore.assert_not_called()
-
     def os_shutdown_records(self):
         return [{'_BOOT_ID': 'oldboot', '_PID': '1', 'UNIT': 'user@1000.service',
                  '__REALTIME_TIMESTAMP': '110000000', 'JOB_TYPE': 'stop', 'JOB_RESULT': 'done',
@@ -229,7 +163,7 @@ class PoweroffHarnessTests(unittest.TestCase):
             self.assertFalse(harness.qmp_exit_evidence(root, before, boot)['verified'])
 
     def test_prepare_rejects_active_startup_before_capture_or_mutation(self):
-        from workspace_state import cli, login_status, operations, startup
+        from workspace_state import cli, login_status, operations
         context = operations.OperationContext('test-boot', 'test-login', 'test-operation', 'startup', 1, 100)
         for operation, stage in [('running', 'ready'), ('preparing', 'ready'), ('completed', 'pending'),
                                  ('completed', 'running'), ('failed', 'waiting')]:
@@ -1021,7 +955,7 @@ class PrepareFlowTests(unittest.TestCase):
     OLD_AGENT = [{'line': 'workspace-state 1000 u 5 py shutdown transaction block', 'mode': 'block'}]
 
     def run_prepare(self, root, *, method='systemctl-poweroff', mutate=False, inhibitors=None, expect='pass'):
-        from workspace_state import browser, cli, login_status, operations, startup, storage
+        from workspace_state import cli, login_status, operations, storage
         context = operations.OperationContext('test-boot', 'test-login', 'test-operation', 'startup', 1, 100)
         status = root / 'status.json'
         harness.write(status, {'mode': 'startup', 'session_id': 'test-login', 'operation_id': 'test-operation',
@@ -1033,7 +967,6 @@ class PrepareFlowTests(unittest.TestCase):
             live = self.recipe('about:blank#later')
         captures = iter([self.recipe('about:blank#manual'), live])
         evolutions = []
-        refusal = [Mock(success=False, message='stale group')]
         def capture():
             value = next(captures)
             if value is live:   # the daytime capture sees the preparation's tmux rename
@@ -1047,7 +980,7 @@ class PrepareFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(harness, 'ROOT', root / 'poweroff'))
             stack.enter_context(patch.object(harness.f, 'ROOT', root))
             for owner, name, value in [(harness, 'boot', 'test-boot'), (harness, 'require_fixture_inventory', {}),
-                                       (harness, 'stale_catalog_probe', {}), (harness, 'chrome_identity', []),
+                                       (harness, 'chrome_identity', []),
                                        (harness.f, 'observe_chrome', []), (harness.f, 'shell', {'windows': []}),
                                        (harness.f, 'process_identity', {'pid': 1}), (harness.f, 'wayland_login', 'l'),
                                        (harness, 'native_inventory', [])]:
@@ -1057,7 +990,6 @@ class PrepareFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(harness.f, 'run', return_value='saved'))
             stack.enter_context(patch.object(login_status, 'status_path', return_value=status))
             stack.enter_context(patch.object(cli, '_login_generation_file', return_value='test-login'))
-            stack.enter_context(patch.object(browser, 'restore_browser', return_value=refusal))
             stack.enter_context(patch.object(storage, 'load', return_value=manual))
             stack.enter_context(patch.object(harness, 'cycle_facts', return_value=facts))
             output = io.StringIO()
