@@ -298,7 +298,7 @@ export function hudControl(requestJson) {
     } else if (request.action === 'native-key') {
         fixture.keyboard ??= Clutter.get_default_backend().get_default_seat().create_virtual_device(
             Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        const symbol = request.key === 'Tab' ? Clutter.KEY_Tab : Clutter.KEY_Return;
+        const symbol = {Tab: Clutter.KEY_Tab, Escape: Clutter.KEY_Escape}[request.key] ?? Clutter.KEY_Return;
         fixture.keyboard.notify_keyval(GLib.get_monotonic_time(), symbol, Clutter.KeyState.PRESSED);
         fixture.keyboard.notify_keyval(GLib.get_monotonic_time(), symbol, Clutter.KeyState.RELEASED);
     } else if (request.action === 'background') {

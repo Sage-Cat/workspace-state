@@ -273,7 +273,7 @@ def run_result_colours(control, until, record, screenshot) -> None:
              'Ready, but some steps did not happen'),
             ('hud-red', '3' * 32, 'failed',
              [row('last-save', 'Last save', 'failed', 'The disk is full'), row('alpha', 'Alpha', 'ready')],
-             'Startup did not finish')):
+             'The last save failed')):
         control('publish', mode='startup', operation=operation, state=state, stages=stages,
                 operationState='failed' if state == 'failed' else 'completed')
         shown = until(lambda current: current['operation'] == operation and current['visible']
@@ -409,7 +409,8 @@ def run_workspace_lifecycle(root, control, until, record, screenshot) -> None:
     until(lambda state: at_stop(state, 'alpha', 1, 'parked'))
     record('native-slider-pointer-keyboard-and-accessible-values-stay-local', keyboard)
 
-    close()
+    control('native-key', key='Escape')
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
     reopened = open_manage()
     assert at_stop(reopened, 'alpha', 0, 'active') and not apply_enabled(reopened), reopened
     control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
