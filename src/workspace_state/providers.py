@@ -70,17 +70,9 @@ def _capture_vscode(shell, exact_ids, scoped_ids):
 
 
 def _restore_vscode(snapshot, args, reporter, switch_options):
-    blocked = snapshot.get("_workspace_switch_blocked_vscode_scopes")
-    return vscode.restore_vscode(
-        snapshot.get("vscode"), dry_run=args.dry_run,
-        no_place=args.no_place, workspace=args.workspace,
-        reporter=reporter, timeout=30, **switch_options,
-        **({"switch_token": args.switch_token} if switch_options else {}),
-        **({"strict": True, "resume_only": getattr(args, "vscode_resume_only", False),
-            "resume_epoch": getattr(args, "vscode_resume_epoch", None),
-            "previous_handoff": getattr(args, "vscode_previous_handoff", None),
-            "retain_launch_record": True} if getattr(args, "lifecycle", False) else {}),
-        **({"blocked_native_scopes": blocked} if blocked else {}))
+    return steps.restore_rows("vscode", vscode.rows(snapshot.get("vscode"), workspace=args.workspace),
+                              dry_run=args.dry_run, place=not args.no_place, reporter=reporter,
+                              desk=switch_desk(args.workspace, **switch_options))
 
 
 def _vscode_needs_storage(record):

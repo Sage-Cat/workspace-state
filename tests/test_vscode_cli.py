@@ -66,23 +66,20 @@ class VscodeCliTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(snapshot["vscode"]["windows"], [])
 
-    def test_manual_restore_routes_vscode_and_legacy_missing_is_noop(self):
-        with patch.object(vscode, "restore_vscode", return_value=2) as restore:
-            counts = cli._restore({"sessions": [], "desktop": {}}, args())
-        self.assertEqual(counts["vscode"], 2)
-        restore.assert_called_once()
-        with patch.object(vscode, "restore_vscode") as restore:
-            counts = cli._restore({"sessions": [], "desktop": {}}, args())
-        restore.assert_called_once_with(None, dry_run=False, no_place=False,
-                                        workspace=None, reporter=unittest.mock.ANY, timeout=30)
+    def test_manual_restore_routes_vscode_rows_and_legacy_missing_is_noop(self):
+        with patch.object(vscode, "rows", return_value=[]) as rows:
+            counts = cli._restore({"sessions": [], "desktop": {}}, args(workspace="Design"))
+        self.assertEqual(counts["vscode"], 0)
+        rows.assert_called_once_with(None, workspace="Design")
 
     def test_manual_maximize_selects_one_editor_and_keeps_recipe(self):
         saved = {"placement": {"workspace_name": "Design", "state": "normal"}}
         recipe = {"vscode": {"windows": [saved]}}
         options = args(workspace="Design", maximize=True)
-        with patch.object(vscode, "restore_vscode", return_value=1) as restore:
+        with patch.object(vscode, "rows", return_value=[]) as rows, \
+             patch("workspace_state.desktop.workspace_names", return_value=["Design"]):
             cli._restore(recipe, options)
-            self.assertEqual(restore.call_args.args[0]["windows"][0]["placement"]["state"], "maximized")
+            self.assertEqual(rows.call_args.args[0]["windows"][0]["placement"]["state"], "maximized")
             self.assertEqual(saved["placement"]["state"], "normal")
             recipe["vscode"]["windows"].append(saved)
             with self.assertRaisesRegex(ValueError, "exactly one"):
