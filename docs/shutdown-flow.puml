@@ -1,6 +1,6 @@
 @startuml
 !theme plain
-skinparam backgroundColor #FAFCFF
+skinparam backgroundColor #FFFFFF
 skinparam shadowing false
 skinparam defaultFontName SansSerif
 title Confirmed shutdown — preparation, proof and cancellation

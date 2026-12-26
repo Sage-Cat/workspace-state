@@ -1,6 +1,6 @@
 @startuml
 !theme plain
-skinparam backgroundColor #FAFCFF
+skinparam backgroundColor #FFFFFF
 skinparam componentStyle rectangle
 skinparam shadowing false
 skinparam defaultFontName SansSerif
