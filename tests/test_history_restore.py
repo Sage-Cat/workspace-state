@@ -30,11 +30,9 @@ class HistoryRestoreTests(unittest.TestCase):
         saved = {"placement": {"workspace_name": "Lab"}, "launch_terminal": True}
         with patch.object(cli, "_filtered_terminal_items", return_value=[saved]), \
              patch.object(cli, "_live_terminal_clients", return_value={"work": [client]}) as clients, \
-             patch.object(cli, "place_terminal") as place, patch.object(cli, "recreate_tmux") as recreate:
-            place.return_value.success = True
-            place.return_value.request_id = None
+             patch.object(cli.steps, "move", return_value=None) as move, patch.object(cli, "recreate_tmux") as recreate:
             self.assertEqual(cli._place_attached_terminal({}, args), 0)
-            place.assert_called_once_with(client, saved["placement"], dry_run=False, require_local=True)
+            move.assert_called_once_with(12, saved["placement"], "Terminal work")
             clients.return_value = {"work": [client, client]}
             with self.assertRaisesRegex(cli.CommandError, "one attached"):
                 cli._place_attached_terminal({}, args)

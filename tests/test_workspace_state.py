@@ -77,8 +77,7 @@ from workspace_state.restore import (
     _pane_shell_command,
     _same_tmux_session,
     _tmux_exists,
-    launch_terminal,
-    place_terminal,
+    terminal_command,
 )
 from workspace_state.storage import load, path_for, save
 from workspace_state.util import launch_graphical_service
@@ -1612,8 +1611,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.args[0], ["tmux", "has-session", "-t", "=1:"])
 
     def test_terminal_attach_uses_exact_numeric_session_target(self):
-        result = launch_terminal({"name": "1"}, dry_run=True)
-        self.assertIn("attach-session -t =1:", result.message)
+        self.assertIn("=1:", terminal_command("1"))
 
     def test_codex_failure_falls_back_to_shell(self):
         pane = {"codex": {"session_id": "11111111-1111-4111-8111-111111111111"}}

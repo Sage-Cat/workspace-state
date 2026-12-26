@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,12 +49,12 @@ from .desktop import (
     desktop_topology_signature,
     capture_shell,
 )
-from .restore import (launch_terminal, missing_codex_ids, missing_conversation_ids,
-                      dashboard_state, dashboard_tabs, place_terminal, recreate_tmux)
+from .restore import (ALACRITTY, missing_codex_ids, missing_conversation_ids, open_terminal,
+                      dashboard_state, dashboard_tabs, recreate_tmux, start_terminal, terminal_command)
 from .util import CommandError, atomic_json
 from .conversations import identity as conversation_identity, record as conversation_record, key as conversation_key
 from .storage import load, load_history, save, state_lock
-from . import providers
+from . import providers, steps
 from .social_apps import configured_apps, matching_windows as matching_social_windows
 from .vscode import UnsafeEditorState
 from .login_status import fail_active, set_overall, status_path, update_stage
@@ -1333,48 +1334,42 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
         return TerminalRestoreOutcome(0, 0, 0, True)
     live_clients = _live_terminal_clients(deck_managed=deck_managed)
     workspace_switch = getattr(args, "workspace_switch", False)
-    if workspace_switch:
-        excluded_windows = args.excluded_windows
-        # Live clients are named by GNOME's workspaces now; the saved list is
-        # older and shifts when a workspace was removed or inserted since.
-        names = list(getattr(args, "workspace_names", None) or snapshot.get("desktop", {}).get("workspace_names", []))
-        live_clients = {
-            name: [item for item in items if _placement_workspace(item.get("placement"), names) == args.workspace
-                   and (item.get("placement") or {}).get("id") not in excluded_windows
-                   and not (item.get("placement") or {}).get("sticky")]
-            for name, items in live_clients.items()
-        }
     restored_names: dict[str, str] = {}
     placement_results = []
     from .pending import dashboard_item, pending_layout, session_key
     _pending_sessions, pending_windows = pending_layout(snapshot)
 
-    def record_terminal(index, name, result=None, *, reused=False):
-        phase = (PhaseEvidence(EvidenceState.WAITING, result.message, True, result.request_id)
-                 if result is not None and result.request_id else
-                 PhaseEvidence(EvidenceState.VERIFIED, "Observed saved Alacritty placement")
-                 if result is not None else PhaseEvidence(EvidenceState.SKIPPED, "No native placement requested"))
-        placement_results.append(ProviderItemResult(
-            "alacritty", f"{name}/{index}",
-            PhaseEvidence(EvidenceState.VERIFIED, "Exact restored tmux session and terminal occurrence"),
-            PhaseEvidence(EvidenceState.VERIFIED, "Saved tmux structure reconciled; conversation readiness is tracked separately"),
-            phase, reused=reused, native_window_id=(result.native_window_id if result else None)))
-
     failed_sessions: dict[str, str] = {}
     failed_results: list[ProviderItemResult] = []
-
     failed_windows = 0
+    done = 0
 
-    def fail_terminal(index, name, message):
-        nonlocal failed_windows
-        failed_windows += 1
-        # Like a failed tmux session, one window never stops the others; its
-        # saved record stays unfinished and the next login opens it again.
-        failed_results.append(ProviderItemResult(
-            "alacritty", f"{name}/{index}",
-            PhaseEvidence(EvidenceState.VERIFIED, "Exact restored tmux session and terminal occurrence"),
-            PhaseEvidence(EvidenceState.VERIFIED, "Saved tmux structure reconciled; conversation readiness is tracked separately"),
-            PhaseEvidence(EvidenceState.FAILED, message, True)))
+    def record_terminal(index, name, *, note="", placed=False, reused=False, window_id=None, error=None):
+        nonlocal done, failed_windows
+        done += 1
+        identity = PhaseEvidence(EvidenceState.VERIFIED, "Exact restored tmux session and terminal occurrence")
+        content = PhaseEvidence(EvidenceState.VERIFIED,
+                                "Saved tmux structure reconciled; conversation readiness is tracked separately")
+        if error:
+            # Like a failed tmux session, one window never stops the others; its
+            # saved record stays unfinished and the next login opens it again.
+            failed_windows += 1
+            failed_results.append(ProviderItemResult(
+                "alacritty", f"{name}/{index}", identity, content,
+                PhaseEvidence(EvidenceState.FAILED, error, True)))
+        else:
+            placement_results.append(ProviderItemResult(
+                "alacritty", f"{name}/{index}", identity, content,
+                PhaseEvidence(EvidenceState.VERIFIED, note) if placed else
+                PhaseEvidence(EvidenceState.SKIPPED, "No native placement requested"),
+                reused=reused, native_window_id=window_id))
+        if report_status:
+            update_stage("terminals", "running", error or note or f"Restored terminal session {name}",
+                         current=done, total=total_sessions)
+
+    desk = (providers.switch_desk(args.workspace, workspace_switch=True, excluded_windows=args.excluded_windows)
+            if workspace_switch else steps.Desktop())
+    windows: dict[int, tuple[str, str, steps.Row, str | None, list[bool]]] = {}
     for session_index, session in enumerate(sessions, start=1):
         saved_name = session["name"]
         if saved_name in failed_sessions:
@@ -1434,70 +1429,60 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
         if not session.get("launch_terminal", True):
             print(f"restored detached tmux session {actual_name}")
             record_terminal(session_index, actual_name)
-            if report_status:
-                update_stage(
-                    "terminals", "running", f"Restored tmux session {actual_name}",
-                    current=session_index, total=total_sessions,
-                )
             continue
-        live = live_clients.get(actual_name) or []
-        client = live.pop(0) if live else None
         placement = session.get("placement")
-        if report_status and placement and not args.no_place:
-            update_stage(
-                "terminals", "running", f"Verifying Alacritty workspace/display for {actual_name}",
-                current=session_index - 1, total=total_sessions,
-            )
-        if client is not None:
-            if not args.dry_run:
-                from .pending import clear_unfinished_session
+        attached = frozenset(client["alacritty_pid"] for client in live_clients.get(actual_name) or ()
+                             if client.get("alacritty_pid"))
+        if args.dry_run:
+            print(f"reuse existing Alacritty for {actual_name}" if attached else
+                  "launch " + shlex.join(terminal_command(actual_name)))
+            record_terminal(session_index, actual_name)
+            continue
+        from .pending import record_unfinished
+        # Until its window is open, the saved window stays recorded for this
+        # login, so a launch that fails does not lose it.
+        launch_key = record_unfinished(_seen_directory(_checkpoint_login()),
+                                       {"session": saved_name, "placement": placement})
+        reused: list[bool] = []
+
+        def open_window(desk, name=actual_name, attached=attached, reused=reused):
+            if args.no_place:
+                # Nothing is moved, so the window is not looked for.
+                if not attached:
+                    start_terminal(name)
+                reused.append(bool(attached))
+                return 0
+            window_id, taken = open_terminal(name, attached, desk)
+            reused.append(taken)
+            return window_id
+
+        row = steps.Row(
+            f"alacritty:{session_index}", f"Terminal {actual_name}", ALACRITTY,
+            placement if (placement or {}).get("workspace_name") else None, open_window)
+        windows[session_index] = (saved_name, actual_name, row, launch_key, reused)
+
+    jobs = {str(index): partial(steps.restore, window[2], desk, place=not args.no_place)
+            for index, window in windows.items()}
+    for key, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
+        index = int(key)
+        saved_name, actual_name, row, launch_key, reused = windows[index]
+        if error is not None and not isinstance(error, steps.NotDone):
+            raise error
+        window_id, note = result or (None, None)
+        if reused:  # The window is open, even if it could not be moved.
+            from .pending import clear_unfinished, clear_unfinished_session
+            if reused[0]:
                 clear_unfinished_session(_seen_directory(_checkpoint_login()), saved_name)
-            result = None
-            if placement and not args.no_place:
-                result = place_terminal(client, placement, dry_run=args.dry_run,
-                                        **({"require_local": True} if workspace_switch else {}))
-                print(result.message)
-                if not result.success and not result.request_id:
-                    fail_terminal(session_index, actual_name, result.message)
-                    continue
             else:
-                print(f"reuse existing Alacritty for {actual_name}")
-            record_terminal(session_index, actual_name, result, reused=True)
-            if report_status:
-                update_stage(
-                    "terminals", "running", f"Restored Alacritty for {actual_name}",
-                    current=session_index, total=total_sessions,
-                )
+                clear_unfinished(_seen_directory(_checkpoint_login()), [launch_key])
+        if error is not None:
+            print(error, file=sys.stderr)
+            record_terminal(index, actual_name, error=str(error))
             continue
-        launch_key = None
-        if not args.dry_run:
-            # Until its placement is verified, the saved window stays recorded
-            # for this login, so a launch that dies does not lose it.
-            from .pending import record_unfinished
-            launch_key = record_unfinished(_seen_directory(_checkpoint_login()),
-                                           {"session": saved_name, "placement": placement})
-        result = launch_terminal(
-            {**session, "name": actual_name},
-            place=not args.no_place,
-            dry_run=args.dry_run,
-            **({"scoped": True} if workspace_switch else {}),
-        )
-        print(result.message)
-        if not result.success and not result.request_id:
-            fail_terminal(session_index, actual_name, result.message)
-            continue
-        if launch_key is not None and result.success:
-            from .pending import clear_unfinished
-            clear_unfinished(_seen_directory(_checkpoint_login()), [launch_key])
-        elif launch_key is not None and result.request_id:
-            from .pending import tag_unfinished
-            tag_unfinished(_seen_directory(_checkpoint_login()), launch_key, result.request_id)
-        record_terminal(session_index, actual_name, result if placement and not args.no_place else None)
-        if report_status:
-            update_stage(
-                "terminals", "running", f"Restored Alacritty for {actual_name}",
-                current=session_index, total=total_sessions,
-            )
+        message = note or (f"reuse existing Alacritty for {actual_name}" if reused[0] else f"launched {actual_name}")
+        print(message)
+        record_terminal(index, actual_name, note=message, placed=bool(row.placement) and not args.no_place,
+                        reused=reused[0], window_id=window_id or None)
     failed_ids = {
         conversation_key(found)
         for session in sessions if session["name"] in failed_sessions
@@ -2155,13 +2140,19 @@ def _place_attached_terminal(snapshot: dict, args: argparse.Namespace) -> int:
         raise CommandError("Expected one saved terminal placement for the requested session")
     with tmux_server.workspace_socket():
         live = _live_terminal_clients(deck_managed=True).get(name, [])
-        if len(live) != 1 or not (live[0].get("placement") or {}).get("id") or not live[0].get("alacritty_pid"):
-            raise CommandError("Expected one attached Alacritty window for the requested session")
-        result = place_terminal(live[0], saved[0]["placement"], dry_run=args.dry_run, require_local=True)
-    print(result.message)
-    if result.request_id:
-        print(f"Placement receipt: {result.request_id}")
-    return 0 if result.success else 3
+    window_id = (live[0].get("placement") or {}).get("id") if len(live) == 1 else None
+    if not window_id:
+        raise CommandError("Expected one attached Alacritty window for the requested session")
+    if args.dry_run:
+        print(f"place existing Alacritty for {name}")
+        return 0
+    try:
+        note = steps.move(window_id, saved[0]["placement"], f"Terminal {name}")
+    except steps.NotDone as error:
+        print(error, file=sys.stderr)
+        return 3
+    print(note or f"asked for the saved place of the Alacritty window of {name}")
+    return 0
 
 
 def cmd_restore(args: argparse.Namespace) -> int:

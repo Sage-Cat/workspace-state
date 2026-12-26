@@ -49,26 +49,30 @@ class CodexStartupStatusTests(unittest.TestCase):
         self.assertIn("no saved conversation UUID", report.args[2])
         self.assertIn("automatic resume could not identify them", report.args[2])
 
-    def test_pending_terminal_placement_does_not_skip_other_terminals_or_codex_verification(self):
-        from workspace_state.restore import RestoreResult
+    def test_a_terminal_that_does_not_open_does_not_skip_other_terminals_or_codex_verification(self):
+        from workspace_state.steps import NotDone
         sessions = [{"name": name, "launch_terminal": True, "placement": {"workspace": 1},
                      "windows": [{"index": 0, "panes": [{"index": 0, "codex": {"session_id": name}}]}]}
                     for name in ("first", "second")]
         args = Namespace(workspace=None, session=None, select=False, dry_run=False, no_place=False,
                          verify_codex=True, wait=0, login_status=True)
+
+        def launch(name, *_args):
+            if name == "first":
+                raise NotDone("Terminal first did not open")
+            return 7, False
+
         with patch.object(cli, "_filtered_terminal_items", return_value=sessions), patch.object(
             cli, "_live_terminal_clients", return_value={}), patch.object(
             cli, "recreate_tmux", side_effect=lambda item, **kw: (item["name"], [])), patch.object(
-            cli, "launch_terminal", side_effect=lambda item, **kw: RestoreResult(
-                "Waiting for native handoff", False, "native-handoff:" + item["name"])) as launch, patch.object(
+            cli, "open_terminal", side_effect=launch) as opened, patch.object(
             cli, "missing_codex_ids", return_value=set()) as verify, patch.object(cli, "update_stage"):
             outcome = cli._restore_terminals({}, args)
-        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(opened.call_count, 2)
         self.assertEqual(verify.call_count, 2)
         self.assertEqual(outcome.codex_ready, 2)
         self.assertTrue(outcome.codex_verified)
-        self.assertEqual([item.placement.request_id for item in outcome.results],
-                         ["native-handoff:first", "native-handoff:second"])
+        self.assertEqual([item.success for item in outcome.results], [True, False])
 
     def test_cloud_finalizer_cannot_mark_unknown_checkpoint_identities_ready(self):
         snapshot = {"sessions": [{"name": "work", "windows": [{"index": 0, "panes": [{
@@ -172,7 +176,7 @@ class DeferredCodexTests(unittest.TestCase):
         self.clock = clocks.clock()
         self.sleep = self.clock.sleep
         self.stack.enter_context(patch.object(cli, "time", self.clock))
-        self.launch = self.stack.enter_context(patch.object(cli, "launch_terminal"))
+        self.launch = self.stack.enter_context(patch.object(cli, "open_terminal"))
         self.recreate = self.stack.enter_context(patch.object(cli, "recreate_tmux", return_value=("work", [])))
         self.stack.enter_context(patch.object(cli, "_live_terminal_clients", return_value={}))
         # The live conversation index would run tmux; its timing must not
