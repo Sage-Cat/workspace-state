@@ -41,10 +41,17 @@ procedure ends after three minutes at the latest.
 
 A step that surely did not happen is a note on its workspace (yellow). An
 unresponsive Shell or window mover or the time limit ends the procedure as
-failed (red). A workspace whose saved state cannot be read is failed. Exit status is 0 for ready, 3 for degraded
+failed (red). A workspace whose saved state cannot be read is
+failed, and the others go on. Exit status is 0 for ready, 3 for degraded
 and 1 for failed. After a login the HUD reads `login-hud-status.json`; after a
-switch the dialog reads `switch-status.json`. Abort stops the login restore and
-keeps what is already open.
+switch the dialog reads `switch-status.json`.
+
+**Abort restoration** begins no further step. Every workspace of that login then
+counts as open with the windows it has, and later saves cover those. Its complete
+save stays in the history; `wsctl lifecycle recover` brings it back.
+
+While the session ends, no step begins either. If you cancel the log-out, the
+restore goes on.
 
 ## States and saves
 
@@ -55,7 +62,8 @@ keeps what is already open.
 A workspace is `active`, `background` or `parked`. `state.json` holds the chosen
 state, the current save and the saves of the last openings. A list in the runtime
 directory says which workspaces are open in this session. A save covers exactly
-those, so an interrupted opening keeps the save it started from.
+those, so an interrupted opening keeps the save it started from. Parking such a
+workspace closes its windows without a save, and a note says so.
 
 A save reads GNOME's window list and then asks each app once for at most 8 s.
 An app that does not answer, or a window that it does not report, keeps the
@@ -65,7 +73,9 @@ does not wait for a running procedure.
 ## Closing and safety
 
 Parking saves the workspace and then asks GNOME to close each of its windows.
-A sticky window stays. A window that is not gone after 10 s makes wsctl end its
+A window that GNOME shows on all workspaces stays, and so does one that GNOME
+refuses to close, for example because you have just moved it to another
+workspace; a note names it. A window that is not gone after 10 s makes wsctl end its
 app with SIGTERM and, 5 s later, SIGKILL, only if none of that app's windows is
 needed elsewhere. The desktop, the session services, tmux, Kitty and Agent Deck
 are never ended this way. Otherwise the window stays open and a note names it.

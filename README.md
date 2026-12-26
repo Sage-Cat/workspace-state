@@ -75,11 +75,10 @@ During login restoration, **Run in background** hides the HUD while work
 continues. Reopen it from the top-bar status indicator. Tab and Enter navigate
 the bounded panel without grabbing the desktop.
 
-**Abort restoration** requests a cooperative stop for the current startup.
-Already restored applications and the saved checkpoint stay intact. Queued
-conversation launches stop, while already running clients remain open. The HUD
-reports a stopped, partial restoration rather than completion. Items it did not
-restore stay pending in later checkpoints.
+**Abort restoration** begins no further step; what is open stays open. With the
+lifecycle manager, later saves cover what is open and the complete save stays in
+the history. The older coordinator keeps the items it did not restore pending in
+later checkpoints.
 
 ## Turn a workspace off or on
 

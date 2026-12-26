@@ -63,7 +63,7 @@ It is never renewed. If wsctl dies, the lease lapses by itself.
 ```
 
 An expected window ends when a `PlaceWindow` names its key, or with the lease.
-While a lease lasts, a window that asks for attention stays silent, as today, and
+While a lease lasts, a window that asks for attention stays silent, as before, and
 the mover decides about every new window once:
 
 - **When:** a Wayland window at its first `size-changed` or `position-changed`
@@ -210,13 +210,14 @@ command:
 | `failed` | critical; `message` gives the reason | red |
 | `skipped` | not part of the procedure | none |
 
-These are the state names that both programs use today; only `notes` is new.
+Both programs used these state names before; only `notes` is new.
 There is no `pending` and no `waiting`: a row that has not started is `running`.
-`notes` has at most 20 sentences of at most 200 characters. The overall state is
+`notes` has at most 20 sentences of at most 200 characters; if there are more, the
+last one counts the rest. The overall state is
 `running` until the procedure ends, whatever its rows say. Then it is the worst
 row, in the order `failed`, `degraded`, `ready`; `skipped` does not count, and
 without any other row the result is `ready`. Times are ISO 8601 with a zone and
-whole seconds, as today.
+whole seconds, as before.
 
 - **Restore:** `login-hud-status.json` keeps its document and its rows
   (`stages`). wsctl writes it before any other work, so a crash always leaves
@@ -408,11 +409,11 @@ X11 programs. X5 was read from the journal of real power-offs.
 | Criterion | Test |
 |---|---|
 | 1, 15 | joint: 30 windows on three monitors; the mover's log has one move per window; the restore ends at most 5 s after the last window appeared |
-| 2 | workspace-state and gnome-winctl: a source test finds no placement check, second move or retry in the runtime code; joint: the placement suite checks every landing |
+| 2 | gnome-winctl: the capability list has no verification, and each saved state is one call sequence that nothing follows; review of the runtime code; joint: the placement suite checks every landing |
 | 3, 5 | workspace-state: app missing, window never appears, Chrome refuses a window, window closed before its move, **one page that never finishes loading**; each gives one note, every other window opens, the workspace ends as chosen. login-hud: `apply` with notes closes the switch and shows the yellow list; no text says that choices were not submitted |
 | 4 | workspace-state: mover silent, wsctl killed, time limit, unreadable state give `failed`; login-hud: only `failed` is red |
 | 6 | joint: during the restore of criterion 1 a user window keeps the focus, the workspace does not change, and no restored window is drawn on it first; a Wayland window that the user opens from the dock or with Ctrl+N meanwhile stays there and gets the focus; `focus-new-windows` has the user's value afterwards, also after the mover was disabled halfway |
-| 7, 12, 14 | joint: save at a simulated session end, also in the middle of a restore and of a switch; empty runtime directory; restore; windows, profile and the lines of the last save are back |
+| 7, 12, 14 | workspace-state: a final save in the middle of a switch; joint: save at a simulated session end, also in the middle of a restore; empty runtime directory; restore; windows, profile and the lines of the last save are back |
 | 8, 9, 13 | workspace-state: saves after each outcome; an app that does not answer; more than eight saves after an opening |
 | 10, 17 | joint: a monitor goes and returns; one is missing during a restore; one move each, the save names the missing monitor |
 | 11 | workspace-state: weights from windows and workspace states; joint: the unit's `CPUWeight` after a switch |
@@ -420,7 +421,7 @@ X11 programs. X5 was read from the journal of real power-offs.
 
 ## Code that goes
 
-workspace-state has 34,683 lines of Python today. The target is under 30,000
+workspace-state had 34,683 lines of Python. The target was under 30,000
 after M3, and every repository ends smaller than at its base commit. The callers
 of each module were checked: the older commands share the providers, so they get
 the same single move and see it as done.
@@ -450,7 +451,7 @@ change.
   section 5).
 - An app that you start in the moment in which a restored window is first shown on
   your workspace may open without the keyboard focus.
-- Chrome popup windows are recognized today by focusing them. A restore may not
+- Chrome popup windows were recognized by focusing them. A restore may not
   do that, so a popup that its title does not identify gets a yellow line.
 - With systemd's default power-off delay of five seconds the final save has two
   seconds, and most apps keep the windows of the last autosave.

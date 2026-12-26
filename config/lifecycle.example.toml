@@ -60,7 +60,3 @@ gaming = "active"
 # headless = true       # require a dedicated non-GUI process
 # stateless = true       # assert no unsaved or critical work; false by default
 # restart_on_failure = false
-
-# Optional per-workspace close_safe_apps = ["an-exact-configured-desktop-app-id"]
-# approves only a truly stateless provider-supported GUI app. Unknown and shared
-# apps remain protected; this does not authorize termination of their processes.

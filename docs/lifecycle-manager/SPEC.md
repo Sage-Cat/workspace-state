@@ -2,9 +2,9 @@
 
 Status: target behaviour, written down on 25 December 2026 and revised on
 26 December after an architecture review. Section 11 lists the owner's
-decisions. It is not implemented yet. Today's code still follows the older rule
-"verify every result, retry what failed and keep the last good state". Section 9
-lists what has to change.
+decisions. The code follows it. Before, it followed the rule "verify every
+result, retry what failed and keep the last good state". Section 9 lists what
+changed.
 
 ## 1. What the system is for
 
@@ -187,7 +187,7 @@ names the missing monitor, and the window moves to its monitor when that one is
 connected. Until then a save keeps the saved monitor, unless you move the window
 yourself.
 
-The automated tests keep every placement check that exists today and run them
+The automated tests keep every placement check that existed before and run them
 against the window mover in temporary GNOME sessions.
 
 ## 6. Procedures
@@ -210,9 +210,8 @@ wsctl saves every open workspace every five minutes and once more at power-off.
   save it is being opened from, and a workspace that is being parked keeps the
   save made just before its windows were closed. The list is empty after a
   reboot.
-- A save never depends on how the last restore or switch went. Today an
-  unfinished restore of one workspace can stop the saves of other workspaces;
-  that must not happen.
+- A save never depends on how the last restore or switch went. An unfinished
+  restore of one workspace must not stop the saves of other workspaces.
 - Windows with identical titles, for example two browser windows on the same
   page, never block a save. A save tells windows apart by GNOME's window number,
   not by title.
@@ -382,9 +381,9 @@ the monitors, adds all workspace slots and only then starts apps.
 
 ![Login: a scheduled release is applied, GNOME Shell and the final-save client start, then wsctl restores every open workspace at the same time and reports to the HUD.](diagrams/login-sequence.svg)
 
-Today the login restores the active workspace alone first and the other
-workspaces together afterwards, then runs a second pass for what failed. The
-target restores every open workspace at once, without a second pass.
+The login restores every open workspace at once, without a second pass. Before,
+it restored the active workspace alone first, then the others together, and ran
+a second pass for what had failed.
 
 **Saving.** The autosave runs two minutes after login and then five minutes
 after each save ends. The final save does not wait for a running procedure; its
@@ -432,10 +431,9 @@ for another one.
   between Active and Background. An app started for a Background
   workspace starts with the smaller weight. Moving a window by hand changes
   nothing until the next change of state.
-- Today only background services listed under `[applications]` in the
-  configuration get these weights, through the workspace's systemd slice.
-  Windowed apps run in their own `wsctl-app-…` units outside it, so Background
-  does not reach them yet.
+- Background services listed under `[applications]` in the configuration get
+  these weights through the workspace's systemd slice. Windowed apps run in
+  their own `wsctl-app-…` units outside it, so wsctl sets the weight of each unit.
 
 ### 7.7 Repositories
 
@@ -497,7 +495,7 @@ To roll back, schedule the previous release.
   private file permissions, bounded logs and time limits.
 - You can still restore an older save from the history on request.
 
-## 9. What changes compared with the current version
+## 9. What changed compared with the version before
 
 These mechanisms leave the runtime code. Placement checks stay in the tests.
 

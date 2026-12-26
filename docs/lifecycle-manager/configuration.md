@@ -4,10 +4,12 @@ Lifecycle mode is opt-in and uses `~/.config/workspace-state/lifecycle.toml` (or
 
 Set `compact_workspaces = true` at the top level to remove parked spaces from the GNOME overview and workspace switcher. The configuration's workspace declaration order is the order of the slots. Use Activity Workspaces with its running managed mode enabled, or disable the extension for compact mode. GNOME keeps a slot that still has a window. Every compact profile must retain at least one workspace.
 
+With several monitors, turn on **Workspaces on all displays** in GNOME Settings, Multitasking. Otherwise GNOME shows the windows of the other monitors on every workspace, and the manager neither saves nor closes them.
+
 - Each profile must specify `active`, `background` or `parked` for every configured ID.
 - `active_cpu_weight` defaults to 100 and `background_cpu_weight` to 20. Optional `active_io_weight` and `background_io_weight` have effect only when the kernel exposes them in the workspace slice.
 - An `applications` entry is a background service: an absolute executable with its argument array, one workspace ID, an explicit `headless=true` and a `stateless` flag (false by default). `restart_on_failure` must be false. `wsctl lifecycle launch` starts it; opening the workspace starts a `stateless=true` one again if it was started before. Parking stops the workspace's slice. Avoid shell wrappers, singleton applications and tasks that leave the cgroup. No saved command line is executed.
-- `external_app_ids` lists exact identities of applications whose windows are left out of saves and restores, such as an independent VM viewer or a quick-access terminal. Parking closes such a window like any other, or runs its stop helper.
+- `external_app_ids` lists exact identities of applications whose windows are left out of saves and restores, such as an independent VM viewer or a quick-access terminal. Parking runs the stop helper of such a window. Without one it leaves the window open, keeps its slot and names it in a note.
 
 `wsctl lifecycle list --json` returns `version` 2 with `enabled`, `busy`, `compact_workspaces`, `profiles` in configuration order, `profile_workspaces` (the active and background workspace IDs of each profile), `current_profile`, `last_save` and `workspaces`. `current_profile` is the profile chosen last if its states match the chosen states, else the only profile that matches them, else `null`. It describes the choice, not what is on the screen.
 
