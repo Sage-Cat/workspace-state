@@ -402,10 +402,11 @@ class Controller:
         leaving = {window_id: (workspace, window) for workspace in park
                    for window_id, window in _leaving(shell, workspace).items()}
         closing = {window_id: window for window_id, (_, window) in leaving.items()}
+        kept: set[int] = set()
         for window_id, (workspace, window) in leaving.items():
             desk.claim(window_id)
             jobs[workspace, "close", window_id] = partial(
-                self._close, workspace, window, desk, closing, park, shell["enable_epoch"])
+                self._close, workspace, window, desk, closing, kept, park, shell["enable_epoch"])
         for workspace in park:
             for window in _on(shell, workspace):
                 if window["id"] not in leaving:
@@ -470,7 +471,7 @@ class Controller:
         return steps.restore(row, desk)
 
     def _close(self, workspace: Workspace, window: dict, desk: steps.Desktop, closing: dict[int, dict],
-               park: Collection[Workspace], epoch: str) -> None:
+               kept: set[int], park: Collection[Workspace], epoch: str) -> None:
         label = lifecycle_save.label(window)
         if title := window.get("title"):
             label = f"{label} “{title[:60]}”"
@@ -493,11 +494,14 @@ class Controller:
             def end() -> bool:
                 shell = desk.shell()
                 return lifecycle_force.end_app(window, shell["windows"], {
-                    window_id for other in park for window_id in _leaving(shell, other)})
+                    window_id for other in park for window_id in _leaving(shell, other)} - kept)
 
             # The windows of one app share its end.
             if not desk.wait(gone, steps.CLOSE_SECONDS) and not desk.once(("end", window["pid"]), end):
                 raise NotDone(f"{label} stays open")
+        except NotDone:  # Another window of its app must not end the app now.
+            kept.add(window["id"])
+            raise
         finally:
             closing.pop(window["id"], None)
 

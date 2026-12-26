@@ -225,6 +225,17 @@ class ApplyTests(LifecycleMixin, unittest.TestCase):
             self.controller.apply({"study": "parked"})
         self.assertEqual({7}, self.end_app.call_args.args[2])
 
+    def test_a_window_that_stays_protects_its_app_from_the_other_windows(self):
+        self.show(7, "slack")
+        self.show(8, "slack")
+        self.open_session(study="active")
+        self.stubborn = {7}
+        close = self.close
+        with patch.object(desktop, "close_window", side_effect=lambda window, **options:
+                          "the window cannot be closed" if window["id"] == 8 else close(window, **options)):
+            self.controller.apply({"study": "parked"})
+        self.assertEqual({7}, self.end_app.call_args.args[2])
+
     def test_an_external_app_is_left_open_with_a_line(self):
         self.study = replace(self.study, external_app_ids=("viewer",))
         self.config.workspaces["study"] = self.study
@@ -443,6 +454,16 @@ class LoginTests(LifecycleMixin, unittest.TestCase):
                 patch.object(lifecycle, "LIMIT_SECONDS", .05):
             self.controller.login()
         self.assertEqual([], self.launched)
+
+    def test_a_restore_that_you_stop_still_knows_every_window_that_opened(self):
+        self.show(7, "slack", STUDY)
+        self.show(8, "viber", STUDY)
+        self.open_session(study="active")
+        self.new_login()
+        self.starts = {"slack": [(1, {})], "viber": [(2, {})]}
+        with patch.object(lifecycle.startup_control, "abort_requested", side_effect=lambda _: len(self.moves) > 1):
+            self.controller.login()
+        self.assertEqual({1, 2}, set(self.store.opened()["study"].windows))
 
     def test_a_restore_that_you_stop_leaves_what_is_open_and_saves_it_from_now_on(self):
         self.show(7, "slack", STUDY)

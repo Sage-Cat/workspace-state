@@ -163,10 +163,10 @@ def side_by_side(jobs: dict[Any, Callable[[], T]], check: Callable[[], None],
     deadline = time.monotonic() + seconds
     left = len(jobs)
     while left and time.monotonic() < deadline:
-        check()
         try:
             answer = ended.get(timeout=POLL_SECONDS)
         except queue.Empty:
+            check()  # Only now: what has already ended still counts.
             continue
         left -= 1
         yield answer
