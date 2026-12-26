@@ -207,19 +207,15 @@ def run(root: Path, output: Path, source: Path, call, until, displays, results: 
     session.power_cycle()
     login = session.start('lifecycle', 'login')
     until(lambda: 3 <= len(session.apps()), timeout=30)
-    with session.session_ending():
-        started = time.monotonic()
-        saved = session.lifecycle('checkpoint', '--final')
-        took = time.monotonic() - started
-        half = json.loads(session.finish(login, code=3))
-        session.kill_apps()
+    started = time.monotonic()
+    saved = session.power_cycle(login)
+    took = time.monotonic() - started
     assert saved['error'] is None and took < 5, (saved, took)
-    session.new_login()
     result, seen = session.watched(session.start('lifecycle', 'login'))
     undisturbed(seen)
     rows(result, one='ready', two='ready', three='ready')
     restored(without)
-    passed('a-power-off-during-a-login-loses-nothing', final_save_seconds=round(took, 1), interrupted=half['state'])
+    passed('a-power-off-during-a-login-loses-nothing', final_save_and_exit=round(took, 1))
 
     # One monitor is missing at the next login.
     third = displays.names[2]

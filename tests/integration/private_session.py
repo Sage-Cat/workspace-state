@@ -221,10 +221,12 @@ class Session:
         finally:
             client.communicate('')
 
-    def power_cycle(self) -> dict:
-        """The final save, the end of every app, and the runtime of a new login."""
+    def power_cycle(self, login: subprocess.Popen | None = None) -> dict:
+        """The final save, the end of every app, and the runtime of a new login. `login` is one still under way."""
         with self.session_ending():
             saved = self.lifecycle('checkpoint', '--final')
+            if login:
+                self.finish(login, code=3)
             self.kill_apps()
         self.new_login()
         return saved
