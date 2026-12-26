@@ -88,7 +88,7 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
 
     def test_an_app_without_a_launcher_is_one_sentence(self):
         self.source.return_value = None
-        self.assertEqual(([], ["Slack did not open: Slack: no installed desktop launcher found"]),
+        self.assertEqual(([], ["Slack did not open: no launcher of Slack is installed"]),
                          self.run_rows(records(slack=[placement()])))
 
     def test_an_app_open_on_another_workspace_is_left_there(self):

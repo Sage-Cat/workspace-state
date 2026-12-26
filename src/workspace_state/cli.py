@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -1332,26 +1332,27 @@ def _restore_terminal_layout(snapshot: dict[str, Any], args: argparse.Namespace,
 
     jobs = {str(index): partial(steps.restore, window[2], desk, place=not args.no_place)
             for index, window in windows.items()}
-    for key, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
-        index = int(key)
-        saved_name, actual_name, row, launch_key, reused = windows[index]
-        if error is not None and not isinstance(error, steps.NotDone):
-            raise error
-        window_id, note = result or (None, None)
-        if reused:  # The window is open, even if it could not be moved.
-            from .pending import clear_unfinished, clear_unfinished_session
-            if reused[0]:
-                clear_unfinished_session(_seen_directory(_checkpoint_login()), saved_name)
-            else:
-                clear_unfinished(_seen_directory(_checkpoint_login()), [launch_key])
-        if error is not None:
-            print(error, file=sys.stderr)
-            record_terminal(index, actual_name, error=str(error))
-            continue
-        message = note or (f"reuse existing Alacritty for {actual_name}" if reused[0] else f"launched {actual_name}")
-        print(message)
-        record_terminal(index, actual_name, note=message, placed=bool(row.placement) and not args.no_place,
-                        reused=reused[0])
+    with nullcontext() if args.no_place else steps.announced(window[2] for window in windows.values()):
+        for key, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
+            index = int(key)
+            saved_name, actual_name, row, launch_key, reused = windows[index]
+            if error is not None and not isinstance(error, steps.NotDone):
+                raise error
+            window_id, note = result or (None, None)
+            if reused:  # The window is open, even if it could not be moved.
+                from .pending import clear_unfinished, clear_unfinished_session
+                if reused[0]:
+                    clear_unfinished_session(_seen_directory(_checkpoint_login()), saved_name)
+                else:
+                    clear_unfinished(_seen_directory(_checkpoint_login()), [launch_key])
+            if error is not None:
+                print(error, file=sys.stderr)
+                record_terminal(index, actual_name, error=str(error))
+                continue
+            message = note or (f"reuse existing Alacritty for {actual_name}" if reused[0] else f"launched {actual_name}")
+            print(message)
+            record_terminal(index, actual_name, note=message, placed=bool(row.placement) and not args.no_place,
+                            reused=reused[0])
     failed_ids = {
         conversation_key(found)
         for session in sessions if session["name"] in failed_sessions

@@ -161,6 +161,16 @@ class ApplyTests(LifecycleMixin, unittest.TestCase):
         self.end_app.return_value = True
         self.assertEqual("ready", self.controller.apply({"study": "parked"})["state"])
 
+    def test_the_windows_of_one_app_share_its_end(self):
+        self.show(7, "slack")
+        self.show(8, "slack")
+        self.shell["windows"][1]["pid"] = self.shell["windows"][0]["pid"]
+        self.open_session(study="active")
+        self.stubborn = {7, 8}
+        self.end_app.side_effect = [True, False]  # The app has already ended for the second window.
+        self.assertEqual("ready", self.controller.apply({"study": "parked"})["state"])
+        self.end_app.assert_called_once()
+
     def test_a_workspace_that_cannot_be_saved_stays_open(self):
         self.show(7, "slack")
         self.open_session(main="active", study="active")

@@ -35,7 +35,6 @@ LIMIT_SECONDS = 3 * 60  # One restore or switch.
 LOCK_SECONDS = 2 * LIMIT_SECONDS + 60  # The running procedure, and one that was already waiting.
 SHELL_SECONDS = 60
 MONITOR_SECONDS, MONITOR_STABLE_SECONDS = 10, .5
-ANNOUNCE_SECONDS = LIMIT_SECONDS + 20
 EXIT_CODES = {"ready": 0, "degraded": 3, "failed": 1}
 
 
@@ -374,7 +373,7 @@ class Controller:
                    if slots.get(window["workspace"]) in parked and not window.get("sticky")}
         for window_id in closing:
             desk.claim(window_id)
-        ids, jobs, announced = frozenset(closing), {}, []
+        ids, jobs, rows = frozenset(closing), {}, []
         for window_id, window in list(closing.items()):
             workspace = parked[slots[window["workspace"]]]
             jobs[workspace, "close", window_id] = partial(
@@ -388,12 +387,10 @@ class Controller:
                 if app.stateless and app.id in services:
                     jobs[workspace, "start", app.id] = partial(runtime.start, workspace, app)
             for position, _, row in lifecycle_save.rows(snapshot):
-                key = f"{workspace.id}/{row.identifier}"
-                row = replace(row, placement={**(row.placement or {}), "workspace_name": workspace.name})
-                if row.app_ids:
-                    announced.append({"key": key, "app_ids": list(row.app_ids), "workspace": workspace.name})
+                rows.append(replace(row, identifier=f"{workspace.id}/{row.identifier}",
+                                    placement={**(row.placement or {}), "workspace_name": workspace.name}))
                 jobs[workspace, "open", position] = partial(
-                    self._open, row, key, desk, closing, workspace.cpu_weight(state))
+                    self._open, rows[-1], desk, closing, workspace.cpu_weight(state))
         left = Counter(workspace for workspace, _, _ in jobs)
         windows: dict[Workspace, dict[int, int]] = {workspace: {} for workspace in start}
 
@@ -408,7 +405,7 @@ class Controller:
             report.update(workspace.id, total=left[workspace])
             if not left[workspace]:
                 finish(workspace)
-        with desktop.announced(announced, seconds=ANNOUNCE_SECONDS) if announced else nullcontext():
+        with steps.announced(rows):
             for (workspace, kind, item), answer, error in steps.side_by_side(jobs, desk.check):
                 if isinstance(error, (Critical, Stopped)):
                     raise error
@@ -424,7 +421,7 @@ class Controller:
                 if not left[workspace]:
                     finish(workspace)
 
-    def _open(self, row: steps.Row, key: str, desk: steps.Desktop, closing: dict[int, dict],
+    def _open(self, row: steps.Row, desk: steps.Desktop, closing: dict[int, dict],
               weight: int) -> tuple[int, str | None]:
         LAUNCH_CPU_WEIGHT.set(weight)
 
@@ -434,7 +431,7 @@ class Controller:
                                for window in list(closing.values())) else True
 
         desk.wait(free, LIMIT_SECONDS)
-        return steps.restore(row, desk, key=key)
+        return steps.restore(row, desk)
 
     def _close(self, workspace: Workspace, window: dict, desk: steps.Desktop, closing: dict[int, dict],
                ids: frozenset[int], epoch: str) -> None:
@@ -455,7 +452,9 @@ class Controller:
             except CommandError as error:
                 raise Critical(f"the window mover does not respond: {error}") from error
             if ((refused or not desk.wait(gone, steps.CLOSE_SECONDS))
-                    and not lifecycle_force.end_app(window, desk.shell()["windows"], ids)):
+                    # The windows of one app share its end.
+                    and not desk.once(("end", window["pid"]), lambda: lifecycle_force.end_app(
+                        window, desk.shell()["windows"], ids))):
                 raise NotDone(f"{label} stays open" + (f": {refused}" if refused else ""))
         finally:
             closing.pop(window["id"], None)

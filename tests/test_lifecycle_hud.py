@@ -84,6 +84,13 @@ class ReportTests(unittest.TestCase):
                          (self.states(), value["overall_state"], value["operation_state"]))
         self.assertEqual("GNOME Shell does not respond", value["stages"][1]["message"])
 
+    def test_the_same_sentence_appears_once(self):
+        report = lifecycle_hud.LoginReport()
+        report.add("lab", "Lab")
+        for _ in range(3):
+            report.update("lab", note="Viber did not open")
+        self.assertEqual(["Viber did not open"], report.rows[0]["notes"])
+
     def test_notes_are_short_and_few(self):
         report = self.login()
         for number in range(30):

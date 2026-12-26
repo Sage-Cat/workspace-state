@@ -1128,7 +1128,7 @@ def _commit_enabled(cli, entry: dict, shell: dict, snapshot: dict) -> None:
                       include_detached=True)
     restored = copy.deepcopy(snapshot)
     for item in _records(restored):
-        for key in ("_native_id", "_browser_window_id", "_unsupported_editors", "_supports_workspace_switch",
+        for key in ("_native_id", "_unsupported_editors", "_supports_workspace_switch",
                     "_switch_blockers", "_text_editor_uris", "_vscode_instance", "_nemo_native_id", "_nemo_pid"):
             item.pop(key, None)
     owned = {item["name"] for item in restored["sessions"]}

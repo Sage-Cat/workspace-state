@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import io
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from unittest.mock import patch
 
 from workspace_state import desktop, steps
@@ -30,6 +30,7 @@ class FakeDesktopMixin:
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(desktop, "capture_shell", side_effect=lambda **_: self.shell))
         self.enterContext(patch.object(desktop, "place", side_effect=self._move))
+        self.enterContext(patch.object(desktop, "announced", return_value=nullcontext()))
         self.enterContext(patch.object(steps, "POLL_SECONDS", .001))
         self.enterContext(patch.object(steps, "WINDOW_SECONDS", .05))
         self.enterContext(patch.object(steps, "COMPANION_SECONDS", .05))

@@ -52,8 +52,11 @@ class Report:
             row["current"] += done
             if total is not None:
                 row["total"] = total
-            if note and len(row["notes"]) < MAX_NOTES:
-                row["notes"].append(note if len(note) <= MAX_NOTE else note[:MAX_NOTE - 1] + "…")
+            if note:
+                line = note if len(note) <= MAX_NOTE else note[:MAX_NOTE - 1] + "…"
+                # Three windows of a missing app need one line, not three.
+                if line not in row["notes"] and len(row["notes"]) < MAX_NOTES:
+                    row["notes"].append(line)
             row.update({key: value for key, value in (("state", state), ("message", message)) if value is not None})
             self._publish(f"{row['label']}: {note or row['message']}" if note or state else None)
 

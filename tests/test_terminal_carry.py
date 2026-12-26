@@ -5,6 +5,7 @@ Synthetic data only.
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 import shutil
 import tempfile
@@ -51,6 +52,7 @@ class UnfinishedTerminalTests(unittest.TestCase):
         self.enterContext(patch.object(cli, "_seen_directory", return_value=self.directory))
         self.enterContext(patch.object(cli, "_checkpoint_login", return_value={"x": "y"}))
         self.move = self.enterContext(patch.object(desktop, "place", return_value={"status": "applied"}))
+        self.enterContext(patch.object(desktop, "announced", side_effect=lambda *_, **__: nullcontext()))
 
     def restore(self, snapshot_, launch, *, clients=None):
         (item,) = [value for value in cli._restore_items(snapshot_) if value["launch_terminal"]]

@@ -317,7 +317,7 @@ def desktop_id(app: App) -> str:
     for identifier in app.desktop_ids:
         if _desktop_source(identifier) is not None:
             return identifier
-    raise CommandError(f"{app.label}: no installed desktop launcher found")
+    raise CommandError(f"no launcher of {app.label} is installed")
 
 
 def _snap_name(identifier: str) -> str | None:

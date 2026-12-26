@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import threading
 import unittest
 from unittest.mock import patch
@@ -125,8 +126,13 @@ class RowTests(unittest.TestCase):
 
     def test_one_problem_does_not_stop_the_other_windows(self):
         with patch.object(desktop, "place", return_value={"status": "applied"}) as place, \
+                patch.object(desktop, "announced", return_value=nullcontext()) as announced, \
                 self.assertRaisesRegex(ProviderRestoreError, "^Viber did not open$") as raised:
             steps.restore_rows("notes", self.rows(3, None, 5))
+        # Without this the window mover shows a new window on the workspace in front of the user.
+        self.assertEqual([[{"key": f"row-{index}", "app_ids": ["notes"], "workspace": "Study"} for index in range(3)]],
+                         [call.args[0] for call in announced.call_args_list])
+        self.assertEqual({"row-0", "row-2"}, {call.kwargs["key"] for call in place.call_args_list})
         self.assertEqual([3, 5], sorted(call.args[0] for call in place.call_args_list))
         self.assertEqual(2, sum(result.success for result in raised.exception.results))
 

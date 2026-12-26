@@ -6,7 +6,7 @@ one sentence for the user, and the procedure goes on. Only Critical stops it.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Iterator
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
 import queue
@@ -26,6 +26,7 @@ WINDOW_SECONDS = 60  # The app has shown the window that is to be moved.
 CLOSE_SECONDS = 10
 READ_SECONDS = 8  # The list of one app's windows, for a save.
 POLL_SECONDS = .2
+ANNOUNCE_SECONDS = 200  # Above the limit of a procedure; the announcement of one that died ends by itself.
 
 
 class NotDone(CommandError):
@@ -194,7 +195,14 @@ class Row:
     open: Callable[[Desktop], int]
 
 
-def restore(row: Row, desk: Desktop, *, key: str | None = None, place: bool = True) -> tuple[int, str | None]:
+def announced(rows: Iterable[Row], *, seconds: int = ANNOUNCE_SECONDS) -> AbstractContextManager:
+    """Let the window mover give each of these windows its workspace before GNOME shows it."""
+    windows = [{"key": row.identifier, "app_ids": list(row.app_ids), "workspace": row.placement["workspace_name"]}
+               for row in rows if row.app_ids and (row.placement or {}).get("workspace_name")]
+    return desktop.announced(windows, seconds=seconds) if windows else nullcontext()
+
+
+def restore(row: Row, desk: Desktop, *, place: bool = True) -> tuple[int, str | None]:
     """Open one saved window and move it once; return its number and a sentence, if there is one."""
     desk.check()
     try:
@@ -203,7 +211,8 @@ def restore(row: Row, desk: Desktop, *, key: str | None = None, place: bool = Tr
         raise
     except (CommandError, OSError, ValueError) as error:
         raise NotDone(f"{row.label} did not open: {error}") from error
-    return window_id, move(window_id, row.placement, row.label, key=key) if place and row.placement else None
+    return window_id, (
+        move(window_id, row.placement, row.label, key=row.identifier) if place and row.placement else None)
 
 
 def restore_rows(provider: str, rows: Iterable[Row], *, dry_run: bool = False, place: bool = True,
@@ -225,19 +234,20 @@ def restore_rows(provider: str, rows: Iterable[Row], *, dry_run: bool = False, p
         return ProviderCount(len(rows))
     desk = desk or Desktop()
     jobs = {str(index): lambda row=row: restore(row, desk, place=place) for index, row in enumerate(rows)}
-    for index, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
-        row = rows[int(index)]
-        if error is not None and not isinstance(error, NotDone):
-            raise error
-        note = result[1] if result else str(error)
-        if note:
-            problems.append(note)
-        done += error is None
-        state = EvidenceState.VERIFIED if error is None else EvidenceState.FAILED
-        results.append(ProviderItemResult(
-            provider, row.identifier, PhaseEvidence(state, note or ""), PhaseEvidence(EvidenceState.SKIPPED),
-            PhaseEvidence(state if place else EvidenceState.SKIPPED, note or "")))
-        report("running", note or f"{row.label}: open")
+    with announced(rows) if place else nullcontext():
+        for index, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
+            row = rows[int(index)]
+            if error is not None and not isinstance(error, NotDone):
+                raise error
+            note = result[1] if result else str(error)
+            if note:
+                problems.append(note)
+            done += error is None
+            state = EvidenceState.VERIFIED if error is None else EvidenceState.FAILED
+            results.append(ProviderItemResult(
+                provider, row.identifier, PhaseEvidence(state, note or ""), PhaseEvidence(EvidenceState.SKIPPED),
+                PhaseEvidence(state if place else EvidenceState.SKIPPED, note or "")))
+            report("running", note or f"{row.label}: open")
     if done < len(rows):
         report("failed", "; ".join(problems))
         raise ProviderRestoreError("; ".join(problems), results)
