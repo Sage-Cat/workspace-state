@@ -28,6 +28,17 @@ def _require_private(root: Path) -> None:
         raise RuntimeError('workspace-switch fixture requires the live private GNOME session')
 
 
+def _write_config(path: Path, text: str) -> None:
+    """Write a configuration only its owner can change, whatever the umask.
+
+    wsctl refuses a lifecycle configuration that others can write.
+    """
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(descriptor, 'w') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(text)
+
+
 def _launch_calculator(run_command, root: Path, *, env=None):
     # gtk-launch may leave its output descriptors open in the application.
     # Use a file so waiting for the launcher does not wait for window closure.
@@ -355,10 +366,10 @@ one="active"
 two="parked"
 three="background"
 '''
-    lifecycle_config.write_text(policy)
+    _write_config(lifecycle_config, policy)
     initialized = json.loads(wsctl('lifecycle', 'checkpoint', '--initialize', '--workspace', 'two'))
     assert initialized['two']['state'] == 'verified', initialized
-    lifecycle_config.write_text(policy.replace('enabled=false', 'enabled=true'))
+    _write_config(lifecycle_config, policy.replace('enabled=false', 'enabled=true'))
     names = [item['name'] for item in winctl('state')['workspaces']]
     original = live_projection(calculator())
     counts = (root / 'launches').read_text().splitlines()
@@ -426,7 +437,7 @@ three="background"
     # Compact mode keeps the logical ID and recipe, but removes its native
     # GNOME workspace. The terminal on the following slot must retain its
     # window and pane identities while only its physical index changes.
-    lifecycle_config.write_text(policy.replace('enabled=false', 'enabled=true\ncompact_workspaces=true'))
+    _write_config(lifecycle_config, policy.replace('enabled=false', 'enabled=true\ncompact_workspaces=true'))
     counts = (root / 'launches').read_text().splitlines()
     parked = json.loads(wsctl('lifecycle', 'set', 'two', 'parked'))
     assert parked['observed'] == 'parked' and calculator() is None, parked
@@ -462,7 +473,7 @@ three="background"
 
     # A window closed in a common active workspace is saved as closed, so a
     # profile switch never resurrects it; the prior recipe stays in history.
-    lifecycle_config.write_text(lifecycle_config.read_text() + '''[profiles.retain]
+    _write_config(lifecycle_config, lifecycle_config.read_text() + '''[profiles.retain]
 one="active"
 two="active"
 three="background"
@@ -585,7 +596,7 @@ with (root / 'external-stops').open('a') as log:
     hook = json.dumps(['/usr/bin/python3', str(helper), str(external_process.pid), str(output / 'external-helper.log')])
     configuration = configuration.replace('[workspaces.two]\n',
         '[workspaces.two]\nexternal_app_ids = ' + json.dumps([alias]) + '\nexternal_stop_argv = {' + json.dumps(alias) + ' = ' + hook + '}\n')
-    lifecycle_config.write_text(configuration)
+    _write_config(lifecycle_config, configuration)
     captured = json.loads(wsctl('lifecycle', 'checkpoint', '--workspace', 'two'))
     assert captured['two']['state'] == 'verified', captured
     assert external_window() and not (root / 'external-stops').exists()
