@@ -11,7 +11,6 @@ import ast
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import hashlib
 import signal
@@ -88,6 +87,14 @@ def inside(root: Path, output: Path, workspace_lifecycle: bool = False) -> int:
 
     def released(state):
         return state['modalCount'] == baseline and not state['reactive']
+
+    def screenshot(name):
+        path = output / f'{name}.png'
+        path.with_name(f'{name}.png.done').unlink(missing_ok=True)
+        time.sleep(.4)  # Let the frame that the state describes reach the screen.
+        control('screenshot', path=str(path))
+        until(lambda _state: path.with_name(f'{name}.png.done').exists())
+        path.with_name(f'{name}.png.done').unlink()
 
     try:
         manager = subprocess.Popen([sys.executable, '-c', SESSION_MANAGER], stdout=subprocess.PIPE, text=True)
@@ -220,7 +227,9 @@ def inside(root: Path, output: Path, workspace_lifecycle: bool = False) -> int:
             record('backend-cancelled-startup-is-stopped', stopped)
 
             if workspace_lifecycle:
-                run_workspace_lifecycle(root, control, until, record)
+                run_workspace_lifecycle(root, control, until, record, screenshot)
+            else:
+                run_result_colours(control, until, record, screenshot)
 
             (output / 'final-hud.json').write_text(json.dumps(control(), indent=2))
     except Exception as error:
@@ -247,49 +256,71 @@ def inside(root: Path, output: Path, workspace_lifecycle: bool = False) -> int:
 
 
 
+def run_result_colours(control, until, record, screenshot) -> None:
+    def row(identifier, label, state, message='', notes=()):
+        return {'id': identifier, 'label': label, 'state': state, 'message': message,
+                'current': None, 'total': None, 'notes': list(notes)}
+
+    notes = [f'Window {number} of the notes application did not open because it did not show a window in time'
+             for number in range(1, 21)]
+    for name, operation, state, stages, title in (
+            ('hud-green', '1' * 32, 'ready',
+             [row('alpha', 'Alpha', 'ready', '4 of 4 windows'), row('bravo', 'Bravo', 'ready', '2 of 2 windows')],
+             'Ready'),
+            ('hud-yellow', '2' * 32, 'degraded',
+             [row('last-save', 'Last save', 'degraded', notes=['The browser did not answer']),
+              row('alpha', 'Alpha', 'degraded', '4 of 24 windows', notes), row('bravo', 'Bravo', 'ready')],
+             'Ready, but some steps did not happen'),
+            ('hud-red', '3' * 32, 'failed',
+             [row('last-save', 'Last save', 'failed', 'The disk is full'), row('alpha', 'Alpha', 'ready')],
+             'Startup did not finish')):
+        control('publish', mode='startup', operation=operation, state=state, stages=stages,
+                operationState='failed' if state == 'failed' else 'completed')
+        shown = until(lambda current: current['operation'] == operation and current['visible']
+                      and current['titleText'] == title)
+        expected = [note for stage in stages for note in stage['notes']]
+        assert [note['text'] for note in shown['hudNotes']] == expected, shown
+        assert all(note['mapped'] and note['height'] > 0 for note in shown['hudNotes']), shown
+        assert shown['actionLabels'] == (['Show full error log', 'Close'] if state == 'failed' else ['OK']), shown
+        screenshot(name)
+        record(f'native-{name}-rows', shown)
+
+
 def setup_workspace_fixture(root: Path) -> None:
     binary = root / 'home/.local/bin/wsctl'
     binary.parent.mkdir(parents=True, mode=0o700)
     shutil.copyfile(Path(__file__).with_name('hud_workspace_fixture.py'), binary)
     binary.chmod(0o700)
 
-    def row(identifier, name, desired, **overrides):
-        return {'id': identifier, 'name': name, 'desired': desired, 'observed': desired,
-                'phase': 'idle', 'detail': '', 'windows': 0, 'runtime': [],
-                'checkpoint': True, **overrides}
+    def row(identifier, name, desired):
+        return {'id': identifier, 'name': name, 'desired': desired, 'open': desired != 'parked',
+                'windows': 1, 'runtime': [], 'checkpoint': True}
 
-    state = {'version': 1, 'enabled': True, 'busy': False, 'compact_workspaces': True,
-             'profile_progress': 1,
+    state = {'version': 2, 'enabled': True, 'busy': False, 'compact_workspaces': True,
              'profiles': ['professional', 'gaming'],
              'profile_workspaces': {'professional': ['alpha'], 'gaming': ['bravo', 'charlie']},
-             'current_profile': None,
-             'workspaces': [row('alpha', 'Alpha', 'active', windows=1,
-                               runtime=[{'id': 'worker', 'state': 'running', 'measured': {'populated': True}}]),
-                            row('bravo', 'Bravo', 'background'),
-                            row('charlie', 'Charlie', 'parked', observed='partial', phase='parking',
-                                detail='Synthetic pending window')]}
+             'current_profile': None, 'last_save': None,
+             'workspaces': [row('alpha', 'Alpha', 'active'), row('bravo', 'Bravo', 'background'),
+                            row('charlie', 'Charlie', 'parked')]}
     (root / 'runtime/lifecycle-state.json').write_text(json.dumps(state))
     (root / 'data/workspace-state/lifecycle').mkdir(parents=True, mode=0o700)
 
 
-def run_workspace_lifecycle(root, control, until, record) -> None:
+def run_workspace_lifecycle(root, control, until, record, screenshot) -> None:
     runtime = root / 'runtime'
     ledger = runtime / 'lifecycle-requests.jsonl'
+    mode = runtime / 'lifecycle-mode'
 
     def commands():
         return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
 
-    def profile_requests(identifier):
-        return [argv for argv in commands() if argv[:3] == ['lifecycle', 'profile', identifier]]
-
-    def elapsed_seconds(state):
-        match = re.search(r'≈(?:(\d+)m )?(\d+)s elapsed', state['workspaceManage']['progress'])
-        return int(match.group(1) or 0) * 60 + int(match.group(2)) if match else -1
+    def applied():
+        return [argv[2:] for argv in commands() if argv[:2] == ['lifecycle', 'apply']]
 
     def reported(state, *, open_=True):
         manage = state['workspaceManage']
-        return (manage.get('open') is open_ and manage.get('mode') == 'lifecycle'
-                and not manage.get('loading') and not manage.get('job') and len(manage.get('rows', [])) == 3)
+        return (manage.get('open') is open_ and not manage.get('loading') and not manage.get('job')
+                and len(manage.get('rows', [])) == 3)
 
     def selected(state, identifier, target):
         return any(choice['target'] == target and choice['selected']
@@ -303,268 +334,150 @@ def run_workspace_lifecycle(root, control, until, record) -> None:
         return (slider(state, identifier)['value'] == value and selected(state, identifier, target)
                 and not slider(state, identifier)['dragging'])
 
+    def apply_enabled(state):
+        return state['workspaceManage']['apply']['reactive']
+
+    def lines(state, style):
+        return [line['text'] for line in state['workspaceManage']['lines']
+                if line['style'] == f'workspace-manage-{style}']
+
+    def visible_members(state):
+        return [label['label'] for label in state['workspaceManage']['profileMembers'] if label['mapped']]
+
+    def close():
+        control('workspace-click', control='close')
+        until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+
+    def open_manage():
+        control('workspace-manage')
+        return until(lambda state: reported(state) and state['workspaceManage']['mapped'])
+
+    def run_apply(choices, progress_shot=None):
+        control('workspace-click', control='apply')
+        waiting = until(lambda state: state['workspaceManage']['job'] and applied()[-1:] == [choices])
+        assert waiting['workspaceManage']['progress'] == 'A running procedure has to end first…', waiting
+        assert not waiting['workspaceManage']['lines'], waiting
+        (runtime / 'apply-progress').touch()
+        running = until(lambda state: state['workspaceManage']['progress'] == 'Switching workspaces'
+                        and lines(state, 'progress-line'))
+        assert not lines(running, 'note') and not lines(running, 'critical'), running
+        assert running['workspaceManage']['progressTrackMapped'], running
+        assert running['workspacePanelLabel'] == 'Updating profile…', running
+        start = time.monotonic()
+        assert control()['workspaceManage']['job'] and time.monotonic() - start < 2
+        if progress_shot:
+            screenshot(progress_shot)
+        (runtime / 'apply-release').touch()
+
     control('dismiss')
     until(lambda state: not state['visible'] and state['modalCount'] == 0)
-    initial = until(lambda state: state['workspacePanelLabel'] == 'Profile unconfirmed')
+    initial = until(lambda state: state['workspacePanelLabel'] == 'Professional + Bravo')
     names = initial['workspaceNames']
-    slots = initial['workspaceSlots']
-    assert slots == 3 and names == ['Alpha', 'Bravo', 'Charlie'], initial
+    assert initial['workspaceSlots'] == 3 and names == ['Alpha', 'Bravo', 'Charlie'], initial
     control('workspace-overview')
     until(lambda state: state['overviewVisible'])
-    control('workspace-manage')
-    ready = until(lambda state: reported(state) and state['workspaceManage']['mapped']
-                  and all(choice['mapped'] and choice['allocated']
-                          for row in state['workspaceManage']['rows'] for choice in row['choices']))
+    ready = open_manage()
+    ready = until(lambda state: not state['overviewVisible'] and reported(state)
+                  and all(choice['mapped'] for row in state['workspaceManage']['rows'] for choice in row['choices']))
     view = ready['workspaceManage']
     assert [row['id'] for row in view['rows']] == ['alpha', 'bravo', 'charlie'], view
     assert all([choice['label'] for choice in row['choices']] == ['Active', 'Background', 'Parked']
                for row in view['rows']), view
-    assert all([label['label'] for label in row['labels']] == [row['name']]
-               for row in view['rows']), view
-    # The panel queries once at startup, after re-enable, and on opening Manage.
-    # Record the bounded list-only baseline before testing local interactions.
-    baseline_commands = commands()
-    list_command = ['lifecycle', 'list', '--json']
-    assert 1 <= len(baseline_commands) <= 4 and all(argv == list_command for argv in baseline_commands), baseline_commands
-    assert not view['apply']['reactive'], view
-    assert ready['workspacePanelLabel'] == 'Profile unconfirmed', ready
-    overview_closed = until(lambda state: not state['overviewVisible'])
-    record('native-manage-dismisses-overview-before-desktop-effects', overview_closed)
-    record('native-lifecycle-manage-renders-names-and-three-states', ready)
-
-    assert all(row['slider']['mapped'] and row['slider']['allocated'] and row['slider']['reactive']
-               for row in view['rows']), view
     assert [row['slider']['value'] for row in view['rows']] == [0, .5, 1], view
+    assert not apply_enabled(ready) and not view['lines'], view
+    screenshot('dialog-green')
+    record('native-manage-dismisses-overview-and-renders-three-states', ready)
+    listed = commands()
+
     control('workspace-slider-pointer', id='alpha', phase='click', fraction=.48)
-    until(lambda state: at_stop(state, 'alpha', .5, 'background') and state['workspaceManage']['apply']['reactive'])
-    control('workspace-slider-pointer', id='alpha', phase='click', fraction=.08)
-    until(lambda state: at_stop(state, 'alpha', 0, 'active') and not state['workspaceManage']['apply']['reactive'])
-    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
+    until(lambda state: at_stop(state, 'alpha', .5, 'background') and apply_enabled(state))
+    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.48)
     until(lambda state: slider(state, 'alpha')['dragging'])
-    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.48)
-    middle = until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == .5)
-    assert selected(middle, 'alpha', 'active') and not middle['workspaceManage']['apply']['reactive'], middle
     control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
     dragging = until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == 1)
-    assert selected(dragging, 'alpha', 'active') and not dragging['workspaceManage']['apply']['reactive'], dragging
+    assert selected(dragging, 'alpha', 'background'), dragging
     control('workspace-slider-pointer', id='alpha', phase='end', fraction=.92)
-    dragged = until(lambda state: at_stop(state, 'alpha', 1, 'parked') and state['workspaceManage']['apply']['reactive'])
-    assert commands() == baseline_commands, dragged
-    record('native-workspace-slider-pointer-snaps-and-stages-without-applying', dragged, drag_preview=dragging)
-
+    until(lambda state: at_stop(state, 'alpha', 1, 'parked'))
     for key, value, target in [('Home', 0, 'active'), ('Right', .5, 'background'), ('End', 1, 'parked'),
-                               ('Left', .5, 'background'), ('Up', 1, 'parked'), ('Down', .5, 'background'),
-                               ('Home', 0, 'active')]:
+                               ('Left', .5, 'background'), ('Up', 1, 'parked'), ('Down', .5, 'background')]:
         control('workspace-slider-key', id='alpha', key=key)
         keyboard = until(lambda state: at_stop(state, 'alpha', value, target) and slider(state, 'alpha')['focused'])
-        assert keyboard['workspaceManage']['apply']['reactive'] == (target != 'active'), keyboard
-        assert target.capitalize() in slider(keyboard, 'alpha')['accessibleName'], keyboard
-    control('workspace-slider-key', id='charlie', key='Space')
-    retry = until(lambda state: state['workspaceManage']['apply']['reactive']
-                  and 'retry queued' in slider(state, 'charlie')['accessibleName'])
-    control('workspace-slider-key', id='charlie', key='Return')
-    keyboard = until(lambda state: not state['workspaceManage']['apply']['reactive']
-                     and 'retry queued' not in slider(state, 'charlie')['accessibleName'])
-    assert commands() == baseline_commands, keyboard
-    record('native-workspace-slider-keyboard-and-explicit-retry-stay-local', keyboard, pending_retry=retry)
+    control('workspace-slider-key', id='alpha', key='Return')
+    time.sleep(.3)
+    assert control()['workspaceManage']['open'] and commands() == listed, keyboard
+    control('workspace-slider-accessible', id='alpha', value=.92)
+    until(lambda state: at_stop(state, 'alpha', 1, 'parked'))
+    record('native-slider-pointer-keyboard-and-accessible-values-stay-local', keyboard)
 
-    control('workspace-slider-accessible', id='alpha', value=.72)
-    accessible = until(lambda state: at_stop(state, 'alpha', .5, 'background')
-                       and state['workspaceManage']['apply']['reactive'])
-    control('workspace-slider-accessible', id='alpha', value=.08)
-    until(lambda state: at_stop(state, 'alpha', 0, 'active') and not state['workspaceManage']['apply']['reactive'])
-    assert commands() == baseline_commands, accessible
-    record('native-workspace-slider-accessible-value-snaps-without-applying', accessible)
+    close()
+    reopened = open_manage()
+    assert at_stop(reopened, 'alpha', 0, 'active') and not apply_enabled(reopened), reopened
+    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
+    until(lambda state: slider(state, 'alpha')['dragging'])
+    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
+    until(lambda state: slider(state, 'alpha')['value'] == 1)
+    expected = {'dragging': False, 'grab': False, 'value': 0, 'touched': [], 'desired': 'active'}
+    assert control('workspace-slider-close-during-drag') == expected
+    assert control('workspace-slider-release-after-close') == expected
+    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
+    record('native-slider-close-cancels-drag-and-releases-grab', control())
 
-    control('workspace-click', control='choice', id='alpha', target='background')
-    chosen = until(lambda state: selected(state, 'alpha', 'background') and state['workspaceManage']['apply']['reactive'])
-    assert commands() == baseline_commands, chosen
-    def visible_members(state):
-        return [label['label'] for label in state['workspaceManage']['profileMembers'] if label['mapped']]
-
-    control('workspace-click', control='profile', id='professional')
-    professional = until(lambda state: visible_members(state) == ['Alpha'])
-    assert all(not label['mapped'] for row in professional['workspaceManage']['rows'] for label in row['labels']), professional
+    open_manage()
     control('workspace-click', control='profile', id='gaming')
-    profile = until(lambda state: (state['workspaceManage']['apply']['reactive']
-                    and any(item['id'] == 'gaming' and item['selected'] for item in state['workspaceManage']['profileControls'])
-                    and all(not row['slider']['mapped'] for row in state['workspaceManage']['rows'])))
-    assert all(not choice['reactive'] for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
-    assert all(not row['slider']['visible'] and not row['slider']['reactive'] and not choice['mapped']
-               for row in profile['workspaceManage']['rows'] for choice in row['choices']), profile
-    assert all(not label['mapped'] for row in profile['workspaceManage']['rows'] for label in row['labels']), profile
-    assert visible_members(profile) == ['Bravo', 'Charlie'], profile
-    assert commands() == baseline_commands, profile
-    record('native-workspace-profile-shows-only-ordered-member-names', profile, other_profile=professional)
-    waiting_overview = control('workspace-apply-overview')
-    assert waiting_overview['overviewVisible'] and waiting_overview['workspaceManage']['job'], waiting_overview
-    assert 'Waiting for Overview to close' in waiting_overview['workspaceManage']['progress'], waiting_overview
-    assert waiting_overview['profileSpawnOverviewVisible'] is None, waiting_overview
-    busy = until(lambda state: state['workspaceManage']['job'] and profile_requests('gaming'))
-    assert busy['workspaceManage']['progressMapped'] and 'Applying desktop profile gaming' in busy['workspaceManage']['progress'], busy
-    assert busy['workspacePanelLabel'] == 'Updating profile…', busy
-    assert not busy['workspaceManage']['apply']['reactive'], busy
-    assert visible_members(busy) == ['Bravo', 'Charlie'] and not busy['overviewVisible'], busy
-    assert busy['profileSpawnOverviewVisible'] is False, busy
-    record('native-overview-animation-finishes-before-profile-subprocess', busy, waiting=waiting_overview)
-    profile_command, = profile_requests('gaming')
-    assert len(profile_command) == 5 and profile_command[3] == '--request-id', profile_command
-    assert re.fullmatch(r'[a-f0-9]{32}', profile_command[4]), profile_command
-    receipt = root / 'data/workspace-state/lifecycle/profile.json'
-    saving = until(lambda state: 'Alpha: Saving application state' in state['workspaceManage']['progress']
-                   and state['workspaceManage']['progressTrackMapped'])
-    assert '0/3 processed' in saving['workspaceManage']['progress'], saving
-    assert saving['workspaceManage']['progressFillScale'] == 0, saving
-    assert json.loads(receipt.read_text())['progress']['request_id'] == profile_command[4]
-    record('native-profile-correlates-checkpoint-progress-with-submitted-request', saving)
-    (runtime / 'profile-next').touch()
-    restoring = until(lambda state: 'Charlie: Restoring applications (1/3)' in state['workspaceManage']['progress']
-                      and state['workspaceManage']['progressTrackMapped'])
-    assert '1/3 processed · 1 verified · 0 blocked · 0 failed' in restoring['workspaceManage']['progress'], restoring
-    assert abs(restoring['workspaceManage']['progressFillScale'] - 1/3) < .001, restoring
-    before = receipt.read_bytes()
-    base_elapsed = elapsed_seconds(restoring)
-    assert base_elapsed >= 0, restoring
-    aged = until(lambda state: elapsed_seconds(state) > base_elapsed
-                 and 'Charlie: Restoring applications (1/3)' in state['workspaceManage']['progress'])
-    assert receipt.read_bytes() == before and aged['workspaceManage']['job'], aged
-    assert aged['workspaceManage']['progressFillScale'] == restoring['workspaceManage']['progressFillScale'], aged
-    assert commands() == [*baseline_commands, profile_command], commands()
-    record('native-profile-progress-updates-phase-subcount-and-elapsed-during-gated-command', aged, first_phase=restoring)
-    assert not (runtime / 'profile-release').exists()
-    start = time.monotonic()
-    during = control()
-    elapsed = time.monotonic() - start
-    assert during['workspaceManage']['job'] and elapsed < 2, during
-    record('native-shell-responds-during-gated-profile-subprocess', during, query_seconds=elapsed)
-    (runtime / 'profile-release').touch()
-    verifying = until(lambda state: state['workspaceManage']['open'] and state['workspaceManage']['loading']
-                      and not state['workspaceManage']['job']
-                      and commands().count(list_command) > len(baseline_commands))
-    assert not (runtime / 'verification-release').exists() and not verifying['workspaceManage']['apply']['reactive'], verifying
-    assert visible_members(verifying) == ['Bravo', 'Charlie'], verifying
-    assert 'Checking the final desktop profile' in verifying['workspaceManage']['progress'], verifying
-    assert verifying['workspaceManage']['progressTrackMapped'] and verifying['workspaceManage']['progressFillScale'] == 1, verifying
-    assert 'progress' not in json.loads(receipt.read_text())
-    (runtime / 'verification-release').touch()
-    complete = until(lambda state: reported(state, open_=False) and state['workspaceSlots'] == slots
-                     and commands().count(list_command) > len(baseline_commands))
-    assert profile_requests('gaming') == [profile_command], commands()
-    assert complete['workspacePanelLabel'] == 'Gaming', complete
-    record('native-profile-completes-after-observed-state-verification', complete, awaited_list=verifying)
-
-    control('workspace-manage')
-    def current_profile(state, identifier):
-        return any(item['id'] == identifier and item['current'] and item['selected']
-                   for item in state['workspaceManage']['profileControls'])
-
-    reopened = until(lambda state: reported(state) and state['workspacePanelLabel'] == 'Gaming' and current_profile(state, 'gaming')
-                     and visible_members(state) == ['Bravo', 'Charlie'])
-    assert not reopened['workspaceManage']['apply']['reactive'], reopened
-    assert all(not row['slider']['mapped'] for row in reopened['workspaceManage']['rows']), reopened
-    record('native-reopened-manage-selects-verified-current-profile', reopened)
-    ledger_before_preview = commands()
-    control('workspace-click', control='profile', id='professional')
-    preview = until(lambda state: visible_members(state) == ['Alpha']
-                    and state['workspaceManage']['apply']['reactive'])
-    assert any(item['id'] == 'gaming' and item['current'] and not item['selected']
-               for item in preview['workspaceManage']['profileControls']), preview
-    assert any(item['id'] == 'professional' and not item['current'] and item['selected']
-               for item in preview['workspaceManage']['profileControls']), preview
-    assert commands() == ledger_before_preview, commands()
-    control('workspace-click', control='close')
-    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
-    control('workspace-manage')
-    cancelled_preview = until(lambda state: reported(state) and current_profile(state, 'gaming')
-                              and visible_members(state) == ['Bravo', 'Charlie'])
-    assert not cancelled_preview['workspaceManage']['apply']['reactive'], cancelled_preview
-    assert commands() == [*ledger_before_preview, ['lifecycle', 'list', '--json']], commands()
-    record('native-profile-preview-cancel-keeps-current-selection', cancelled_preview, draft=preview)
+    profile = until(lambda state: visible_members(state) == ['Bravo', 'Charlie'] and apply_enabled(state))
+    assert all(not row['slider']['mapped'] for row in profile['workspaceManage']['rows']), profile
     control('workspace-click', control='profile', id=None)
-    custom = until(lambda state: reported(state) and selected(state, 'alpha', 'parked')
-                   and all(row['slider']['mapped'] for row in state['workspaceManage']['rows']))
-    assert not custom['workspaceManage']['apply']['reactive'], custom
-    assert [label['label'] for label in custom['workspaceManage']['rows'][0]['labels']] == ['Alpha'], custom
-    assert any(item['id'] == 'gaming' and item['current'] and not item['selected']
-               for item in custom['workspaceManage']['profileControls']), custom
-    record('native-custom-choice-shows-sliders-with-current-profile-still-indicated', custom)
-    control('workspace-click', control='choice', id='alpha', target='active')
-    until(lambda state: selected(state, 'alpha', 'active') and state['workspaceManage']['apply']['reactive'])
-    control('workspace-click', control='apply')
-    partial = until(lambda state: reported(state) and 'incomplete' in state['workspaceManage']['message'])
-    assert [label['label'] for label in partial['workspaceManage']['rows'][0]['labels']] == ['Alpha'], partial
-    assert commands().count(['lifecycle', 'set', 'alpha', 'active']) == 1, commands()
-    assert not any(argv[0] == 'workspace' for argv in commands()), commands()
-    record('native-partial-lifecycle-transition-retains-manage-without-legacy-fallback', partial)
+    until(lambda state: slider(state, 'alpha')['mapped'] and not apply_enabled(state))
+    record('native-profile-shows-members-and-custom-shows-sliders', profile)
 
-    control('workspace-click', control='profile', id='professional')
-    until(lambda state: visible_members(state) == ['Alpha'] and state['workspaceManage']['apply']['reactive'])
-    control('workspace-click', control='apply')
-    legacy_progress = until(lambda state: state['workspaceManage']['job'] and profile_requests('professional'))
-    assert profile_requests('professional') == [['lifecycle', 'profile', 'professional']], commands()
-    assert legacy_progress['workspaceManage']['progressMapped'] and not legacy_progress['workspaceManage']['progressTrackMapped'], legacy_progress
-    assert 'Applying desktop profile professional' in legacy_progress['workspaceManage']['progress'], legacy_progress
-    record('native-profile-without-progress-capability-uses-existing-cli-and-activity-label', legacy_progress)
-    (runtime / 'professional-release').touch()
-    failed_profile = until(lambda state: reported(state) and 'Synthetic profile failure' in state['workspaceManage']['message'])
-    assert visible_members(failed_profile) == ['Alpha'], failed_profile
-    assert not failed_profile['workspaceManage']['apply']['reactive'], failed_profile
-    assert any(item['id'] == 'professional' and item['selected'] for item in failed_profile['workspaceManage']['profileControls']), failed_profile
-    control('workspace-click', control='profile', id='professional')
-    until(lambda state: state['workspaceManage']['apply']['reactive'])
-    (runtime / 'lifecycle-mode').write_text('list-failure')
-    control('workspace-click', control='apply')
-    stale = until(lambda state: reported(state) and 'last known profile information' in state['workspaceManage']['message'])
-    assert visible_members(stale) == ['Alpha'] and not stale['workspaceManage']['apply']['reactive'], stale
-    assert all(not item['reactive'] for item in stale['workspaceManage']['profileControls']), stale
-    control('workspace-click', control='close')
-    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
-    (runtime / 'lifecycle-mode').unlink()
-    control('workspace-manage')
-    refreshed = until(lambda state: reported(state) and not visible_members(state)
-                      and any(item['id'] is None and item['selected'] for item in state['workspaceManage']['profileControls']))
-    assert not refreshed['workspaceManage']['apply']['reactive'], refreshed
-    assert not any(item['current'] for item in refreshed['workspaceManage']['profileControls']), refreshed
-    assert any(item['id'] == 'professional' and item['reactive'] and not item['selected']
-               for item in refreshed['workspaceManage']['profileControls']), refreshed
-    record('native-failed-profile-draft-abandoned-on-authoritative-reopen', refreshed, failed_refresh=stale)
-    custom = until(lambda state: selected(state, 'alpha', 'active') and not visible_members(state)
-                   and all(label['mapped'] for row in state['workspaceManage']['rows'] for label in row['labels']))
-    record('native-profile-failure-retains-members-and-custom-reveals-all-workspaces', custom, failure=failed_profile)
+    mode.write_text('degraded')
+    control('workspace-click', control='choice', id='alpha', target='parked')
+    control('workspace-click', control='choice', id='charlie', target='active')
+    until(apply_enabled)
+    run_apply(['alpha=parked', 'charlie=active'], 'dialog-running')
+    yellow = until(lambda state: reported(state) and len(lines(state, 'note')) == 20)
+    manage = yellow['workspaceManage']
+    assert not lines(yellow, 'critical') and manage['reportViewHeight'] < manage['reportContentHeight'], manage
+    assert lines(yellow, 'note')[0].startswith('Alpha: Window 1 '), manage
+    screenshot('dialog-yellow')
+    record('native-degraded-switch-ends-with-a-scrolling-yellow-list', yellow)
 
-    control('workspace-click', control='close')
-    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
-    (runtime / 'lifecycle-mode').write_text('list-failure')
+    mode.write_text('failed')
+    control('workspace-click', control='choice', id='bravo', target='parked')
+    until(apply_enabled)
+    run_apply(['bravo=parked'])
+    red = until(lambda state: reported(state) and lines(state, 'critical'))
+    assert lines(red, 'critical') == ['The switch did not finish: GNOME Shell does not respond'], red
+    assert not lines(red, 'note'), red
+    screenshot('dialog-red')
+    record('native-failed-switch-shows-one-red-sentence', red)
+
+    mode.write_text('ready')
+    control('workspace-click', control='profile', id='gaming')
+    until(apply_enabled)
+    run_apply(['--profile', 'gaming'])
+    complete = until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0
+                     and state['workspacePanelLabel'] == 'Gaming')
+    assert complete['workspacePanelIcon'] is None and complete['workspaceNames'] == names, complete
+    record('native-ready-profile-switch-closes-the-dialog', complete)
+
+    current = json.loads((runtime / 'lifecycle-state.json').read_text())
+    current['last_save'] = {'at': '2026-01-01T00:00:00+00:00', 'notes': ['The browser did not answer'],
+                            'error': None}
+    (runtime / 'lifecycle-state.json').write_text(json.dumps(current))
+    open_manage()
+    saved = until(lambda state: lines(state, 'note') == ['Last save: The browser did not answer'])
+    assert not apply_enabled(saved), saved
+    record('native-last-save-line-is-yellow-in-the-dialog', saved)
+    close()
+
+    mode.write_text('list-failure')
     control('workspace-manage')
     failed = until(lambda state: state['workspaceManage']['open'] and not state['workspaceManage']['loading']
                    and 'synthetic lifecycle report unavailable' in state['workspaceManage']['message'])
-    assert not failed['workspaceManage']['apply']['reactive'] and not failed['workspaceManage']['rows'], failed
-    assert not any(argv[0] == 'workspace' for argv in commands()), commands()
-    assert failed['workspaceSlots'] == slots and failed['workspaceNames'] == names, failed
-    record('native-failed-enabled-lifecycle-list-does-not-fallback', failed, commands=commands())
-    control('workspace-click', control='close')
-    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
-    (runtime / 'lifecycle-mode').unlink()
-    control('workspace-manage')
-    until(lambda state: reported(state) and slider(state, 'alpha')['mapped'])
-    ledger_before_drag = commands()
-    control('workspace-slider-pointer', id='alpha', phase='begin', fraction=.08)
-    until(lambda state: slider(state, 'alpha')['dragging'])
-    control('workspace-slider-pointer', id='alpha', phase='move', fraction=.92)
-    until(lambda state: slider(state, 'alpha')['dragging'] and slider(state, 'alpha')['value'] == 1)
-    cancelled = control('workspace-slider-close-during-drag')
-    expected_cancel = {'dragging': False, 'grab': False, 'value': 0, 'touched': [], 'desired': 'active'}
-    assert cancelled == expected_cancel, cancelled
-    released_drag = control('workspace-slider-release-after-close')
-    assert released_drag == expected_cancel, released_drag
-    until(lambda state: not state['workspaceManage']['open'] and state['modalCount'] == 0)
-    assert commands() == ledger_before_drag
-    control('workspace-manage')
-    reopened = until(lambda state: reported(state) and slider(state, 'alpha')['mapped']
-                     and at_stop(state, 'alpha', 0, 'active'))
-    assert not reopened['workspaceManage']['apply']['reactive']
-    assert commands() == [*ledger_before_drag, ['lifecycle', 'list', '--json']]
-    record('native-workspace-slider-close-cancels-drag-and-releases-grab', reopened)
+    assert not apply_enabled(failed) and not failed['workspaceManage']['rows'], failed
+    assert len(applied()) == 3 and all(argv[0] == 'lifecycle' for argv in commands()), commands()
+    record('native-failed-list-disables-apply', failed, commands=commands())
 
 
 def first_context(publication):

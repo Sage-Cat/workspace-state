@@ -1,19 +1,18 @@
 #!/usr/bin/python3
 """Synthetic wsctl used exclusively in the disposable native HUD integration.
 
-The driver gates profile completion so the Shell must remain responsive while
-an actual Gio.Subprocess runs. No desktop or process lifecycle effects occur.
+The driver gates `apply` so the Shell must remain responsive while an actual
+Gio.Subprocess runs. No desktop or process lifecycle effects occur.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
-import uuid
 
 
 def wait_gate(runtime: Path, name: str) -> bool:
@@ -27,7 +26,7 @@ def wait_gate(runtime: Path, name: str) -> bool:
 
 
 def publish(path: Path, value: dict) -> None:
-    """A private atomic replacement models the backend's actual receipt."""
+    """A private atomic replacement models the backend's status file."""
     fd, filename = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     with os.fdopen(fd, "w") as stream:
         json.dump(value, stream)
@@ -47,71 +46,71 @@ def main() -> int:
         stream.write(json.dumps(argv) + "\n")
     path = runtime / "lifecycle-state.json"
     state = json.loads(path.read_text())
-    mode = runtime / "lifecycle-mode"
-    failure = mode.read_text() if mode.exists() else ""
+    mode_file = runtime / "lifecycle-mode"
+    mode = mode_file.read_text() if mode_file.exists() else ""
     if argv == ["lifecycle", "list", "--json"]:
-        if failure == "list-failure":
+        if mode == "list-failure":
             print("wsctl: synthetic lifecycle report unavailable", file=sys.stderr)
-            return 2
-        if (runtime / "profile-completed").is_file() and not wait_gate(runtime, "verification-release"):
-            return 2
+            return 1
         print(json.dumps(state))
         return 0
-    if argv == ["workspace", "list", "--json"]:
-        # A lifecycle failure must not silently expose these legacy controls.
-        print(json.dumps({"workspaces": [{"name": "Wrong fallback", "state": "on"}], "busy": False}))
-        return 0
-    if argv[:3] == ["lifecycle", "profile", "gaming"] and len(argv) == 5:
-        if argv[3] != "--request-id" or not re.fullmatch(r"[a-f0-9]{32}", argv[4]):
-            print("Missing or invalid profile progress request ID", file=sys.stderr)
-            return 2
-        targets = {"alpha": "parked", "bravo": "background", "charlie": "active"}
-        plan = {"version": 1, "id": "gaming", "token": uuid.uuid4().hex, "targets": targets, "outcomes": {}}
-        receipt = root / "data/workspace-state/lifecycle/profile.json"
-        began = time.monotonic()
-        plan["progress"] = {"version": 1, "request_id": argv[4], "workspace": "alpha", "phase": "checkpoint",
-                            "completed": 0, "total": len(targets), "current": None, "count": None,
-                            "elapsed_seconds": 0}
-        publish(receipt, plan)
-        if not wait_gate(runtime, "profile-next"):
-            return 2
-        plan["outcomes"]["alpha"] = {"state": "verified", "desired": "parked"}
-        plan["progress"].update(workspace="charlie", phase="restoring-applications", completed=1,
-                                current=1, count=3, elapsed_seconds=int(time.monotonic() - began))
-        publish(receipt, plan)
-        if not wait_gate(runtime, "profile-release"):
-            return 2
-        for row in state["workspaces"]:
-            target = targets[row["id"]]
-            row.update(desired=target, observed=target, phase="idle", detail="", runtime=[], windows=0)
-        state["current_profile"] = "gaming"
-        publish(path, state)
-        plan.pop("progress")
-        plan["outcomes"] = {id_: {"state": "verified", "desired": target} for id_, target in targets.items()}
-        publish(receipt, plan)
-        (runtime / "profile-completed").touch()
-        print(json.dumps({id_: {"state": "verified", "desired": target} for id_, target in targets.items()}))
-        return 0
-    if argv == ["lifecycle", "profile", "professional"]:
-        if not wait_gate(runtime, "professional-release"):
-            return 2
-        print(json.dumps({id_: {"state": "failed", "desired": target, "detail": "Synthetic profile failure"}
-                          for id_, target in {"alpha": "active", "bravo": "parked", "charlie": "parked"}.items()}))
-        return 3
-    if argv == ["lifecycle", "set", "alpha", "active"]:
-        # Return a real partial status and a still-valid lifecycle list. The
-        # Shell must keep the lifecycle panel open and never call Off/On.
-        row = next(row for row in state["workspaces"] if row["id"] == "alpha")
-        row.update(desired="active", observed="partial", phase="opening", detail="Synthetic partial restoration")
-        state["current_profile"] = None
-        # Model a backend with no optional progress capability after the
-        # initial detailed-profile test, preserving the older CLI contract.
-        state.pop("profile_progress", None)
-        path.write_text(json.dumps(state))
-        print("Synthetic partial restoration", file=sys.stderr)
-        return 3
-    print("Unexpected command in the private HUD fixture", file=sys.stderr)
-    return 2
+    if argv[:2] != ["lifecycle", "apply"] or len(argv) < 3:
+        print("Unexpected command in the private HUD fixture", file=sys.stderr)
+        return 2
+    return apply(runtime, path, state, argv[2:], mode)
+
+
+def apply(runtime: Path, path: Path, state: dict, choices: list[str], mode: str) -> int:
+    rows = {row["id"]: row for row in state["workspaces"]}
+    profile = choices[1] if choices[0] == "--profile" else None
+    if profile:
+        members = state["profile_workspaces"][profile]
+        targets = {id_: "active" if id_ in members else "parked" for id_ in rows}
+    else:
+        targets = dict(choice.split("=", 1) for choice in choices)
+    for id_, target in targets.items():
+        rows[id_].update(desired=target, open=target != "parked")
+    state["current_profile"] = profile
+    publish(path, state)
+
+    status = runtime / "workspace-state/switch-status.json"
+    status.parent.mkdir(mode=0o700, exist_ok=True)
+
+    def document(overall: str, message: str, results: dict, started: datetime) -> dict:
+        return {"version": 1, "state": overall, "message": message, "profile": profile,
+                "started_at": started.isoformat(timespec="seconds"),
+                "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "rows": [{"id": id_, "label": rows[id_]["name"], "current": None, "total": None,
+                          "message": "", "notes": [], **results.get(id_, {"state": "skipped"})} for id_ in rows]}
+
+    started = datetime.now(timezone.utc)
+    # What an earlier switch left behind must not show as this run.
+    publish(status, document("degraded", "An earlier switch", {"alpha": {"state": "degraded",
+            "notes": ["An earlier note"]}}, started - timedelta(minutes=5)))
+    if not wait_gate(runtime, "apply-progress"):
+        return 2
+    publish(status, document("running", "Switching workspaces",
+            {id_: {"state": "running", "current": 1, "total": 4, "message": "1 of 4 windows"}
+             for id_ in targets}, started))
+    if not wait_gate(runtime, "apply-release"):
+        return 2
+    (runtime / "apply-progress").unlink()
+    (runtime / "apply-release").unlink()
+    results = {id_: {"state": "ready"} for id_ in targets}
+    overall, message, code = "ready", "", 0
+    if mode == "degraded":
+        overall, code = "degraded", 3
+        for id_ in targets:
+            results[id_] = {"state": "degraded", "notes": [
+                f"Window {number} of the notes application did not open because it did not show a window in time"
+                for number in range(1, 11)]}
+    elif mode == "failed":
+        overall, message, code = "failed", "GNOME Shell does not respond", 1
+        results = {id_: {"state": "failed", "message": message} for id_ in targets}
+    result = document(overall, message, results, started)
+    publish(status, result)
+    print(json.dumps(result))
+    return code
 
 
 if __name__ == "__main__":
