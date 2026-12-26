@@ -19,7 +19,9 @@ spec.loader.exec_module(barrier)
 scale_spec = importlib.util.spec_from_file_location('vm_scale_observer',
     Path(__file__).parent / 'integration/run_vm_scale.py')
 scale = importlib.util.module_from_spec(scale_spec)
+sys.path.insert(0, str(Path(__file__).parent / 'integration'))
 scale_spec.loader.exec_module(scale)
+sys.path.pop(0)
 
 
 class NativeObservationBarrierTests(unittest.TestCase):

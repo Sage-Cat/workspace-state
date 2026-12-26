@@ -5,15 +5,18 @@ import copy
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 
-spec = importlib.util.spec_from_file_location(
-    'vm_scale_protocol_test_module', Path(__file__).parent / 'integration/run_vm_scale.py')
+HERE = Path(__file__).resolve().parent / 'integration'
+spec = importlib.util.spec_from_file_location('vm_scale_protocol_test_module', HERE / 'run_vm_scale.py')
 fixture = importlib.util.module_from_spec(spec)
+sys.path.insert(0, str(HERE))
 spec.loader.exec_module(fixture)
+sys.path.remove(str(HERE))
 
 
 class TmuxOwnershipTests(unittest.TestCase):

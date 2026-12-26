@@ -7,6 +7,7 @@ The test-only control method is injected into a temporary extension copy.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 UUID = 'gnome-winctl-v3@sagecat.local'
 APP_ID = 'org.sagecat.WorkspaceIntegration'
 TITLE = 'Workspace integration fixture'
 STATES = ('normal', 'maximized', 'fullscreen', 'minimized')
+SCENARIOS = ('placement', 'lifecycle', 'switch', 'apps')
 # One saved window per line: workspace, monitor, state.
 SAVED = (
     (0, 0, 'normal'), (0, 1, 'maximized'), (0, 2, 'fullscreen'),
@@ -47,6 +50,9 @@ TEST_METHOD = '''
                 title: global.display.focus_window?.get_title() ?? null,
                 mode: new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'}).get_string('focus-new-windows'),
             });
+        else if (request.action === 'focus-title')
+            global.display.list_all_windows().find(item => item.get_title() === request.title)
+                .activate(global.get_current_time());
         else if (request.action === 'unminimize')
             global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id).unminimize();
         else if (request.action === 'move-to-monitor')
@@ -88,6 +94,41 @@ def stop(process):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=3)
+
+
+class Displays:
+    """Disconnect a virtual monitor and connect it again."""
+
+    def __init__(self, state, until):
+        self._state, self._until = state, until
+        monitors = sorted(state()['monitors'], key=lambda item: item['index'])
+        self.names = [item['connector'] for item in monitors]
+        self.primary = next(item['index'] for item in monitors if item['primary'])
+        _, physical, self._full, _ = self._call('GetCurrentState').unpack()
+        # Each monitor keeps its current (or only) mode.
+        self._modes = {spec[0]: next((mode[0] for mode in choices if mode[-1].get('is-current')), choices[0][0])
+                       for spec, choices, _ in physical}
+
+    @staticmethod
+    def _call(method, parameters=None):
+        from gi.repository import Gio
+        return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig', 'org.gnome.Mutter.DisplayConfig',
+            method, parameters, None, Gio.DBusCallFlags.NONE, 5000, None)
+
+    def _apply(self, logical) -> None:
+        from gi.repository import GLib
+        entries = [(x, y, scale, transform, is_primary, [(members[0][0], self._modes[members[0][0]], {})])
+                   for x, y, scale, transform, is_primary, members, _ in logical]
+        serial = self._call('GetCurrentState').unpack()[0]
+        self._call('ApplyMonitorsConfig', GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, entries, {})))
+        self._until(lambda: len(self._state()['monitors']) == len(entries))
+
+    def without(self, index: int) -> None:
+        self._apply([item for item in self._full if item[5][0][0] != self.names[index]])
+
+    def complete(self) -> None:
+        self._apply(self._full)
 
 
 def placement(root: Path, output: Path, call, until, processes, results) -> None:
@@ -202,37 +243,15 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
                     for identifier, saved in zip(identifiers, SAVED)]
         displaced = [item for item in restored if item[2] == 2]
 
-        def display_config(method, parameters=None):
-            from gi.repository import Gio
-            return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
-                'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig', 'org.gnome.Mutter.DisplayConfig',
-                method, parameters, None, Gio.DBusCallFlags.NONE, 5000, None)
-
-        _, physical, full, _ = display_config('GetCurrentState').unpack()
-        # Each monitor keeps its current (or only) mode.
-        modes = {spec[0]: next((mode[0] for mode in choices if mode[-1].get('is-current')), choices[0][0])
-                 for spec, choices, _ in physical}
-
-        def apply(logical):
-            from gi.repository import GLib
-            entries = [(x, y, scale, transform, is_primary, [(members[0][0], modes[members[0][0]], {})])
-                       for x, y, scale, transform, is_primary, members, _ in logical]
-            serial = display_config('GetCurrentState').unpack()[0]
-            display_config('ApplyMonitorsConfig',
-                           GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, entries, {})))
-
-        third = identities[2]['connector']
-        reduced = [item for item in full if item[5][0][0] != third]
+        displays = Displays(state, until)
         control('activate', workspace=0)
-        apply(reduced)
-        until(lambda: len(state()['monitors']) == 2)
+        displays.without(2)
         time.sleep(2)
         mover = displaced[0]
         answer = place(mover[0], target(*mover[1:]))
         assert answer['status'] == 'displaced', answer
         counts = [(moves(item[0]), moves(item[0], 'moved back')) for item in restored]
-        apply(full)
-        until(lambda: len(state()['monitors']) == 3)
+        displays.complete()
         time.sleep(3)
         monitors = sorted(state()['monitors'], key=lambda item: item['index'])
         for item in displaced:
@@ -250,11 +269,9 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         # Move a window the way an application does, so GNOME still prefers the
         # first monitor: only the mover's pass can bring it back to the third.
         def reconnect():
-            apply(reduced)
-            until(lambda: len(state()['monitors']) == 2)
+            displays.without(2)
             time.sleep(2)
-            apply(full)
-            until(lambda: len(state()['monitors']) == 3)
+            displays.complete()
             time.sleep(3)
 
         first = identifiers[0]
@@ -296,13 +313,10 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         passed('missing-monitor-opens-on-the-primary-one')
 
 
-def inside(root: Path, output: Path, companions: bool = False,
-           workspace_switch: bool = False, wsctl_source: Path | None = None,
-           lifecycle_adapters: bool = False, kitty_executable: Path | None = None,
-           lifecycle_chrome: bool = False) -> int:
+def inside(root: Path, output: Path, scenario: str, wsctl_source: Path) -> int:
     if Path(os.environ['XDG_RUNTIME_DIR']) != root / 'runtime' or str(root / 'runtime') not in os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''):
         raise RuntimeError('private runtime and private session bus are required')
-    if workspace_switch or lifecycle_adapters or lifecycle_chrome:
+    if scenario != 'placement':
         # Shell's login manager requires a bus connection even without logind.
         # The private bus has no activatable services or system manager.
         os.environ['DBUS_SYSTEM_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS']
@@ -349,43 +363,28 @@ def inside(root: Path, output: Path, companions: bool = False,
             assert len(desktop['workspaces']) == 3, desktop['workspaces']
             assert desktop['build']['revision'] == 'headless-integration', desktop['build']
             results.append({'case': 'private-gnome-three-monitors', 'passed': True, 'build': desktop['build']})
-            if lifecycle_chrome:
-                from lifecycle_chrome_fixture import run
+            if scenario == 'placement':
+                placement(root, output, call, until, processes, results)
+            else:
                 with (output / 'tmux.log').open('w') as tmux_log:
-                    tmux = subprocess.Popen(['tmux', '-D', '-f', '/dev/null'], stdout=tmux_log, stderr=subprocess.STDOUT)
-                    processes.append(tmux)
-                    results.extend(run(root, output, wsctl_source, call))
-                (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
-                return int(any(item.get('passed') is not True for item in results))
-            if lifecycle_adapters:
-                from lifecycle_adapter_fixture import run
-                results.extend(run(root, output, wsctl_source, kitty_executable, call))
-                (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
-                return int(any(item.get('passed') is not True for item in results))
-            if workspace_switch:
-                from workspace_switch_fixture import run
-                with (output / 'tmux.log').open('w') as tmux_log:
-                    tmux = subprocess.Popen(['tmux', '-D', '-f', '/dev/null'], stdout=tmux_log, stderr=subprocess.STDOUT)
-                    processes.append(tmux)
-                with (output / 'application.log').open('w') as app_log:
-                    app = subprocess.Popen([sys.executable, str(Path(__file__).with_name('window_fixture.py'))],
-                                           stdout=app_log, stderr=subprocess.STDOUT)
-                    processes.append(app)
-                    run(root, output, wsctl_source, results)
-                (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
-                return 0
-
-            placement(root, output, call, until, processes, results)
-            if companions:
-                from companion_smoke import run
-                results.extend(run(root, output))
-            (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
+                    processes.append(subprocess.Popen(['tmux', '-D', '-f', '/dev/null'],
+                                                      stdout=tmux_log, stderr=subprocess.STDOUT))
+                run = importlib.import_module(f'{scenario}_scenario').run
+                run(root, output, wsctl_source, call, until, Displays(state, until), results)
     except Exception as error:
         results.append({'case': 'integration-error', 'passed': False, 'error': f'{type(error).__name__}: {error}'})
+        traceback.print_exc()
         return_code = 1
     else:
         return_code = int(any(item.get('passed') is False for item in results))
     finally:
+        try:
+            (output / 'final-desktop.json').write_text(json.dumps(state(), indent=2))
+        except RuntimeError as error:
+            print(f'no final window list: {error}', file=sys.stderr)
+        for name in ('apps.log', 'launches'):
+            if (root / name).exists():
+                shutil.copy(root / name, output / name)
         for process in reversed(processes):
             stop(process)
         (output / 'results.json').write_text(json.dumps({'isolated': True, 'cases': results}, indent=2))
@@ -395,32 +394,24 @@ def inside(root: Path, output: Path, companions: bool = False,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', action='store_true', help='explicitly run the isolated headless desktop')
-    parser.add_argument('--companions', action='store_true', help='also test installed apps with disposable profiles')
-    parser.add_argument('--workspace-switch', action='store_true', help='exercise the workspace Off/On lifecycle with native GTK windows')
-    parser.add_argument('--lifecycle-adapters', action='store_true', help='exercise VSCodium and Kitty lifecycle with disposable native windows')
-    parser.add_argument('--lifecycle-chrome', action='store_true', help='exercise native Chrome lifecycle with a disposable shared profile')
-    parser.add_argument('--kitty-executable', type=Path, help='installed native Kitty binary for --lifecycle-adapters')
+    parser.add_argument('--scenario', choices=SCENARIOS, default='placement',
+                        help='placement: the window mover alone; lifecycle: power-off, login and switches of whole '
+                             'workspaces; switch: the older off and on of one workspace; '
+                             'apps: Chrome, VSCodium, Nemo and a terminal with disposable profiles')
     parser.add_argument('--winctl-source', type=Path, default=Path(__file__).resolve().parents[3] / 'gnome-winctl')
     parser.add_argument('--wsctl-source', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--inside', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        return inside(args.inside, args.output, args.companions, args.workspace_switch, args.wsctl_source,
-                      args.lifecycle_adapters, args.kitty_executable, args.lifecycle_chrome)
+        return inside(args.inside, args.output, args.scenario, args.wsctl_source)
     if not args.run:
         parser.error('--run is required; this is not part of ordinary unit discovery')
-    if sum((args.workspace_switch, args.companions, args.lifecycle_adapters, args.lifecycle_chrome)) > 1:
-        parser.error('select only one specialized integration scenario')
-    if args.lifecycle_adapters and args.kitty_executable is None and (kitty_path := shutil.which('kitty')):
-        args.kitty_executable = Path(kitty_path).resolve()
     prereqs = ('gnome-shell', 'dbus-run-session', 'gdbus', 'glib-compile-schemas')
-    if args.workspace_switch:
-        prereqs += ('gnome-calculator', 'gtk-launch', 'tmux', 'alacritty')
-    elif args.lifecycle_chrome:
-        prereqs += ('tmux',)
+    if args.scenario != 'placement':
+        prereqs += ('gtk-launch', 'tmux', 'alacritty')
     for command in prereqs:
-        if not shutil.which(command, path='/usr/bin:/bin' if args.workspace_switch else None):
+        if not shutil.which(command, path=None if args.scenario == 'placement' else '/usr/bin:/bin'):
             raise RuntimeError(f'missing prerequisite: {command}')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -471,7 +462,7 @@ workspace-names=['Integration One','Integration Two','Integration Three']
             GNOME_SHELL_SESSION_MODE='gnome', XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='GNOME')
         for key in ('DBUS_SESSION_BUS_ADDRESS', 'GNOME_SETUP_DISPLAY', 'SESSION_MANAGER', 'DESKTOP_AUTOSTART_ID'):
             env.pop(key, None)
-        if args.workspace_switch or args.lifecycle_adapters or args.lifecycle_chrome:
+        if args.scenario != 'placement':
             for name in ('home', 'tmp'):
                 (root / name).mkdir(mode=0o700)
             env = {key: value for key, value in env.items() if key in {
@@ -488,14 +479,10 @@ workspace-names=['Integration One','Integration Two','Integration Three']
             process = subprocess.Popen(['dbus-run-session', '--config-file', str(config), '--', sys.executable,
                 str(Path(__file__).resolve()), '--inside', str(root), '--output', str(output),
                 '--wsctl-source', str(args.wsctl_source.resolve()),
-                *(['--workspace-switch'] if args.workspace_switch else []),
-                *(['--lifecycle-adapters'] if args.lifecycle_adapters else []),
-                *(['--lifecycle-chrome'] if args.lifecycle_chrome else []),
-                *(['--kitty-executable', str(args.kitty_executable.resolve())] if args.kitty_executable else []),
-                *(['--companions'] if args.companions else [])],
+                '--scenario', args.scenario],
                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                return_code = process.wait(timeout=240 if args.lifecycle_adapters or args.lifecycle_chrome else 180 if args.companions or args.workspace_switch else 100)
+                return_code = process.wait(timeout=100 if args.scenario == 'placement' else 240)
             except subprocess.TimeoutExpired:
                 return_code = 124
                 (output / 'results.json').write_text(json.dumps({'isolated': True, 'cases': [
