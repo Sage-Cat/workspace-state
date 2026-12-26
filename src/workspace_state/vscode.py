@@ -1,4 +1,4 @@
-"""VS Code project recipes and verified native GNOME placement.
+"""VS Code project recipes: capture for a save and open for a restore.
 
 The local UI companion supplies project URIs, never editor contents. Short-lived
 read-only identification panels bind a companion instance to a native window;
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import errno
-import hashlib
 import json
 import os
 import re
@@ -18,38 +17,19 @@ import stat
 import struct
 import subprocess
 import time
-import types
 import uuid
-from contextlib import contextmanager
-from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Callable, Any
 from urllib.parse import unquote, urlsplit
 
-from .desktop import (capture_shell, serialized_identification, resolve_placement_target, move_window_result,
-                      wait_for_scoped_handoff)
-from . import host_config
+from .desktop import capture_shell, serialized_identification
+from . import host_config, steps
 from .file_manager import PLACEMENT_KEYS, _marker_directory
 from .util import CommandError, atomic_json, launch_graphical_service, runtime_home
 from .operations import coordinator_lock
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderItemResult, ProviderCount,
-                               ProviderEffectNotStarted, ProviderRestoreError, placement_accepted, PlacementPending)
-from .provider_results import NATIVE_HANDOFF_PREFIX, waiting_only, native_handoff_token, placement_frame_matches
 
 _serialized_identification = serialized_identification()
-_restore_observation = ContextVar("vscode_restore_observation", default=None)
-
-
-@contextmanager
-def lifecycle_restore_observation(token: str, claims: dict):
-    """Allow transient capture of this interrupted restore's exact marker only."""
-    scope = _restore_observation.set((token, claims))
-    try:
-        yield
-    finally:
-        _restore_observation.reset(scope)
-
-
 # VS Code ends an extension host at most 5 seconds after its window closed.
 CLOSING_SECONDS = 6
 MAX_WINDOWS = 32
@@ -62,7 +42,7 @@ PRODUCT_ALIASES = {
 }
 ALIASES = set().union(*PRODUCT_ALIASES.values())
 PRODUCT_IMAGES = {"code": Path("/usr/share/code/code"), "codium": Path("/usr/share/codium/codium")}
-Reporter = Callable[[str, str, int, int], None]
+PRODUCT_LABELS = {"code": "VS Code", "codium": "VSCodium"}
 
 
 class UnsafeEditorState(CommandError):
@@ -406,7 +386,7 @@ def _request_once(endpoint: Path, method: str, token: str | None = None, *, time
         return result
 
 
-def _states(deadline: float, *, busy: list[CompanionBusy] | None = None) -> list[dict]:
+def _states(deadline: float, *, busy: list[CompanionBusy] | None = None, tolerant: bool = False) -> list[dict]:
     root = runtime_root()
     if not root.exists():
         return []
@@ -425,8 +405,12 @@ def _states(deadline: float, *, busy: list[CompanionBusy] | None = None) -> list
                 raise
             busy.append(error)
             continue
+        except CommandError:
+            if tolerant:
+                continue  # one window's companion never hides the others
+            raise
         except OSError as error:
-            if error.errno in {errno.ENOENT, errno.ECONNREFUSED}:
+            if tolerant or error.errno in {errno.ENOENT, errno.ECONNREFUSED}:
                 continue  # dead processes are never evidence of live windows
             raise CommandError("VS Code companion did not respond") from error
         state["endpoint"] = endpoint
@@ -501,10 +485,7 @@ def _identity(item: dict, *, wide: bool = False) -> tuple:
     # Empty editor windows have no project URI. Match native recovery metadata;
     # never copy buffer contents or guess that an arbitrary blank window is it.
     if item["kind"] == "empty":
-        # Text files only: diffs, previews and untitled tabs are not recovered
-        # and must not decide which empty window is which. A checkpoint saved
-        # before the text list existed recorded the wider list, which the live
-        # companion still reports, so `wide` compares that on both sides.
+        # `wide` also counts diffs and previews, as the pending keys always have.
         editors = item.get("editor_uris", []) if wide else saved_text_editors(item)
         identity += (tuple(sorted(editors)), item.get("dirty_count", 0))
     # Preserve the existing Code pending keys. A Codium window cannot satisfy
@@ -547,14 +528,14 @@ def _verify_profile(item: dict) -> None:
         launcher = Path("/usr/bin") / product
         if (not _trusted_executable(expected) or not _trusted_executable(launcher)
                 or launcher.resolve() != expected.parent / "bin" / product):
-            raise CommandError("The saved editor product is not installed at its trusted native path")
+            raise CommandError("the editor is not installed")
     if not root.is_dir():
-        raise CommandError("Saved VS Code user-data directory is missing; refusing to create an empty replacement")
+        raise CommandError("its user data directory is missing")
     if profile["id"] == "default":
         return
     matches = [entry for entry in _profile_registry(str(root)) if entry == profile]
     if len(matches) != 1 or not (root / "User/profiles" / profile["id"]).is_dir():
-        raise CommandError("Saved VS Code profile is missing or renamed; refusing to create a new profile")
+        raise CommandError("its profile is missing or renamed")
 
 
 def _check_product_scope(item: dict, current: list[dict]) -> None:
@@ -570,9 +551,9 @@ def _check_product_scope(item: dict, current: list[dict]) -> None:
             # The profile verification still refuses to create a missing root.
             shared = False
         except OSError as error:
-            raise CommandError("Cannot verify that the other editor product uses a separate user data directory") from error
+            raise CommandError("another editor may be using its user data directory") from error
         if shared:
-            raise CommandError("Another editor product is using the saved user data directory; no new process was launched")
+            raise CommandError("another editor is using its user data directory")
 
 
 _JSONC_STRING = r'"(?:[^"\\]|\\.)*"'
@@ -617,31 +598,21 @@ def _read_user_settings(path: Path) -> dict:
     return settings
 
 
-def _verify_scoped_cold_start(scope: str, *, strict: bool = False) -> None:
+def _verify_scoped_cold_start(scope: str) -> None:
+    """A parked window stays closed only if a cold start reopens no earlier window."""
     # Application-scoped settings remain in the default profile even when
     # this particular window opens under a different editor profile.
-    unverified = "Cannot verify VS Code window.restoreWindows; scoped cold launch was deferred"
-    path = Path(scope) / "User" / "settings.json"
+    required = "Lifecycle cold launch requires verified window.restoreWindows='none'"
     try:
-        settings = _read_user_settings(path)
-    except FileNotFoundError as error:
-        if path.is_symlink():
-            raise CommandError(unverified) from error
-        if strict:
-            raise CommandError("Lifecycle cold launch requires verified window.restoreWindows='none'") from error
-        return  # VS Code's default is "all".
+        settings = _read_user_settings(Path(scope) / "User" / "settings.json")
     except (OSError, ValueError, RecursionError) as error:
-        raise CommandError(unverified) from error
+        raise CommandError(required) from error
     values = [settings["window.restoreWindows"]] if "window.restoreWindows" in settings else []
     window = settings.get("window")
     if isinstance(window, dict) and "restoreWindows" in window:
         values.append(window["restoreWindows"])
-    if "preserve" in values:
-        raise CommandError("VS Code window.restoreWindows is 'preserve'; a scoped cold launch could reopen other workspaces")
-    if any(not isinstance(value, str) or value not in {"all", "folders", "one", "none"} for value in values):
-        raise CommandError(unverified)
-    if strict and (not values or any(value != "none" for value in values)):
-        raise CommandError("Lifecycle cold launch requires verified window.restoreWindows='none'")
+    if not values or any(value != "none" for value in values):
+        raise CommandError(required)
 
 
 class _LiveWindows:
@@ -651,12 +622,14 @@ class _LiveWindows:
         self.pairs: dict[str, tuple[int, int, int]] = {}
 
     def get(self, deadline: float, *, strict: bool = True, skip_busy: bool = False,
-            native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
+            native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None,
+            accept: Callable[[dict], bool] | None = None) -> list[dict]:
         """Read the live windows.
 
         With `skip_busy`, a non-strict read omits windows whose companion is
-        busy. Only the wait for a just launched window uses it: an unrelated
-        busy extension host must not hide the new window until the deadline.
+        busy or broken. A restore uses it, so one extension host cannot hide the
+        other windows. `accept` leaves out companions before their window is
+        identified.
         """
         if skip_busy and (strict or native_window_ids is not None):
             raise ValueError("Only a non-strict global read can skip busy VS Code companions")
@@ -677,7 +650,10 @@ class _LiveWindows:
         # window, can tolerate an unrelated busy companion. Global discovery
         # and restoration still fail closed.
         busy = [] if native_window_ids is not None or skip_busy else None
-        states = _states(deadline, busy=busy) if busy is not None else _states(deadline)
+        states = _states(deadline, **({} if busy is None else {"busy": busy}),
+                         **({"tolerant": True} if skip_busy else {}))
+        if accept is not None:
+            states = [state for state in states if accept(state)]
         result = []
         identified_ids = set()
         for state in states:
@@ -798,48 +774,6 @@ class _LiveWindows:
                 pass  # companion additionally expires the panel after 3 seconds
 
 
-def _wait_for_live_windows(live: _LiveWindows, deadline: float, *,
-                          scope: str | None = None,
-                          reporter: Callable[[str], None] | None = None) -> list[dict]:
-    """Wait for startup acknowledgement, never launch around unknown windows.
-
-    An extension's onStartupFinished event can arrive after the native window.
-    Only that transient readiness failure is retried; permission, protocol and
-    identity errors remain fatal. A bootstrap also needs a fully represented,
-    stable native window set, not merely one fast extension host.
-    """
-    stable_since, signature = None, None
-    last_report = float("-inf")
-    reason = "Waiting for VS Code to open its native recovery window"
-    while time.monotonic() < deadline:
-        try:
-            current = live.get(deadline)
-        except CompanionNotReady as error:
-            reason = str(error)
-            stable_since, signature = None, None
-        else:
-            if scope is None:
-                return current
-            if any(window["user_data_dir"] == scope for window in current):
-                now = tuple(sorted((window["instance"], window["shell"]["id"]) for window in current))
-                stable_since = stable_since if now == signature else time.monotonic()
-                signature = now
-                if time.monotonic() - stable_since >= 1:
-                    return current
-                reason = "Waiting for VS Code native recovery windows to settle"
-            else:
-                stable_since, signature = None, None
-                reason = "Waiting for VS Code to open its native recovery window"
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if reporter and time.monotonic() - last_report >= 2:
-            reporter(reason)
-            last_report = time.monotonic()
-        time.sleep(min(.2, remaining))
-    raise CommandError(f"VS Code startup readiness timed out: {reason}; no extra window was launched")
-
-
 def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True,
                      native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
     """Read the live windows, waiting for one that is just closing to be gone."""
@@ -894,23 +828,7 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
         if strict_close:
             if item["kind"] not in {"folder", "workspace"}:
                 raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
-            _verify_scoped_cold_start(item["user_data_dir"], strict=True)
-        markers = live.get("workspace_launch_markers")
-        if markers:
-            scope = _restore_observation.get()
-            claim = (scope[1].get(markers[0]) if scope and include_native_ids and native_window_ids is not None
-                     and not strict_close and isinstance(markers, list) and len(markers) == 1 else None)
-            if claim is None:
-                raise CommandError("A scoped VS Code restoration is still in progress")
-            saved, epoch = claim
-            recorded = _read_launch_record(_launch_record(scope[0], saved["_native_id"]))
-            if (shell.get("enable_epoch") != epoch or _identity(saved) != _identity(item)
-                    or type(window.get("pid")) is not int or window["pid"] <= 0
-                    or live["shell"].get("pid") != window["pid"]
-                    or (recorded is not None and recorded != (window["id"], live["instance"]))):
-                raise CommandError("The pending VS Code marker does not prove this restore's native project")
-            item = _project(_bound_project_state(live, window, require_proof=True))
-            item["_vscode_resume_marker"] = markers[0]
+            _verify_scoped_cold_start(item["user_data_dir"])
         item["placement"] = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}
         item["placement"]["workspace_name"] = workspaces.get(window.get("workspace"), "")
         if item["dirty_count"] and item.get("hot_exit") not in {"onExit", "onExitAndWindowClose"}:
@@ -948,14 +866,6 @@ def _live_text_editors(state: dict) -> set[str]:
     return set(state.get("text_editor_uris", state.get("editor_uris", [])))
 
 
-def _unsafe_to_reuse(state: dict) -> bool:
-    """An existing window may be reused for On unless it holds unsaved work."""
-    blockers = switch_blockers(state)
-    if blockers is None:
-        return state.get("dirty_count") != 0 or state.get("unsupported_editors") != 0
-    return any(item["kind"] != "terminal" for item in blockers)
-
-
 def _strict_close_problem(state: dict) -> str | None:
     """Lifecycle never assumes a clean preview, webview or terminal is recoverable."""
     capabilities = state.get("capabilities")
@@ -974,16 +884,7 @@ def _strict_close_problem(state: dict) -> str | None:
     # client may destroy a session when it is the last attachment.
     if terminals:
         return "Detach or close integrated terminals before parking this editor"
-    if state.get("workspace_launch_markers") != []:
-        return "Editor launch verification is incomplete"
     return None
-
-
-def _selected_project_state(state: dict, selected: dict, *, require_proof: bool = False) -> dict:
-    require_proof = require_proof or selected.get("product") is not None
-    if require_proof or state.get("product") is not None:
-        state = _bound_project_state(state, selected["shell"], require_proof=require_proof)
-    return state
 
 
 def verify_switch_close(saved: dict, *, strict: bool = False) -> None:
@@ -1000,7 +901,7 @@ def verify_switch_close(saved: dict, *, strict: bool = False) -> None:
     if strict:
         if saved.get("kind") not in {"folder", "workspace"}:
             raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
-        _verify_scoped_cold_start(saved["user_data_dir"], strict=True)
+        _verify_scoped_cold_start(saved["user_data_dir"])
     blockers = switch_blockers(state)
     blocked = (state.get("dirty_count") != 0 or state.get("unsupported_editors") != 0) if blockers is None else bool(blockers)
     if (_identity(_project(state)) != _identity(saved) or blocked
@@ -1035,7 +936,7 @@ def _check_resource(uri: str, *, folder: bool, deadline: float | None = None) ->
         raise CommandError("Saved VS Code folder/workspace is missing or has the wrong type")
 
 
-def _command(item: dict, *, native: bool = False, wide: bool = False) -> list[str]:
+def _command(item: dict, *, native: bool = False) -> list[str]:
     product = item.get("product", "code")
     if not isinstance(product, str) or product not in PRODUCT_IMAGES:
         raise CommandError("Unknown editor product; no command was launched")
@@ -1043,7 +944,7 @@ def _command(item: dict, *, native: bool = False, wide: bool = False) -> list[st
     profile = item["profile"]
     if profile["id"] != "default":
         argv += ["--profile", profile["name"]]
-    # Supplying a regular project at bootstrap avoids creating an unwanted
+    # Supplying a regular project at the first start avoids creating an unwanted
     # blank window when native window.restoreWindows is set to none. With no
     # --new-window Code retains its own native session/Hot Exit recovery policy.
     if not native:
@@ -1052,66 +953,7 @@ def _command(item: dict, *, native: bool = False, wide: bool = False) -> list[st
         argv += ["--folder-uri", item["folders"][0]["uri"]]
     elif item["kind"] == "workspace":
         argv += ["--file-uri", item["workspace_file"]]
-    elif not native and (item["kind"] == "untitled" or (item.get("editor_uris") if wide else saved_text_editors(item))
-                           or item.get("dirty_count")):
-        raise CommandError("VS Code did not recover the saved untitled/empty editor window; refusing to replace unsaved state")
     return argv
-
-
-def _marker_for(switch_token: str, native_id: int) -> tuple[str, Path]:
-    token = hashlib.sha256(f"{switch_token}:vscode:{native_id}".encode()).hexdigest()[:32]
-    return token, _marker_directory() / f"vscode-{token}.txt"
-
-
-def _launch_record(switch_token: str, native_id: int) -> Path:
-    """Where a markerless launch notes its window, so a retry of an unfinished On adopts it."""
-    return _marker_for(switch_token, native_id)[1].with_suffix(".window")
-
-
-def _read_launch_record(path: Path) -> tuple[int, str] | None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        with os.fdopen(descriptor, "rb") as handle:
-            value = json.loads(handle.read(4096))
-        window, instance = value["window"], value["instance"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if type(window) is int and isinstance(instance, str):
-        return window, instance
-    return None
-
-
-def _write_launch_record(path: Path, window: int, instance: str) -> None:
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    path.parent.chmod(0o700)
-    temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        json.dump({"window": window, "instance": instance}, handle)
-    os.replace(temporary, path)
-
-
-def clear_lifecycle_launch_record(switch_token: str, saved_id: int, native_id: int, instance: str) -> None:
-    """Retire the exact launch record after the lifecycle verified its window."""
-    path = _launch_record(switch_token, saved_id)
-    if _read_launch_record(path) == (native_id, instance):
-        try:
-            path.unlink()
-        except OSError:
-            pass
-
-
-def _absent_lifecycle_claim(switch_token: str, saved_id: int) -> bool:
-    """Positive absence of both durable provider claims, including symlinks."""
-    for path in (_launch_record(switch_token, saved_id), _marker_for(switch_token, saved_id)[1]):
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        return False
-    return True
 
 
 def _project_request(state: dict, instance: str) -> dict:
@@ -1121,614 +963,199 @@ def _project_request(state: dict, instance: str) -> dict:
     return {"instance": instance, "project": project}
 
 
-def _target(placement: dict) -> dict:
-    return resolve_placement_target(placement, provider="VS Code GNOME", shell=capture_shell())
-
-
-def _local_handoff_matches(windows: list[dict], target: dict, request_id: str, deadline: float) -> list[dict]:
-    """A prior local placement authorizes only the same still-local native editor."""
-    from . import desktop
-    if not request_id.startswith(NATIVE_HANDOFF_PREFIX):
-        return []
-    proof = desktop._winctl(["expectation", request_id.removeprefix(NATIVE_HANDOFF_PREFIX)],
-                            timeout=_remaining(deadline, 1))
-    if not isinstance(proof, dict) or proof.get("handoff_owned") is not True:
-        return []
-    witness = proof.get("window") or {}
-    resolved = proof.get("resolved_target") or {}
-    if (not isinstance(witness, dict) or not isinstance(resolved, dict)
-            or type(witness.get("id")) is not int or type(witness.get("pid")) is not int or witness["pid"] <= 0
-            or witness.get("workspace") != target["workspace"]
-            or any(resolved.get(key) != target.get(key) for key in ("workspace", "monitor", "state"))):
-        return []
-    return [window for window in windows if window["shell"]["id"] == witness["id"]
-            and window["shell"].get("pid") == witness["pid"] and window["shell"]["workspace"] == target["workspace"]
-            and not window["shell"].get("sticky")]
-
-
-def _check_resume_witness(shell: dict, window: dict, expected_pid: int | None, expected_epoch: str | None) -> None:
-    if expected_epoch is not None and (shell.get("available") is not True or shell.get("enable_epoch") != expected_epoch
-            or type(expected_pid) is not int or expected_pid <= 0 or window.get("pid") != expected_pid
-            or window.get("sticky")):
-        raise CommandError("VS Code resume window identity or compositor epoch changed")
-
-
-def _place(wid: int, target: dict, deadline: float, *, require_local: bool = False,
-           scoped: bool = False, expected_pid: int | None = None, expected_epoch: str | None = None,
-           previous_handoff: str | None = None, resume_only: bool = False, repair_normal: bool = False) -> None:
-    settled = False
-    if previous_handoff:
-        try:
-            settled = wait_for_scoped_handoff(previous_handoff, deadline)
-        except CommandError:
-            # A terminal failure permits a new explicit native placement of
-            # the same exact window, or an independently verified final frame.
-            # Unknown requests must never count as done.
-            settled = True
-    shell = capture_shell(timeout=_remaining(deadline, 10))
-    window = next((item for item in matching_windows(shell) if item["id"] == wid), None)
-    if not window:
-        raise CommandError("VS Code window closed before placement was verified")
-    _check_resume_witness(shell, window, expected_pid, expected_epoch)
-    if require_local and (window.get("workspace") != target["workspace"] or window.get("sticky")):
-        raise CommandError("VS Code window moved to another workspace before placement")
-    if scoped and placement_frame_matches(window, target) and (not resume_only or settled):
-        return
-    if "staged_placement_handoff" not in shell.get("capabilities", []):
-        raise CommandError("GNOME staged placement handoff capability is unavailable")
-    result = move_window_result(wid, dict(target, stage_before_handoff=True), timeout=_remaining(deadline, 10))
-    if not placement_accepted(result):
-        raise CommandError("GNOME rejected final VS Code placement")
-    if result.get("status") == "verified":
-        return
-    token = native_handoff_token(result)
-    if not token:
-        raise CommandError("GNOME did not retain the final VS Code placement handoff")
-    if scoped:
-        try:
-            if wait_for_scoped_handoff(token, deadline):
-                return
-        except CommandError as error:
-            if repair_normal and target.get("state") == "normal":
-                from . import desktop
-                try:
-                    desktop.repair_normal_placement(wid, target, deadline, failed_handoff=token,
-                                                    expected_pid=expected_pid, expected_epoch=expected_epoch)
-                    return
-                except (CommandError, OSError) as failure:
-                    if not getattr(failure, "request_id", None):
-                        failure.request_id = token
-                    raise
-            error.request_id = token
-            raise
-    raise PlacementPending("Saved VS Code placement is owned by GNOME; awaiting compositor verification", token)
-
-
-SETTLE_SECONDS = 1.5
+SETTLE_SECONDS = 1.0  # no further window and companion for this long: the editor has started
 NATIVE_EDITOR_SETTLE = 2.0  # seconds the editor list must stay unchanged before the companion reopens text files
-SETTLED_SECONDS = 0.5
+# Markers of the launches in progress: their windows belong to the row that launched them.
+_launching: set[str] = set()
 
 
-def _keep_placements(requests: dict, deadline: float) -> dict:
-    """Hold maximized or fullscreen targets until the editors stop changing them.
-
-    `requests` maps a key to (window id, target, _place options); the result
-    maps the same keys to None or the error that ended the observation.
-
-    The first placement runs as soon as the companion answers, which can be
-    before the editor has applied its own saved window state, so a verified
-    state at that moment is not final. All windows are observed together in
-    one pass, so the added delay does not grow with their number.
-    """
-    results = {key: None for key in requests}
-    pending = {key: item for key, item in requests.items()
-               if item[1].get("state") in {"maximized", "fullscreen"}}
-    stable, repairs = {}, dict.fromkeys(pending, 0)
-    # The restore deadline can already be spent while other windows waited; this
-    # check has its own short allowance so it still observes every window once.
-    start = time.monotonic()
-    limit = max(deadline, start) + SETTLE_SECONDS
-    end = start + SETTLE_SECONDS
-
-    def unsettled(error):
-        for key in pending:
-            if key not in stable:
-                results[key] = error
-
-    while pending:
-        try:
-            shell = capture_shell(timeout=_remaining(limit, 10))
-        except (CommandError, OSError) as error:
-            unsettled(error)  # A window that already matched stays verified.
-            break
-        windows = {item["id"]: item for item in matching_windows(shell)}
-        now = time.monotonic()
-        for key, (wid, target, options) in list(pending.items()):
-            window = windows.get(wid)
-            if window is None:
-                results[key] = CommandError("VS Code window closed before placement was verified")
-                del pending[key]
-                continue
-            if options.get("expected_epoch") is not None:
-                try:
-                    _check_resume_witness(shell, window, options.get("expected_pid"), options["expected_epoch"])
-                except CommandError as error:
-                    results[key] = error
-                    del pending[key]
-                    continue
-            if placement_frame_matches(window, target):
-                stable.setdefault(key, now)
-                if now - stable[key] >= SETTLED_SECONDS:
-                    del pending[key]
-                continue
-            else:
-                stable.pop(key, None)
-                if repairs[key] == 2:
-                    results[key] = CommandError("VS Code changed its window state after placement")
-                else:
-                    repairs[key] += 1
-                    try:
-                        _place(wid, target, limit, **options)
-                    except (CommandError, OSError) as error:
-                        results[key] = error
-                    else:
-                        end = max(end, min(limit, time.monotonic() + SETTLE_SECONDS))
-                        continue
-            del pending[key]
-        if pending and now >= end:
-            unsettled(CommandError("VS Code changed its window state after placement"))
-            break
-        if pending:
-            time.sleep(min(.1, max(0, end - now)))
-    return results
+def _new_marker() -> tuple[str, Path]:
+    """An empty window has no project; a tab on a fresh empty file tells the new one apart."""
+    token = uuid.uuid4().hex
+    file = _marker_directory() / f"vscode-{token}.txt"
+    file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    file.parent.chmod(0o700)
+    os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
+    _launching.add(token)
+    return token, file
 
 
-def _keep_placement(wid: int, target: dict, deadline: float, **options) -> None:
-    error = _keep_placements({0: (wid, target, options)}, deadline)[0]
-    if error is not None:
-        raise error
-
-
-def restore_vscode(record: dict | None, *, dry_run: bool = False, no_place: bool = False,
-                   workspace: str | None = None, reporter: Reporter | None = None,
-                   timeout: float = 30, workspace_switch: bool = False,
-                   excluded_windows: frozenset[int] = frozenset(), switch_token: str = "",
-                   blocked_native_scopes: frozenset[str] = frozenset(), strict: bool = False,
-                   resume_only: bool = False, resume_epoch: str | None = None,
-                   retain_launch_record: bool = False, previous_handoff: str | None = None) -> int:
-    if resume_only and (not workspace_switch or not switch_token or not resume_epoch):
-        raise ValueError("VS Code resume requires an exact scoped restore token")
-    if record is not None:
-        validate_vscode(record)
-    windows = [item for item in (record or {}).get("windows", []) if not workspace or item["placement"]["workspace_name"] == workspace]
-    def report(state, message, current):
-        print(message, flush=True)
-        if reporter:
-            reporter(state, message, current, max(1, len(windows)))
-    if not windows:
-        report("skipped", "No saved VS Code windows; not launching the editor", 1)
-        return 0
-    if dry_run:
-        report("ready", f"Would restore {len(windows)} VS Code project window(s) and placement", len(windows))
-        return len(windows)
-    fresh_single = (strict and workspace_switch and retain_launch_record and not resume_only and not previous_handoff
-                    and len(windows) == 1 and bool(switch_token)
-                    and type(windows[0].get("_native_id")) is int
-                    and _absent_lifecycle_claim(switch_token, windows[0]["_native_id"]))
-    effect_possible = False
-
-    def no_effect() -> bool:
-        return fresh_single and not effect_possible and _absent_lifecycle_claim(switch_token, windows[0]["_native_id"])
-
-    def preflight_failure(error):
-        return ProviderEffectNotStarted(str(error), [ProviderItemResult(
-            "vscode", "1", PhaseEvidence(EvidenceState.FAILED, str(error)),
-            PhaseEvidence(EvidenceState.SKIPPED), PhaseEvidence(EvidenceState.SKIPPED))])
-
-    if retain_launch_record and not resume_epoch:
-        scope = capture_shell()
-        resume_epoch = scope.get("enable_epoch") if scope.get("available") else None
-        if not resume_epoch:
-            error = CommandError("VS Code lifecycle placement requires a verified compositor epoch")
-            raise preflight_failure(error) if no_effect() else error
-    deadline = time.monotonic() + timeout
-    live = _LiveWindows()
-    # A running but uninstrumented Code is not a reason to start duplicates.
-    def observe_live(*, scope=None, reporter=None):
-        nonlocal effect_possible
-        found = _wait_for_live_windows(live, deadline, **({"scope": scope} if scope is not None else {}),
-                                       reporter=reporter)
-        if fresh_single and any(_marker_for(switch_token, windows[0]["_native_id"])[0] in
-                                (window.get("workspace_launch_markers") or []) for window in found):
-            effect_possible = True
-        return found
-
+def _could_be(state: dict, item: dict, marker: str | None) -> bool:
+    """Whether a companion's window can be the saved one, before it is identified."""
+    markers = state.get("workspace_launch_markers") or []
+    if marker:
+        return marker in markers
     try:
-        current = observe_live(reporter=lambda message: report("running", message, 0))
-    except (CommandError, OSError, ValueError) as error:
-        if no_effect():
-            raise preflight_failure(error) from error
-        raise
-    initial_instances = {window["instance"] for window in current}
-    started = set()
-    errors, claimed = [], set()
-    evidence_results = [None] * len(windows)
-    restored = 0
+        return (not _launching.intersection(markers)
+                and _identity({**_project(state), "product": "code"}) == _identity({**item, "product": "code"}))
+    except (CommandError, ValueError, TypeError, KeyError):
+        return False
 
-    def conclude(slot, error=None):
-        """Record the final evidence of one saved window; error None means verified."""
-        nonlocal restored
-        error = error or slot.place_error
-        if error is None:
-            if slot.native_folder and not retain_launch_record:
+
+def _look(desk: steps.Desktop, live: _LiveWindows, item: dict, marker: str | None = None) -> dict[int, dict]:
+    """The open windows that are this saved one, by GNOME window number."""
+    with desk.turn("vscode.live"):
+        desk.shell()
+        windows = live.get(time.monotonic() + 10, strict=False, skip_busy=True,
+                           accept=lambda state: _could_be(state, item, marker))
+    return {window["shell"]["id"]: window for window in windows if marker or _identity(window) == _identity(item)}
+
+
+def _take(desk: steps.Desktop, live: _LiveWindows, item: dict, marker: str | None = None) -> dict | None:
+    found = _look(desk, live, item, marker)
+    return found.get(desk.take(lambda window: window["id"] in found))
+
+
+def _start_editor(desk: steps.Desktop, item: dict, saved: list[dict]) -> dict | None:
+    """Start the editor if it has no window, and wait until it has brought back its own.
+
+    Returns the saved window that the start was given, if it started the editor.
+    """
+    product, scope = item.get("product", "code"), item["user_data_dir"]
+
+    def shown() -> frozenset[int]:
+        return frozenset(window["id"] for window in matching_windows(desk.shell())
+                         if _window_aliases(window) & PRODUCT_ALIASES[product])
+
+    first = None
+    if not shown():
+        first = item
+        # Untitled and folderless windows come back only when the start names no project.
+        for other in saved:
+            if (other["user_data_dir"] == scope and other.get("product", "code") == product
+                    and other["kind"] in {"empty", "untitled"}):
                 try:
-                    slot.record.unlink()
-                except OSError:
-                    pass
-            restored += 1
-            report("running", f"VS Code window {slot.index + 1}: project and placement verified", restored)
-        else:
-            errors.append(f"VS Code window {slot.index + 1}: {error}")
-            if slot.identity_evidence.state == EvidenceState.UNKNOWN:
-                slot.identity_evidence = PhaseEvidence(EvidenceState.FAILED, str(error))
-            report("running", errors[-1], restored)
-        evidence_results[slot.index] = ProviderItemResult(
-            "vscode", str(slot.index + 1), slot.identity_evidence, slot.content_evidence,
-            slot.placement_evidence, attention=slot.attention, reused=slot.reused,
-            native_window_id=slot.selected["shell"]["id"] if slot.selected else None)
+                    _verify_profile(other)
+                except (CommandError, OSError):
+                    continue
+                first = other
+                break
+        desk.check()
+        launch_graphical_service(_command(first, native=True), "vscode-native-recovery")
+    last, since = None, 0.0
 
-    settling = []
+    def settled() -> bool | None:
+        nonlocal last, since
+        states = _states(time.monotonic() + 5, busy=[], tolerant=True)
+        windows = shown()
+        seen = windows, frozenset(state["instance"] for state in states)
+        if seen != last:
+            last, since = seen, time.monotonic()
+        return True if windows and len(states) >= len(windows) and time.monotonic() - since >= SETTLE_SECONDS else None
 
-    def finish(slot, error=None):
-        """Conclude a window, or hold a maximized one for the shared placement check."""
-        if (error is None and not no_place and slot.place_error is None
-                and slot.target.get("state") in {"maximized", "fullscreen"}):
-            settling.append(slot)
-        else:
-            conclude(slot, error)
+    if desk.wait(settled, steps.COMPANION_SECONDS) is None and not shown():
+        raise steps.NotDone(f"{PRODUCT_LABELS[product]} did not open")
+    return first
 
-    def advance(slot):
-        nonlocal effect_possible
-        """True when verified, False while the companion is transiently busy; fatal errors raise."""
-        endpoint = slot.selected["endpoint"]
+
+def _reopen_editors(desk: steps.Desktop, window: dict, item: dict) -> None:
+    """Ask the companion once for the saved text files that the editor did not reopen itself."""
+    saved = saved_text_editors(item)
+    if not saved or "workspace_switch" not in window.get("capabilities", ()):
+        return
+    last, since = None, 0.0
+
+    def settled() -> tuple[dict, list[str]] | None:
+        nonlocal last, since
         try:
-            if not slot.identified:
-                state = _request(endpoint, "state", timeout=_remaining(deadline, 1))
-                state = _selected_project_state(state, slot.selected, require_proof=strict)
-                if _identity(_project(state), wide=slot.wide) != slot.identity:
-                    raise CommandError("VS Code project changed before placement; window left untouched")
-                slot.identity_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Exact project/profile and companion instance")
-                if workspace_switch and _unsafe_to_reuse(state):
-                    raise CommandError("VS Code window contains unsaved edits or editors that cannot be reopened")
-                if slot.marker and slot.launch_owned and state.get("workspace_launch_markers") != (
-                        [slot.marker[0]] if slot.marker_owned else []):
-                    raise CommandError("VS Code no longer proves the exact scoped launch window")
-                slot.identified = True
-                if not no_place:
-                    # Place as soon as the window is identified, so a busy
-                    # extension host cannot leave it on the wrong workspace.
-                    try:
-                        effect_possible = True
-                        _place(slot.selected["shell"]["id"], slot.target, deadline,
-                               **placement_options(slot, initial=True))
-                        slot.placement_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Observed saved native placement")
-                    except (CommandError, OSError) as error:
-                        slot.place_error = error
-                        slot.placement_evidence = PhaseEvidence(
-                            EvidenceState.WAITING if isinstance(error, PlacementPending) else EvidenceState.FAILED,
-                            str(error), True, getattr(error, "request_id", None))
-            probe = _request(endpoint, "probe", timeout=_remaining(deadline, 2))
-            if probe.get("ready") is not True:
-                slot.reason = "VS Code project storage or remote connection is not ready"
-                return False
-            latest = _request(endpoint, "state", timeout=_remaining(deadline, 1))
-        except CompanionNotReady as error:
-            slot.reason = str(error)
-            return False
-        except _DeadlineExceeded as error:
-            # Keep the last observed busy reason; without one, say what happened.
-            slot.reason = slot.reason or str(error)
-            return False
-        latest = _selected_project_state(latest, slot.selected, require_proof=strict)
-        if _identity(_project(latest), wide=slot.wide) != slot.identity:
-            raise CommandError("VS Code project changed during restoration")
-        # A workspace switch reopens plain text files only; diffs, previews and
-        # webviews are not part of what On has to bring back.
-        saved_list = saved_text_editors(slot.item) if workspace_switch else slot.item.get("editor_uris", [])
-        live_editors = _live_text_editors if workspace_switch else (lambda state: set(state.get("editor_uris", [])))
-        saved_editors = set(saved_list)
-        missing_editors = saved_editors - live_editors(latest)
-        if workspace_switch and slot.place_error is not None:
-            raise slot.place_error
-        if workspace_switch:
-            verified_binding = _project_request(latest, slot.selected["instance"])
-        if workspace_switch and missing_editors and slot.native_folder:
-            # Code restores its own tabs after the extension host starts; reopening
-            # them here before that settles could add a second copy of each.
-            seen = frozenset(live_editors(latest))
-            now = time.monotonic()
-            if slot.native_settled is None or slot.native_settled[0] != seen:
-                slot.native_settled = (seen, now)
-            if now - slot.native_settled[1] < NATIVE_EDITOR_SETTLE:
-                slot.reason = "Waiting for VS Code to restore its own editors"
-                return False
-        if workspace_switch and missing_editors:
-            if "workspace_switch" not in latest.get("capabilities", ()):
-                raise CommandError("Reload the VS Code companion to reopen the saved editors")
-            effect_possible = True
-            latest = _request(endpoint, "restore-editors", timeout=_remaining(deadline, 8),
-                              payload={**verified_binding,
-                                       "editors": [uri for uri in saved_list if uri in missing_editors]})
-            missing_editors = saved_editors - live_editors(latest)
-        if missing_editors or latest.get("dirty_count", 0) < slot.item.get("dirty_count", 0):
-            slot.content_evidence = PhaseEvidence(EvidenceState.UNKNOWN, "Native editor/dirty recovery is unverified; project reopening alone is insufficient")
-            slot.attention = (slot.content_evidence.detail,)
-            raise CommandError(slot.content_evidence.detail)
-        if slot.marker_owned:
-            marker, file = slot.marker
-            effect_possible = True
-            outcome = _request(endpoint, "drop-launch-marker", marker, timeout=_remaining(deadline, 2),
-                               payload=verified_binding)
-            if outcome.get("removed") is not True:
-                raise CommandError("VS Code did not safely remove the scoped launch tab")
-            try:
-                if file.stat().st_size == 0:
-                    file.unlink()
-            except FileNotFoundError:
-                pass
-        slot.content_evidence = PhaseEvidence(EvidenceState.VERIFIED, "Project and saved editor metadata verified; buffer contents not inspected")
-        return True
+            state = _request(window["endpoint"], "state")
+        except (CommandError, OSError):
+            return None
+        shown = _live_text_editors(state)
+        missing = [uri for uri in saved if uri not in shown]
+        if shown != last:
+            last, since = shown, time.monotonic()
+        return (state, missing) if not missing or time.monotonic() - since >= NATIVE_EDITOR_SETTLE else None
 
-    deferred = []
-
-    def placement_options(slot, *, initial=False):
-        options = {"require_local": not slot.launch_owned, "scoped": True} if workspace_switch else {}
-        if resume_only or retain_launch_record:
-            options.update(expected_pid=slot.selected["shell"].get("pid"), expected_epoch=resume_epoch,
-                           resume_only=resume_only, repair_normal=retain_launch_record)
-            if initial and previous_handoff:
-                options["previous_handoff"] = previous_handoff
-        return options
-
-    for index, item in enumerate(windows):
-        slot = types.SimpleNamespace(
-            index=index, item=item, identity=None, wide=False, target=None, selected=None, reused=False,
-            identified=False, reason="", place_error=None, attention=(), marker=None, marker_owned=False, launch_owned=False,
-            native_folder=False, launched=set(), native_settled=None, record=None,
-            identity_evidence=PhaseEvidence(), content_evidence=PhaseEvidence(),
-            placement_evidence=PhaseEvidence(EvidenceState.SKIPPED if no_place else EvidenceState.UNKNOWN))
+    answer = desk.wait(settled, steps.COMPANION_SECONDS)
+    if answer and answer[1]:
+        desk.check()
         try:
-            if time.monotonic() >= deadline:
-                raise CommandError("VS Code restoration deadline exceeded")
-            slot.target = item["placement"] if no_place else _target(item["placement"])
-            # Login matches the wide editor list that its content check also
-            # uses, so two windows without a folder cannot swap places; a
-            # workspace switch reopens text files only.
-            slot.wide = not workspace_switch
-            slot.identity = _identity(item, wide=slot.wide)
-            identity = slot.identity
-            target = slot.target
-            scope = item["user_data_dir"]
-            block_native = strict or scope in blocked_native_scopes
-            label = item["workspace_file"] or (item["folders"][0]["uri"] if item["folders"] else "empty editor")
-            report("running", f"VS Code window {index + 1}: checking {label}", index)
-            # A folder alone identifies its window, so Code restores that
-            # window's own editors; any extra file would suppress that. Only
-            # windows without a folder need the scoped launch marker.
-            slot.native_folder = workspace_switch and item["kind"] == "folder"
-            slot.launched = set()
-            if workspace_switch and not slot.native_folder:
-                slot.marker = _marker_for(switch_token, item["_native_id"])
-            recorded = None
-            if slot.native_folder or (workspace_switch and retain_launch_record):
-                # An earlier, unfinished On of this switch may already have launched
-                # the window; it is ours again only while it keeps its identity.
-                slot.record = _launch_record(switch_token, item["_native_id"])
-                recorded = _read_launch_record(slot.record)
-                if resume_only and recorded is None and (slot.record.exists() or slot.record.is_symlink()):
-                    raise CommandError("Previous VS Code launch record is invalid")
-                if recorded:
-                    slot.launched = {recorded}
+            _request(window["endpoint"], "restore-editors", timeout=8,
+                     payload={**_project_request(answer[0], window["instance"]), "editors": answer[1]})
+        except (CommandError, OSError):
+            pass  # the window is open; it is moved all the same
 
-            def owns_launch(window):
-                if (window["shell"]["id"], window["instance"]) in slot.launched:
-                    return not window.get("workspace_launch_markers") or (
-                        slot.marker and window.get("workspace_launch_markers") == [slot.marker[0]])
-                return (not (resume_only and recorded) and slot.marker
-                        and window.get("workspace_launch_markers") == [slot.marker[0]])
 
-            def candidates(*, only_owned=False):
-                return [window for window in current if window["instance"] not in claimed
-                        and _identity(window, wide=slot.wide) == identity
-                        and (not block_native or window["instance"] not in initial_instances
-                             or window["shell"]["workspace"] == target["workspace"]
-                             or (resume_only and owns_launch(window)))
-                        and (not workspace_switch or (
-                            window["shell"]["id"] not in excluded_windows and not window["shell"].get("sticky")
-                            and (owns_launch(window) or (
-                                 not only_owned and window["shell"]["workspace"] == target["workspace"]
-                                 and not window.get("workspace_launch_markers")
-                                 and _live_text_editors(window) == set(saved_text_editors(item))
-                                 and window.get("dirty_count") == 0))))]
-            matches = candidates()
-            if not matches:
-                _check_product_scope(item, current)
-            if (not workspace_switch and not block_native and not matches and scope not in started
-                    and not any(window["user_data_dir"] == scope for window in current)):
-                bootstrap = next((saved for saved in windows if saved["user_data_dir"] == scope
-                                  and saved.get("product", "code") == item.get("product", "code")
-                                  and saved["kind"] in {"empty", "untitled"}), item)
-                _verify_profile(bootstrap)
-                for folder in bootstrap["folders"]:
-                    _check_resource(folder["uri"], folder=True, deadline=deadline)
-                if bootstrap["kind"] == "workspace":
-                    _check_resource(bootstrap["workspace_file"], folder=False, deadline=deadline)
-                # Empty/untitled windows need native backup recovery. Prefer a
-                # no-target bootstrap for that scope, even if the first saved
-                # occurrence happens to be an ordinary folder window.
-                effect_possible = True
-                launch_graphical_service(_command(bootstrap, native=True, wide=slot.wide), "vscode-native-recovery")
-                started.add(scope)
-                current = observe_live(scope=scope,
-                                       reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index))
-                matches = candidates()
-            if not matches:
-                # Native recovery can add windows after the earlier sample.
-                # Reconcile those before launching another project, including
-                # companions still activating after a previous saved window.
-                current = observe_live(reporter=lambda message: report("running", f"VS Code window {index + 1}: {message}", index))
-                matches = candidates()
-            if resume_only:
-                owned = [window for window in matches if owns_launch(window)]
-                # A durable launch claim takes precedence over a coincidental
-                # same-project local editor, even when that claim is stale.
-                marker_claims = [window for window in current if slot.marker and
-                                 window.get("workspace_launch_markers") == [slot.marker[0]]]
-                if len(marker_claims) > 1 or (recorded and marker_claims and not owns_launch(marker_claims[0])):
-                    raise CommandError("Previous VS Code launch claims are ambiguous")
-                if recorded or marker_claims:
-                    matches = owned
-                elif previous_handoff:
-                    matches = _local_handoff_matches(matches, target, previous_handoff, deadline)
-                else:
-                    matches = []  # An unresolved launch needs positive ownership evidence.
-                if len(matches) != 1:
-                    raise CommandError("Previous VS Code restore has no unique verified window; no new editor was launched")
-            if not matches:
-                if block_native and item["kind"] not in {"folder", "workspace"}:
-                    raise CommandError("VS Code needs native recovery for this window; enable the parked workspace or finish its pending switch first")
-                _check_product_scope(item, current)
-                _verify_profile(item)
-                argv = _command(item, wide=slot.wide)  # the list that found no window
-                for folder in item["folders"]:
-                    _check_resource(folder["uri"], folder=True, deadline=deadline)
-                if item["kind"] == "workspace":
-                    _check_resource(item["workspace_file"], folder=False, deadline=deadline)
-                if (workspace_switch or block_native) and not any(window["user_data_dir"] == scope for window in current):
-                    _verify_scoped_cold_start(scope, **({"strict": True} if strict else {}))
-                if slot.native_folder:
-                    # `code --folder-uri` focuses a window that already shows
-                    # the folder, and the switch would then move that window.
-                    try:
-                        current = live.get(deadline, strict=False)
-                    except CompanionNotReady:
-                        pass
-                    shown = [window for window in current if _identity(window, wide=slot.wide) == identity]
-                    if shown:
-                        reason = ("VS Code already shows this folder in another window; close that window "
-                                  "before turning this one on" if any(
-                                      window["shell"]["workspace"] == target["workspace"] for window in shown) else
-                                  "VS Code already shows this folder in another window; close that window, or "
-                                  "move it to this workspace with exactly its saved tabs, before turning this one on")
-                        slot.attention = (reason,)
-                        raise CommandError(reason)
-                    snapshot = capture_shell(timeout=_remaining(deadline, 10))
-                    if not snapshot.get("available"):
-                        reason = "GNOME window state is unavailable; VS Code was not launched because its new window could not be told apart"
-                        slot.attention = (reason,)
-                        raise CommandError(reason)
-                    before_ids = {window["shell"]["id"] for window in current} | {
-                        window["id"] for window in matching_windows(snapshot)}
-                if slot.marker:
-                    file = slot.marker[1]
-                    effect_possible = True
-                    file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                    file.parent.chmod(0o700)
-                    try:
-                        fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-                    except FileExistsError:
-                        if file.is_symlink() or not file.is_file() or file.stat().st_size:
-                            raise CommandError("VS Code launch marker is no longer an empty file")
-                    else:
-                        os.close(fd)
-                    argv += ["--file-uri", file.as_uri()]
-                effect_possible = True
-                launch_graphical_service(argv, "vscode-project")
-                while time.monotonic() < deadline:
-                    try:
-                        current = live.get(deadline, strict=False, skip_busy=True)
-                    except CompanionNotReady:
-                        time.sleep(min(.2, max(0, deadline - time.monotonic())))
-                        continue
-                    if slot.native_folder:
-                        slot.launched = {(window["shell"]["id"], window["instance"]) for window in current
-                                         if window["shell"]["id"] not in before_ids}
-                    matches = candidates(only_owned=workspace_switch)
-                    if workspace_switch and len(matches) > 1:
-                        raise CommandError("Multiple VS Code windows match the scoped launch")
-                    if matches:
-                        break
-                    time.sleep(.2)
-                if not matches:
-                    raise CommandError("VS Code did not acknowledge the exact project/profile before timeout")
-            # Same-project windows are distinct occurrences. Prefer an already
-            # correctly placed occurrence; claim before placement even if it fails.
-            matches.sort(key=lambda window: (window["shell"].get("workspace") != target["workspace"], window["shell"].get("monitor") != target.get("monitor")))
-            selected = matches[0]
-            slot.reused = selected["instance"] in initial_instances
-            slot.launch_owned = bool(owns_launch(selected))
-            slot.marker_owned = bool(slot.marker and selected.get("workspace_launch_markers") == [slot.marker[0]])
-            if slot.record is not None and slot.launch_owned:
-                try:
-                    _write_launch_record(slot.record, selected["shell"]["id"], selected["instance"])
-                except OSError as error:
-                    raise CommandError(f"Cannot record the launched VS Code window: {error}") from error
-            slot.selected = selected
-            claimed.add(selected["instance"])
-            if advance(slot):
-                finish(slot)
-            else:
-                report("running", f"VS Code window {index + 1}: {slot.reason}; retrying after the other windows", restored)
-                deferred.append(slot)
-        except (CommandError, OSError, ValueError) as error:
-            conclude(slot, error)
-    # Busy companions are retried round-robin so one window cannot starve the others.
-    last_report = time.monotonic()
-    while deferred and time.monotonic() < deadline:
-        for slot in list(deferred):
-            try:
-                finished, error = advance(slot), None
-            except (CommandError, OSError, ValueError) as caught:
-                finished, error = True, caught
-            if finished:
-                deferred.remove(slot)
-                finish(slot, error)
-        if deferred and time.monotonic() - last_report >= 2:
-            last_report = time.monotonic()
-            for slot in deferred:
-                report("running", f"VS Code window {slot.index + 1}: {slot.reason}; still retrying", restored)
-        if deferred:
-            time.sleep(min(.2, max(0, deadline - time.monotonic())))
-    for slot in deferred:
-        # Nothing observes VS Code content after this stage, so a waiting phase
-        # would hold login finalization until the operation deadline. A busy
-        # companion ends as a retryable failure; its placement stays tracked.
-        busy = PhaseEvidence(EvidenceState.FAILED, slot.reason, True)
-        if slot.identified:
-            slot.content_evidence = busy
-        else:
-            slot.identity_evidence = busy
-        conclude(slot, CommandError(slot.reason))
-    if settling:
-        options = {slot.index: (slot.selected["shell"]["id"], slot.target, (
-            placement_options(slot))) for slot in settling}
-        try:
-            outcome = _keep_placements(options, deadline)
-        except (CommandError, OSError) as error:
-            outcome = dict.fromkeys(options, error)
-        for slot in settling:
-            error = outcome[slot.index]
-            if error is not None:
-                slot.place_error = error
-                slot.placement_evidence = PhaseEvidence(
-                    EvidenceState.WAITING if isinstance(error, PlacementPending) else EvidenceState.FAILED,
-                    str(error), True, getattr(error, "request_id", None))
-            conclude(slot)
-    if errors:
-        message = "; ".join(errors)
-        report("waiting" if waiting_only(evidence_results) else "failed", message, restored)
-        if no_effect():
-            raise ProviderEffectNotStarted(message, evidence_results)
-        raise ProviderRestoreError(message, evidence_results)
-    report("ready", f"Restored {restored} VS Code project window(s) on their saved workspaces and displays", len(windows))
-    return ProviderCount(restored, evidence_results)
+def _drop_marker(window: dict, marker: str, file: Path) -> None:
+    try:
+        state = _request(window["endpoint"], "state")
+        _request(window["endpoint"], "drop-launch-marker", marker,
+                 payload=_project_request(state, window["instance"]))
+        file.unlink()
+    except (CommandError, OSError, KeyError):
+        pass  # a leftover tab on an empty file does no harm
+
+
+def _label(item: dict) -> str:
+    if item["kind"] == "folder":
+        name = item["folders"][0]["name"]
+    elif item["kind"] == "workspace":
+        name = Path(unquote(urlsplit(item["workspace_file"]).path)).stem
+    else:
+        name = "untitled workspace" if item["kind"] == "untitled" else "empty window"
+    return f"{PRODUCT_LABELS[item.get('product', 'code')]} {name}"
+
+
+def _open(item: dict, saved: list[dict], label: str, desk: steps.Desktop) -> int:
+    live = desk.once("vscode.live", _LiveWindows)
+    if window := _take(desk, live, item):
+        return window["shell"]["id"]
+    _verify_profile(item)
+    for folder in item["folders"]:
+        _check_resource(folder["uri"], folder=True)
+    if item["kind"] == "workspace":
+        _check_resource(item["workspace_file"], folder=False)
+    _check_product_scope(item, [{"product": state.get("product") or "code", "user_data_dir": state["user_data_dir"]}
+                                for state in _states(time.monotonic() + 5, busy=[], tolerant=True)
+                                if isinstance(state.get("user_data_dir"), str)])
+    started = desk.once(("vscode", item.get("product", "code"), item["user_data_dir"]),
+                        lambda: _start_editor(desk, item, saved))
+    marker = file = None
+    window = _take(desk, live, item)
+    if window is None and started is not None and item["kind"] == "empty":
+        # Its identity is its editors, which the just started editor may still be reopening.
+        window = desk.wait(lambda: _take(desk, live, item), NATIVE_EDITOR_SETTLE)
+    if window is None:
+        if item["kind"] == "untitled" or (item["kind"] == "empty" and item.get("dirty_count")):
+            raise steps.NotDone(f"{label} did not open: the editor did not bring back its unsaved content")
+        # The editor shows a folder or workspace in one window only and would focus that one.
+        if item["kind"] != "empty":
+            ids = _look(desk, live, item)
+            if other := desk.elsewhere(lambda native: native["id"] in ids):
+                raise steps.NotDone(f"{label} is already open on {other}")
+        if started is not item or item["kind"] == "empty":
+            argv = _command(item)
+            if item["kind"] == "empty":
+                marker, file = _new_marker()
+                argv += ["--file-uri", file.as_uri()]
+            desk.check()
+            launch_graphical_service(argv, "vscode-project")
+
+        def appeared() -> int | None:
+            nonlocal window
+            window = _take(desk, live, item, marker)
+            return window["shell"]["id"] if window else None
+
+        desk.wait_window(appeared, label)
+    _reopen_editors(desk, window, item)
+    if marker:
+        _drop_marker(window, marker, file)
+    return window["shell"]["id"]
+
+
+def rows(record: dict | None, *, workspace: str | None = None) -> list[steps.Row]:
+    """The saved editor windows, each opened through its own row."""
+    if record is None:
+        return []
+    validate_vscode(record)
+    saved = record["windows"]
+    result = []
+    for index, item in enumerate(saved, 1):
+        if workspace and item["placement"]["workspace_name"] != workspace:
+            continue
+        label = _label(item)
+        result.append(steps.Row(f"vscode:{index}", label,
+                                tuple(sorted(PRODUCT_ALIASES[item.get("product", "code")])), item["placement"],
+                                partial(_open, item, saved, label)))
+    return result
