@@ -52,6 +52,9 @@ TEST_METHOD = '''
                 title: global.display.focus_window?.get_title() ?? null,
                 mode: new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'}).get_string('focus-new-windows'),
             });
+        else if (request.action === 'new-shell')
+            // The next login has a Shell of its own, without the leases of this one.
+            this._quiet.disable();
         else if (request.action === 'focus-title')
             global.display.list_all_windows().find(item => item.get_title() === request.title)
                 .activate(global.get_current_time());

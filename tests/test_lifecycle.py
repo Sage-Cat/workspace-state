@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fake_desktop import GAMES, MAIN, STUDY
 from lifecycle_fixture import LifecycleMixin
-from workspace_state import cli, desktop, lifecycle, login_status, session_ending, steps
+from workspace_state import cli, desktop, lifecycle, login_status, steps
 from workspace_state.lifecycle_store import StateError
 from workspace_state.util import CommandError
 
@@ -426,8 +426,7 @@ class LoginTests(LifecycleMixin, unittest.TestCase):
         def marker():
             if not ending.is_set() and "study" in self.store.opened():
                 ending.set()
-                self.assertEqual(["Study was not fully open, so its previous save is kept"],
-                                 self.controller.checkpoint(final=True)["notes"])
+                self.assertEqual({"notes": [], "error": None}, self.controller.checkpoint(final=True))
                 return "shutdown"
             return None
 
@@ -507,6 +506,31 @@ class SaveTests(LifecycleMixin, unittest.TestCase):
             self.assertEqual(digest, self.store.read(self.study)["checkpoint"])
             self.assertIsNone(self.controller.checkpoint(final=True)["error"])
         self.assertEqual({"slack": 1, "viber": 1}, self.saved(self.study))
+
+    def test_the_final_save_in_the_middle_of_a_switch(self):
+        self.show(1, "viber", GAMES)
+        self.open_session(games="active")
+        complete = self.store.read(self.games)["checkpoint"]
+        self.store.leave(["games"])
+        self.shell["windows"] = []
+        self.show(7, "slack", STUDY)
+        self.show(6, "telegramdesktop", MAIN)
+        self.open_session(main="active", study="active")
+        self.show(5, "discord", MAIN)
+        answers = []
+
+        def start(*arguments, **options):
+            answers.append(self.controller.checkpoint(final=True))
+            return self.launch(*arguments, **options)
+
+        self.starts["viber"] = [(8, {"workspace": GAMES})]
+        with patch.object(lifecycle.social_apps, "launch_graphical_service", side_effect=start):
+            self.assertEqual("ready", self.controller.apply({"study": "parked", "games": "active"})["state"])
+        self.assertEqual([{"notes": [], "error": None}], answers)
+        self.assertEqual({"telegram": 1, "discord": 1}, self.saved(self.main))
+        self.assertEqual({"slack": 1}, self.saved(self.study))
+        self.assertEqual(complete, self.store.read(self.games)["checkpoint"])
+        self.assertEqual("active", self.store.read(self.games)["desired"])
 
     def test_one_workspace_can_be_saved_and_a_closed_one_not(self):
         self.show(7, "slack", STUDY)

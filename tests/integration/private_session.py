@@ -23,6 +23,7 @@ sys.stdin.read()
 clear_marker()
 '''
 LAUNCHERS = ('gtk-launch', 'alacritty', 'codium', 'nemo', 'google-chrome')
+STARTED = 'WSCTL_FIXTURE_STARTED'
 APP_SLICE = f'user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice'
 
 
@@ -85,7 +86,8 @@ def bridge_systemd() -> None:
             with (root / 'launches').open('a') as log:
                 log.write(json.dumps(command) + '\n')
             with (root / 'apps.log').open('a') as log:
-                subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ, **environment})
+                subprocess.Popen(command, stdout=log, stderr=log,
+                                 env={**os.environ, **environment, STARTED: str(root)})
             return answer(arguments)
         return run_command(arguments, *args, **kwargs)
 
@@ -105,6 +107,18 @@ def bridge_systemd() -> None:
 
     for module in (lifecycle_force, lifecycle_runtime):
         module.cgroup, module.CGROUP_ROOT = cgroup, root / 'cgroup'
+
+
+def started(root: Path) -> set[int]:
+    """The processes of the apps that wsctl started in this private session."""
+    mark, found = f'{STARTED}={root}'.encode(), set()
+    for directory in Path('/proc').glob('[0-9]*'):
+        try:
+            if mark in (directory / 'environ').read_bytes().split(b'\0'):
+                found.add(int(directory.name))
+        except OSError:
+            pass
+    return found
 
 
 class Session:
@@ -198,17 +212,20 @@ class Session:
         self.until(lambda: self.control('focus')['title'] == OWN)
 
     def kill_apps(self) -> None:
-        """Ask every app to end, as systemd does, and kill what is left."""
+        """Ask every app to end, as systemd does, also one that has no window yet, and kill what is left."""
+        def left():
+            return {item['pid'] for item in self.apps()} | started(self.root)
+
         for number in (signal.SIGTERM, signal.SIGKILL):
-            for pid in {item['pid'] for item in self.apps()}:
+            for pid in left():
                 try:
                     os.kill(pid, number)
                 except ProcessLookupError:
                     pass
             deadline = time.monotonic() + 5
-            while self.apps() and time.monotonic() < deadline:
+            while left() and time.monotonic() < deadline:
                 time.sleep(.1)
-        assert not self.apps()
+        assert not left()
 
     @contextmanager
     def session_ending(self):
@@ -225,9 +242,11 @@ class Session:
         """The final save, the end of every app, and the runtime of a new login. `login` is one still under way."""
         with self.session_ending():
             saved = self.lifecycle('checkpoint', '--final')
-            if login:
-                self.finish(login, code=3)
+            if login:  # It begins no step any more, and systemd ends it with the session.
+                login.terminate()
+                self.finish(login, code=-signal.SIGTERM)
             self.kill_apps()
+        self.control('new-shell')
         self.new_login()
         return saved
 
