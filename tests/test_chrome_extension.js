@@ -206,9 +206,11 @@ async function testRefusedAddressKeepsItsPlace() {
 
 async function testPopupTakesItsPageWhenFinished() {
     reset();
-    const saved = savedWindow({type: 'popup', groups: [], tabs: [{url: 'https://example.test/app'}]});
+    const saved = savedWindow({type: 'popup', groups: [], tabs: [{url: 'https://example.test/app'}],
+        bounds: {left: 5, top: 5, width: 500, height: 400}});
     await restore(saved);
     assert.equal(createdWindows[0].type, 'popup');
+    assert.deepEqual([createdWindows[0].width, createdWindows[0].height], [500, 400]);
     assert.deepEqual(windows[0].tabs.map(tab => tab.url), [MARKER]);
     await finish({active_index: 0, url: saved.tabs[0].url});
     assert.deepEqual(windows[0].tabs.map(tab => tab.url), [saved.tabs[0].url]);
