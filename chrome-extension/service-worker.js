@@ -166,8 +166,10 @@ async function restoreWindow({window: saved, token}) {
     const type = saved.type === 'popup' ? 'popup' : 'normal';
     let marker = await findMarkerTab(token);
     if (!marker) {
+        // While Chrome builds a popup, it may put its own size over one that GNOME gives it.
+        const {width, height} = type === 'popup' && saved.bounds || {};
         const created = await chrome.windows.create(
-            {url: `${RESTORE_MARKER}${token}</title>`, focused: false, type});
+            {url: `${RESTORE_MARKER}${token}</title>`, focused: false, type, ...width && height && {width, height}});
         marker = created.tabs[0];
     }
     // A popup holds one tab, which takes its address when it is finished.
