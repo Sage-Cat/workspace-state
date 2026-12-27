@@ -83,6 +83,13 @@ TEST_METHOD = '''
                     return GLib.SOURCE_REMOVE;
                 });
             });
+        } else if (request.action === 'place-late-frame') {
+            // The application draws one more frame at its old size, then the focus changes.
+            const window = global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id);
+            this.PlaceWindow(JSON.stringify({id: request.id}), JSON.stringify(request.target));
+            const {x, y} = window.get_frame_rect();
+            window.move_frame(false, x, y);
+            window.activate(global.get_current_time());
         } else if (request.action === 'placed-next')
             return JSON.stringify(this._early);
         else throw new Error('unsupported test control');
@@ -316,6 +323,18 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         lands(early['id'], 1, 1, 'normal')
         assert moves(early['id']) == 1
         passed('placed-before-the-first-size')
+
+        # GNOME sends the old size again if a late frame of the application and a change
+        # of the focus come before the window takes the new one.
+        control('activate', workspace=0)
+        launch(log, WSCTL_FIXTURE_WINDOWS='1', WSCTL_FIXTURE_TITLE='Late fixture')
+        late = until(lambda: value if (value := window('Late fixture 1')) and value['geometry']['width'] else None)
+        control('focus-title', title=own['title'])
+        until(lambda: control('focus')['title'] == own['title'])
+        control('place-late-frame', id=late['id'], target=target(0, 1, 'normal'))
+        lands(late['id'], 0, 1, 'normal')
+        assert moves(late['id']) == 1
+        passed('a-focus-change-keeps-the-requested-size')
 
         answer = place(identifiers[0], {**target(0, 0, 'normal'), 'monitor': {**identities[2], 'connector': 'Gone-1',
                                                                              'serial': 'gone'}})
