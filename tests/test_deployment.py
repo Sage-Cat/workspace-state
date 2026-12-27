@@ -53,6 +53,18 @@ runtime = {destination="org.gnome.Shell", path="/org/sagecat/Tool", interface="o
                                                   'files = ["bin/*", "*.js", "metadata.json"]\n' + minimum)
         self.manifest.write_text(text)
 
+    def test_wsctl_stages_a_release(self):
+        environment = {**os.environ, 'HOME': str(self.locations.home), 'XDG_DATA_HOME': str(self.locations.data),
+                       'XDG_CONFIG_HOME': str(self.locations.config), 'XDG_STATE_HOME': str(self.locations.state),
+                       'XDG_RUNTIME_DIR': str(self.locations.runtime)}
+        command = [str(Path(__file__).parents[1] / 'bin/wsctl'), 'deployment', '--manifest', str(self.manifest),
+                   '--source-root', str(self.source.parent), 'stage']
+        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual((answer['components'], answer['installed']), (['tool'], False))
+        self.assertTrue((self.locations.releases / answer['revision'] / 'release.json').is_file())
+
     def test_min_version_refuses_an_older_component(self):
         self.require_version(18)
         with self.assertRaisesRegex(ValueError, 'must be version 19 or newer'):
