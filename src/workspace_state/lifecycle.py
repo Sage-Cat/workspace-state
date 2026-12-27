@@ -358,7 +358,7 @@ class Controller:
         newest: dict[str, str] = {}
         for workspace, snapshot in saves.items():
             for app, record in (snapshot.get("social_apps") or {}).items():
-                if record["windows"]:
+                if record["windows"] and not record.get("elsewhere"):
                     newest[app] = max(newest.get(app, ""), saved_at[workspace])
         return {(workspace, app) for workspace, snapshot in saves.items() for app in snapshot.get("social_apps") or ()
                 if app in apps and saved_at[workspace] < newest.get(app, "")}

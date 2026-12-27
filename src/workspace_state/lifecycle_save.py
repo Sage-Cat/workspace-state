@@ -286,6 +286,10 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
         for window_id, key in windows.items():
             if key and window_id not in reported | keep | empty and not external(workspace, native[window_id]):
                 unsaved[key] += 1
+        for app, record in (snapshot.get("social_apps") or {}).items():
+            # Tells an app with windows on several workspaces from one whose window has moved.
+            record["elsewhere"] = any(key == ("social_apps", app) and window_id not in windows
+                                      for window_id, key in apps.items())
         saved = {record["_native_id"]: position for position, (_, record) in enumerate(records(snapshot))}
         result[workspace.id] = Saved(snapshot, saved, [
             *_sentences(kept, "1 window keeps the content of the previous save",
