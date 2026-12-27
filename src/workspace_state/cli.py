@@ -2502,6 +2502,9 @@ def parser() -> argparse.ArgumentParser:
     tmux_unconfigure.add_argument("--config", help=argparse.SUPPRESS)
     tmux_unconfigure.set_defaults(func=cmd_tmux_unconfigure)
 
+    from .deployment import add_parser as add_deployment_parser
+    add_deployment_parser(sub)
+
     return result
 
 
