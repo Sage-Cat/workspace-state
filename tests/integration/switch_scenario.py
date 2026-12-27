@@ -54,7 +54,7 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
                         ['/usr/bin/alacritty', '--title', 'integration', '-e', 'tmux', 'attach-session', '-t',
                          '=integration:']):
             subprocess.Popen(command, stdout=log, stderr=log)
-    until(lambda: len(session.windows()) == 3)
+    until(lambda: sum(bool(item['geometry']['width']) for item in session.windows()) == 3)
     session.place(window(APP), TWO, 1, 'maximized', window(APP)['geometry_relative'])
     session.place(window('alacritty'), THREE, 2, 'normal', {'x': 40, 'y': 60, 'width': 600, 'height': 400})
     session.arrangement()

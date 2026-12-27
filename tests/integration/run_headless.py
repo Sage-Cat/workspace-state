@@ -209,7 +209,13 @@ def placement(root: Path, output: Path, call, until, processes, results) -> None
         # One window more than announced stands for one the user opens meanwhile.
         launch(log, WSCTL_FIXTURE_WINDOWS=str(len(SAVED) + 1))
         titles = [f'{TITLE} {number}' for number in range(1, len(SAVED) + 2)]
-        listed = until(lambda: found if all(found := [window(title) for title in titles]) else None)
+
+        def sized():
+            """Every window, once each has its first size: that is when the mover holds it."""
+            found = [window(title) for title in titles]
+            return found if all(item and item['geometry']['width'] for item in found) else None
+
+        listed = until(sized)
         *titles, extra = titles
         *listed, mine = listed
         # Several workspaces are expected, so every window waits on a hidden one.
