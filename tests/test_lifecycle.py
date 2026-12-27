@@ -169,6 +169,20 @@ class ApplyTests(LifecycleMixin, unittest.TestCase):
         self.assertEqual("ready", report["state"])
         self.assertEqual([(9, GAMES)], self.moves)
 
+    def test_an_app_with_windows_on_two_workspaces_opens_on_both_after_a_power_off_during_a_login(self):
+        self.show(7, "viber", STUDY)
+        self.show(8, "viber", GAMES)
+        self.open_session(study="active", games="active")
+        self.store.join(self.study, "opening", {})
+        with patch("workspace_state.lifecycle_save.snapshot_time", return_value="2030-01-01T00:00:00+00:00"):
+            self.assertIsNone(self.controller.checkpoint(final=True)["error"])
+        self.new_login()
+        self.store.clear_opened()
+        self.starts["viber"] = [(9, {}), (10, {})]
+        report = self.controller.apply({"study": "active", "games": "active"})
+        self.assertEqual("ready", report["state"])
+        self.assertEqual([STUDY, GAMES], sorted((name for _, name in self.moves), key=[STUDY, GAMES].index))
+
     def test_the_other_windows_of_a_workspace_that_an_app_left_keep_their_records(self):
         self.show(7, "discord", STUDY)
         self.show(6, "viber", STUDY)
