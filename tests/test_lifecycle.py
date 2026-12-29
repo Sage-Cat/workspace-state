@@ -583,11 +583,15 @@ class CommandTests(LifecycleMixin, unittest.TestCase):
         self.enterContext(patch.object(lifecycle.state_store, "config_path", return_value=Path(__file__)))
         self.enterContext(patch.object(lifecycle, "Store", return_value=self.store))
 
-    def run_command(self, *arguments):
+    def run_text(self, *arguments):
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(io.StringIO()):
             code = lifecycle.cmd_lifecycle(cli.parser().parse_args(["lifecycle", *arguments]))
-        return code, json.loads(output.getvalue())
+        return code, output.getvalue()
+
+    def run_command(self, *arguments):
+        code, text = self.run_text(*arguments)
+        return code, json.loads(text)
 
     def test_apply_takes_a_profile_or_states_and_answers_with_its_result(self):
         self.assertEqual("work", self.run_command("apply", "--profile", "work")[1]["profile"])
@@ -640,6 +644,57 @@ class CommandTests(LifecycleMixin, unittest.TestCase):
         self.assertEqual({old}, {row["digest"] for row in history if not row["current"]})
         self.assertEqual(0, self.run_command("recover", "study", old)[0])
         self.assertEqual([(9, STUDY)], self.moves)
+
+    def test_windows_shows_what_the_saves_hold_and_writes_nothing(self):
+        self.show(7, "slack", STUDY)
+        self.show(8, "viber", STUDY, state="normal")
+        self.open_session(study="active")
+        old = self.store.read(self.study)["checkpoint"]
+        self.shell["windows"] = self.shell["windows"][:1]
+        self.controller.checkpoint()
+
+        def files():
+            return {str(path): (path.stat().st_mtime_ns, path.is_file() and path.read_bytes())
+                    for path in [self.store.root, *self.store.root.rglob("*")]}
+
+        before = files()
+        with patch.object(desktop, "capture_shell", side_effect=AssertionError("reads files only")):
+            code, text = self.run_text("windows")
+            self.assertEqual((0, ["Main: no save yet", "Games: no save yet"]),
+                             (code, [line for line in text.splitlines() if "no save" in line]))
+            self.assertRegex(text, r"(?m)^Study: saved \d{4}-\d\d-\d\d \d\d:\d\d, windows: 1$")
+            self.assertRegex(text, r"(?m)^  Slack  Left, maximized$")
+            code, document = self.run_command("windows", "study", old, "--json")
+        self.assertEqual((0, 1, [old]), (code, document["version"], [row["digest"] for row in document["workspaces"]]))
+        self.assertEqual([("study/slack/1", "Slack", "maximized"), ("study/viber/1", "Viber", "normal")],
+                         [(window["id"], window["label"], window["place"]["state"])
+                          for window in document["workspaces"][0]["windows"]])
+        self.assertEqual(before, files())
+
+    def test_windows_names_a_save_that_it_cannot_read_and_shows_the_others(self):
+        self.show(7, "slack", STUDY)
+        self.show(8, "viber", GAMES)
+        self.open_session(study="active", games="active")
+        self.store._save_path(self.study, self.store.read(self.study)["checkpoint"]).unlink()
+        code, text = self.run_text("windows")
+        self.assertEqual(1, code)
+        self.assertIn("Study: a save of Study is missing\n", text)
+        self.assertIn("  Viber  Left, maximized\n", text)
+        for digest, message in (("../state", "name a save by its digest"), ("0" * 64, "is missing")):
+            code, text = self.run_text("windows", "games", digest)
+            self.assertEqual(1, code)
+            self.assertIn(message, text)
+        with self.assertRaisesRegex(StateError, "unknown workspace"):
+            self.run_command("windows", "missing")
+
+    def test_a_page_title_cannot_control_the_terminal(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        window = {"id": "slack/1", "app": "slack", "label": 'Chrome window "a\x1b]0;b\x07\nc"', "place": {},
+                  "content": {"tabs": [{}, {}]}}
+        with patch.object(lifecycle.lifecycle_save, "listed", return_value=[window]):
+            text = self.run_text("windows", "study")[1]
+        self.assertEqual('  Chrome window "a ]0;b  c"  no saved monitor, tabs: 2', text.splitlines()[1])
 
     def test_a_service_starts_only_in_an_open_workspace(self):
         app = lifecycle.state_store.Application("worker", "study", ("/usr/bin/sleep", "9"))

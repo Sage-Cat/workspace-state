@@ -7,8 +7,11 @@ from unittest.mock import patch
 
 from fake_desktop import GAMES, MAIN, STUDY, placement
 from lifecycle_fixture import LifecycleMixin
-from workspace_state import cli, lifecycle_kitty, lifecycle_save as save, social_apps, steps, storage, vscode
+from workspace_state import browser, cli, lifecycle_kitty, lifecycle_save as save, social_apps, steps, storage, vscode
 from workspace_state.util import CommandError
+
+
+CHROME_ROWS = browser.rows  # The pretend session has no Chrome.
 
 
 def editor(window_id, folder, workspace=STUDY):
@@ -185,6 +188,53 @@ class RowTests(LifecycleMixin, unittest.TestCase):
             self.assertEqual(expected, save.label({"app_ids": [app], "wm_class": "Fixture", "id": 1}))
         self.assertIsNone(save.app_of({"app_ids": ["discord"], "title": "Discord Updater", "id": 1}))
         self.assertTrue(social_apps.configured_apps())
+
+    def test_the_list_holds_every_saved_window_once(self):
+        editor_record = {"kind": "folder", "product": "code", "profile": {"id": "default", "name": "Default"},
+                         "user_data_dir": "/fixture/code", "placement": placement(),
+                         "folders": [{"uri": "file:///fixture/notes", "name": "notes"}], "_native_id": 4}
+        chrome = {"id": 31, "type": "normal", "focused": True, "workspace_index": 1, "workspace": STUDY,
+                  "monitor": {"index": 2, "connector": "HDMI-2", "product": "Left"}, "state": "maximized",
+                  "tabs": [{"url": "https://example.com/", "title": "Example", "active": True}], "groups": []}
+        app = {"running": True, "mode": "windowed"}
+        stopped = {"running": False, "mode": "stopped", "windows": []}
+        snapshot = {
+            "desktop": {"workspace_names": [MAIN, STUDY, GAMES]}, "sessions": [{"name": "draft", "windows": []}],
+            "terminals": [{"session": "draft", "placement": placement()}, {"session": "lost", "placement": None}],
+            "browsers": {"google_chrome": {"profiles": [{"profile": "First", "windows": [chrome]},
+                                                        {"profile": "Second", "windows": [chrome, chrome]}]}},
+            "file_manager": {"provider": "nemo", "desktop_id": "nemo.desktop", "windows": [
+                {"locations": ["file:///fixture/papers"], "active_tab": 0, "placement": placement()}]},
+            "vscode": {"provider": "vscode", "version": 2, "windows": [editor_record]},
+            "kitty_dashboards": {"provider": "kitty-dashboard", "version": 1, "windows": [
+                {"dashboard": {"profile": "default", "group": "study"}, "placement": placement(), "_native_id": 5}]},
+            "social_apps": {**{key: stopped for key in social_apps.APP_BY_ID},
+                            "slack": {**app, "windows": [placement()]},
+                            "viber": {**app, "windows": [placement(), placement(state="normal")]}}}
+        self.enterContext(patch.object(save.browser, "rows", CHROME_ROWS))
+
+        listed = save.listed(snapshot)
+
+        self.assertEqual(len([*save.records(snapshot)]), len(listed))
+        self.assertEqual(
+            {"terminals/1": "Terminal draft", "terminals/2": "Alacritty", "browsers/1": 'Chrome window "Example"',
+             "browsers/2": 'Chrome window "Example"', "browsers/3": 'Chrome window "Example"',
+             "file_manager/1": "Files papers", "vscode/1": "VS Code notes", "kitty_dashboards/1": "Kitty study",
+             "slack/1": "Slack", "viber/1": "Viber", "viber/2": "Viber"},
+            {window["id"]: window["label"] for window in listed})
+        windows = {window["id"]: window for window in listed}
+        self.assertEqual(["First", "Second", "Second"],
+                         [windows[f"browsers/{number}"]["content"]["profile"] for number in (1, 2, 3)])
+        self.assertEqual({"profile": "First", "type": "normal", "tabs": chrome["tabs"], "groups": []},
+                         windows["browsers/1"]["content"])
+        self.assertEqual({"dashboard": {"profile": "default", "group": "study"}},
+                         windows["kitty_dashboards/1"]["content"])
+        self.assertEqual({"session": "draft"}, windows["terminals/1"]["content"])
+        self.assertEqual(editor_record["folders"], windows["vscode/1"]["content"]["folders"])
+        self.assertEqual({"monitor": {"connector": "HDMI-2", "serial": "display-1", "product": "Left"},
+                          "geometry": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "state": "normal"},
+                         windows["viber/2"]["place"])
+        self.assertEqual({}, windows["terminals/2"]["place"])
 
 
 if __name__ == "__main__":
