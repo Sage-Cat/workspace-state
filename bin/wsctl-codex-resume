@@ -1,22 +1,10 @@
 #!/bin/sh
 set -u
 
-# Older callers put the startup-context flag first; normalize its
-# argv here while keeping the Python launcher UUID-first and shells unmodified.
-if [ "$#" -eq 2 ]; then
-  case "$1" in --startup-context=*) set -- "$2" "$1" ;; esac
+if [ "$#" -ne 1 ]; then
+  echo "wsctl: expected Codex UUID" >&2
+  exit 2
 fi
-
-case "$#" in
-  1) ;;
-  2)
-    case "$2" in --startup-context=*) ;; *) exit 2 ;; esac
-    ;;
-  *)
-    echo "wsctl: expected Codex UUID and optional startup context" >&2
-    exit 2
-    ;;
-esac
 
 session_id=${1:-}
 case "${session_id}" in

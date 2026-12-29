@@ -1,73 +1,13 @@
 """What tells Chrome windows apart, and the evidence a kept capture carries."""
 from __future__ import annotations
 
-from datetime import datetime
-import hashlib
-import json
 import re
 from collections import Counter
 from urllib.parse import unquote_to_bytes
 
-from .provider_results import ADVISORY_PREFIX
 
 # Pages Chrome does not bring back on its own.
 _BLANK_PAGES = frozenset({"chrome://newtab", "chrome://new-tab-page", "chrome://whats-new"})
-
-
-class ReconciliationRequired(RuntimeError):
-    pass
-
-
-def reject(reason):
-    raise ReconciliationRequired(reason)
-
-
-def _plain(value):
-    # A filtered login snapshot carries sets of profile names.
-    if isinstance(value, (set, frozenset)):
-        return sorted(value)
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False, default=_plain).encode()).hexdigest()
-
-
-def window_signature(window, *, ignore_group_collapse=False):
-    """Ignore runtime/ordinal IDs, titles and focus, never content or group membership."""
-    if (not isinstance(window, dict) or window.get("type") not in {"normal", "popup"}
-            or type(window.get("incognito")) is not bool):
-        reject("invalid window evidence")
-    tabs, groups = window.get("tabs"), window.get("groups")
-    if not isinstance(tabs, list) or not tabs or not isinstance(groups, list):
-        reject("incomplete tab/group evidence")
-    descriptors = {}
-    for group in groups:
-        if (not isinstance(group, dict) or not isinstance(group.get("id"), str)
-                or group["id"] in descriptors
-                or not isinstance(group.get("title"), str)
-                or not isinstance(group.get("color"), str) or not group["color"]
-                or type(group.get("collapsed")) is not bool):
-            reject("ambiguous group identity")
-        members = [i for i, tab in enumerate(tabs) if isinstance(tab, dict)
-                   and tab.get("group") == group["id"]]
-        if not members or any(tabs[i].get("pinned") for i in members):
-            reject("invalid group membership")
-        descriptors[group["id"]] = [members, group.get("title", ""),
-                                     group.get("color"),
-                                     False if ignore_group_collapse else bool(group.get("collapsed"))]
-    content = []
-    for tab in tabs:
-        if (not isinstance(tab, dict) or not isinstance(tab.get("url"), str) or not tab["url"]
-                or type(tab.get("pinned")) is not bool):
-            reject("missing tab URL")
-        group = tab.get("group")
-        if group is not None and group not in descriptors:
-            reject("missing group evidence")
-        content.append([tab["url"], bool(tab.get("pinned")), descriptors.get(group)])
-    return json.dumps([window["type"], bool(window.get("incognito")), content],
-                      separators=(",", ":"), ensure_ascii=False)
 
 
 def _form_decode(text):
@@ -110,10 +50,6 @@ def same_restored_url(saved, found):
     return before is not None and after is not None and before[0] == after[0] and after[1] <= before[1]
 
 
-def browser_state(snapshot):
-    return snapshot.get("browsers", {}).get("google_chrome", snapshot.get("chrome", {}))
-
-
 def _content(urls):
     return [url for url in urls if url.rstrip("/").lower() not in _BLANK_PAGES] or urls
 
@@ -154,42 +90,3 @@ def pair_windows(saved, open_windows):
         if key not in result and window_id not in result.values():
             result[key] = window_id
     return result
-
-
-def _timestamp(value):
-    if not isinstance(value, str):
-        raise ValueError("missing capture time")
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if stamp.tzinfo is None:
-        raise ValueError("unscoped capture time")
-    return stamp
-
-
-# Periodic checkpoints run every five minutes. A Chrome recipe that was retained
-# while capture failed for six cycles has survived more than a transient browser
-# or compositor hiccup, so restoration and `wsctl show` stop presenting it as
-# current.
-STALE_RECIPE_SECONDS = 30 * 60
-
-
-def stale_recipe_message(snapshot):
-    """Describe a Chrome recipe that capture could not refresh for too long.
-
-    The lag is measured at the moment the snapshot was published, not at the
-    moment it is read: the last good capture before a logout stays current for
-    the whole night, and only a failure that lasted while the desktop was in
-    use counts.
-    """
-    records = snapshot.get("category_provenance")
-    record = records.get("browsers") if isinstance(records, dict) else None
-    if not isinstance(record, dict) or record.get("state") != "retained":
-        return None
-    try:
-        lag = (_timestamp(snapshot.get("created_at")) - _timestamp(record.get("captured_at"))).total_seconds()
-    except ValueError:
-        return None
-    if lag < STALE_RECIPE_SECONDS:
-        return None
-    reason = record.get("retained_reason") or "capture was incomplete"
-    return (f"{ADVISORY_PREFIX}lagged {int(lag // 3600)} h {int(lag % 3600 // 60)} min "
-            f"behind the desktop when it was saved: the last capture failed ({reason})")

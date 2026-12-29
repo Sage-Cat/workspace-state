@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .desktop import capture_shell, workspace_names
 from .tmux_names import (
     read_pane_names, read_pane_rename_policy, read_pane_tab_id, read_window_names,
     tmux_runtime_identity,
@@ -232,12 +231,6 @@ def _open_rollout_sessions(pid: int, *, proc_root: Path = Path("/proc")) -> set[
     return sessions
 
 
-def _session_from_open_files(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
-    """Read the one root conversation owned by a live Codex process."""
-    sessions = _open_rollout_sessions(pid, proc_root=proc_root)
-    return next(iter(sessions)) if len(sessions) == 1 else None
-
-
 def _explicit_resume_uuid(argv: list[bytes]) -> str | None:
     """Recognize the canonical resume grammar, never UUIDs embedded in prompts.
 
@@ -281,17 +274,9 @@ def codex_for_pane(pane_pid: int, cwd: str, *, proc_root: Path = Path("/proc"),
                 # A serialized restore may still be waiting for its directory
                 # or startup gate. Its exact UUID must survive a checkpoint,
                 # although it is not evidence of a resumed conversation yet.
-                if len(argv) in {4, 5} and argv[1:3] == [b"-m", b"workspace_state.codex_resume"]:
+                if len(argv) == 4 and argv[1:3] == [b"-m", b"workspace_state.codex_resume"]:
                     identity = argv[3].decode(errors="replace")
-                    valid_context = len(argv) == 4
-                    if len(argv) == 5:
-                        from .codex_resume import decode_startup_context
-                        try:
-                            decode_startup_context(argv[4].decode("ascii"))
-                            valid_context = True
-                        except (ValueError, UnicodeError):
-                            pass
-                    if UUID_RE.fullmatch(identity) and valid_context:
+                    if UUID_RE.fullmatch(identity):
                         wrapper = identity
                 if wrapper is None:
                     continue
@@ -392,17 +377,6 @@ def codex_for_pane(pane_pid: int, cwd: str, *, proc_root: Path = Path("/proc"),
         return {"pid": owner["pid"], "session_id": session_id,
                 "confidence": "command-line" if owner["resume"] else "restore-wrapper",
                 "start_ticks": str(owner["process"].start_ticks)}
-    if pane_id and proc_root == codex_resume.PROC_ROOT:
-        # An explicitly collected status remains evidence only while its
-        # complete native view and foreground process chain are unchanged.
-        # This path is passive; automatic capture never enters /status.
-        from .native_status_evidence import passive_identity
-        verified = [record for candidate in candidates if candidate["interactive"]
-                    if (record := passive_identity(candidate["pid"], pane_id)) is not None]
-        if len(verified) > 1:
-            return unresolved("conflicting-status-views")
-        if verified:
-            return verified[0]
     # Directory contents and nearby creation times cannot bind independent
     # fresh clients to immutable UUIDs, especially with a shared app-server.
     return unresolved("unknown")
@@ -483,10 +457,7 @@ def snapshot_time() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def capture(*, shell: dict[str, Any] | None = None, names: list[str] | None = None,
-            deck_routes: set[str] | None = None) -> dict[str, Any]:
-    shell = capture_shell() if shell is None else shell
-    names = workspace_names() if names is None else names
+def capture(shell: dict[str, Any], names: list[str], *, deck_routes: set[str] | None = None) -> dict[str, Any]:
     shell_windows = {int(w.get("pid", -1)): w for w in shell.get("windows", [])}
     tmux_errors: list[str] = []
     deck_managed = deck_routes is not None
@@ -622,3 +593,20 @@ def capture(*, shell: dict[str, Any] | None = None, names: list[str] | None = No
         # Warnings, not errors: the snapshot is complete and safe to publish.
         result["capture_warnings"] = {"conversations": conversation_warnings}
     return result
+
+
+def capture_terminal_state(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
+    """The tmux sessions, the Alacritty windows that show them and the Agent Deck conversations."""
+    from . import agent_deck
+    if not agent_deck.enabled():
+        return capture(shell, names)
+    routes: set[str] = set()
+    unverified: dict[tuple[str, str], str] = {}
+    inventory = agent_deck.inventory(visible_routes=routes, unverified=unverified)
+    snapshot = capture(shell, names, deck_routes=routes)
+    snapshot["agent_deck"] = inventory
+    if unverified:
+        snapshot.setdefault("capture_warnings", {})["agent_deck"] = [
+            {"row": row, "reason": unverified[(row["profile"], row["id"])]}
+            for row in inventory["sessions"] if (row["profile"], row["id"]) in unverified]
+    return snapshot

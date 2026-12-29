@@ -1,17 +1,16 @@
 """Private, host-specific settings kept outside the public source.
 
 `${XDG_CONFIG_HOME:-~/.config}/workspace-state/host.toml` lists the network
-drives that the login finalizer starts and the file manager and VS Code wait
-for. A missing file means no drives and is not an error. An invalid file also
-yields no drives, but carries the exact reason so the login reports it as a
-failed stage and `doctor` shows it; reading never raises.
+drives that the file manager and VS Code wait for. A missing file means no drives
+and is not an error. An invalid file also yields no drives, but carries the exact
+reason, which `wsctl deployment status` shows; reading never raises.
 
     [[drives]]
     stage = "drive-a"                      # stage id: lower case, digits, dashes
-    label = "Drive A"                      # text shown in the HUD
+    label = "Drive A"                      # text for people
     unit = "example-drive-a.service"       # user unit that mounts it
     mountpoint = "/home/user/Drives/drive-a"
-    start = true                           # optional; false: gate on it, never start it
+    start = true                           # optional; false: another program mounts it
 """
 from __future__ import annotations
 
@@ -145,7 +144,7 @@ def is_storage_path(path: Path) -> bool:
     return any(path.is_relative_to(root) for root in storage_roots())
 
 
-RESTORE_DROPIN = "50-workspace-restore.conf"
+RESTORE_DROPIN = "50-workspace-restore.conf"  # older releases held a drive back until the restore had ended
 SHUTDOWN_DROPIN = "60-shutdown-unmount.conf"
 _OWN_DROPINS = (RESTORE_DROPIN, SHUTDOWN_DROPIN)
 
@@ -182,7 +181,7 @@ def remove_dropins(destination: Path, keep: frozenset[str] = frozenset()) -> lis
 
 
 def install_dropins(systemd_directory: Path, destination: Path, config: HostConfig | None = None) -> list[str]:
-    """Write the restore gate and the shutdown unmount for every started drive.
+    """Write the shutdown unmount for every started drive, and remove the gate of older releases.
 
     Without a host file nothing is installed and nothing is removed. With one,
     drop-ins of units no longer listed are removed.
@@ -192,12 +191,11 @@ def install_dropins(systemd_directory: Path, destination: Path, config: HostConf
         raise ValueError(config.error)
     if not config.present:
         return []
-    restore = (systemd_directory / "post-workspace-drive.conf").read_text()
     template = (systemd_directory / "drive-shutdown.conf.in").read_text()
     units = []
     for drive in config.started:
         directory = destination / f"{drive.unit}.d"
-        _write(directory / RESTORE_DROPIN, restore)
+        (directory / RESTORE_DROPIN).unlink(missing_ok=True)
         _write(directory / SHUTDOWN_DROPIN, template.replace("@MOUNTPOINT@", str(drive.mountpoint)))
         units.append(drive.unit)
     remove_dropins(destination, frozenset(units))

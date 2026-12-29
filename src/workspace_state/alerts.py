@@ -61,6 +61,7 @@ CODE_SEVERITIES = {
     "plugin-runtime-error": "error",
 }
 
+
 def severity_for(code: str) -> str:
     return CODE_SEVERITIES.get(code, "warning")
 
@@ -389,10 +390,7 @@ def probe(source: dict[str, Any], since: float | None) -> dict[str, Any]:
     if active == "inactive" and source["expected"] == "on-demand" and not props.get("InvocationID"):
         outcome["health"] = "unknown"  # A default Result=success does not prove the job ran.
     state_token = ":".join(props.get(key, "") for key in ("InvocationID", "Result", "ActiveState", "ExecMainStatus"))
-    if active == "failed" or (result_state not in {"success", "unknown", ""} and not disabled):
-        if source.get("host") == "local" and source.get("unit") == "wsctl-login-finalize.service":
-            # A failed login finalizer is a startup warning, not a pinned blocker.
-            outcome["severities"] = {"service-failed": "warning"}
+    if active == "failed" or (result_state not in {"success", "exec-condition", "unknown", ""} and not disabled):
         outcome["issues"].append(("service-failed", state_token, "", detail))
     elif active == "active" or (source["expected"] == "on-demand" and result_state == "success" and props.get("InvocationID")):
         outcome["resolved"].extend(["service-failed", "service-unavailable", "restart-loop"])
@@ -553,8 +551,7 @@ def _scan(sources, *, lookback_hours=0):
             for code in outcome["resolved"]:
                 resolve(db, source["id"], code)
             for code, token, at, detail in outcome["issues"]:
-                record(db, source["id"], code, outcome.get("messages", {}).get(code, MESSAGES[code]), detail, token=token, at=at, condition=not at,
-                       severity=outcome.get("severities", {}).get(code))
+                record(db, source["id"], code, outcome.get("messages", {}).get(code, MESSAGES[code]), detail, token=token, at=at, condition=not at)
             db.execute("UPDATE sources SET health=?,checked_at=?,coverage=?,detail=?,since=? WHERE id=?", (
                 outcome["health"], outcome["checked_at"], outcome["coverage"], safe_text(outcome["detail"]), outcome["since"], source["id"],
             ))

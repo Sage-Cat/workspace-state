@@ -1,8 +1,4 @@
-"""GNOME session client that runs the final save of the workspace lifecycle.
-
-The base client provides the one bounded process group of the save and the
-GNOME and logind protocol, including a cancelled power-off.
-"""
+"""The service that keeps the session client of the final save while a login lasts."""
 from __future__ import annotations
 
 import argparse
@@ -11,11 +7,11 @@ import signal
 import socket
 import sys
 
-from . import gnome_session as session, lifecycle_store
+from . import gnome_session as session, lifecycle_store, operations
+from .login_status import runtime_root
 
 Gio = session.Gio
 GLib = session.GLib
-APP_ID = "org.sagecat.WorkspaceState.LifecycleCheckpoint"
 
 
 def _check_enabled() -> bool:
@@ -24,38 +20,6 @@ def _check_enabled() -> bool:
         return True
     print("wsctl: lifecycle mode is disabled", flush=True)
     return False
-
-
-class LifecycleShutdownClient(session.GnomeSessionClient):
-    def register(self) -> None:
-        # The coordinator lock keeps this marker and the delay inhibitor to one client.
-        session.clear_marker()
-        self._acquire_delay_inhibitor()
-        result = self.connection.call_sync(
-            session.SESSION_BUS_NAME,
-            session.SESSION_OBJECT,
-            session.SESSION_INTERFACE,
-            "RegisterClient",
-            GLib.Variant("(ss)", (APP_ID, os.environ.get("DESKTOP_AUTOSTART_ID", ""))),
-            GLib.VariantType.new("(o)"),
-            Gio.DBusCallFlags.NONE,
-            5000,
-            None,
-        )
-        self.client_path = str(result.unpack()[0])
-        self.subscription_id = self.connection.signal_subscribe(
-            session.SESSION_BUS_NAME, session.CLIENT_INTERFACE, None,
-            self.client_path, None, Gio.DBusSignalFlags.NONE, self._on_signal, None,
-        )
-        if self._system_connection is not None:
-            self._prepare_subscription_id = self._system_connection.signal_subscribe(
-                session.LOGIN1_BUS_NAME, session.LOGIN1_MANAGER_INTERFACE, "PrepareForShutdown",
-                session.LOGIN1_OBJECT, None, Gio.DBusSignalFlags.NONE, self._on_prepare_for_shutdown, None,
-            )
-        print("wsctl: lifecycle final checkpoint is armed", flush=True)
-
-    def _final_save_command(self) -> list[str]:
-        return [str(self.bin_dir / "wsctl"), "lifecycle", "checkpoint", "--auto", "--final"]
 
 
 def _notify_ready() -> None:
@@ -73,7 +37,7 @@ def _run_client() -> int:
     loop = GLib.MainLoop()
     connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     system_connection = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-    client = LifecycleShutdownClient(
+    client = session.GnomeSessionClient(
         connection, loop, session._bin_dir(),
         delay_inhibitor=session.DelayInhibitor(system_connection),
         system_connection=system_connection,
@@ -100,9 +64,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if args.check else 0
         if args.check:
             return 0
-        # No GNOME or system-bus side effects before taking the same lock used
-        # by the legacy GNOME session client and the former save-only client.
-        with session.operations.coordinator_lock(session.status_path().parent / "coordinator.lock"):
+        # No GNOME or system-bus side effects before taking the lock that the
+        # coordinator of an older release holds as well.
+        with operations.coordinator_lock(runtime_root() / "coordinator.lock"):
             if not _check_enabled():
                 return 0
             return _run_client()

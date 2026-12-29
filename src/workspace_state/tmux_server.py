@@ -20,7 +20,6 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from . import operations
 from .util import CommandError, run
 
 SCOPE_TIMEOUT_SECONDS = 15.0
@@ -270,13 +269,6 @@ def _created_by(name: str, nonce: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == nonce
 
 
-def _check_abort() -> None:
-    context = operations.current()
-    if context is not None and context.mode == "startup":
-        from .startup_control import check_abort
-        check_abort(context)
-
-
 def _direct(command: list[str]) -> str:
     try:
         result = subprocess.run(
@@ -313,7 +305,6 @@ def new_session(arguments: Iterable[str]) -> str:
         command += [";", "set-option", "-t", f"={name}:", "@wsctl-created", nonce]
     if server_running():
         return run(command, env=client_environment())
-    _check_abort()
     systemd_run = shutil.which("systemd-run")
     if systemd_run is None:
         print("wsctl: systemd-run is unavailable; the tmux server starts directly",

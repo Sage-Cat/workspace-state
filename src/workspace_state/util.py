@@ -46,13 +46,6 @@ def environment_path(name: str, default: object) -> Path:
     return checked_path(value if value else default, name)
 
 
-def checked_component(value: object, label: str = "path component") -> str:
-    """One directory-name part: text without separators, never an object's repr."""
-    if not isinstance(value, str) or not value or "/" in value or "\0" in value or value in {".", ".."}:
-        raise TypeError(f"{label} must be a plain non-empty str, not {type(value).__name__}")
-    return value
-
-
 # The CPU weight of the workspace that the running step opens a window for.
 LAUNCH_CPU_WEIGHT: ContextVar[int | None] = ContextVar("launch_cpu_weight", default=None)
 
@@ -69,11 +62,6 @@ def launch_graphical_service(
     until that remaining cgroup is empty instead of killing those children
     when the original main PID moves away.
     """
-    from . import operations
-    context = operations.current()
-    if context is not None and context.mode == "startup":
-        from .startup_control import check_abort
-        check_abort(context)
     command = list(args)
     # Derive the helper from the same immutable package as this launcher; a
     # next-login release switch must not replace a running unit's stop logic.
@@ -135,19 +123,6 @@ def workspace_launch_matches(pid: int, token: str) -> bool:
 def run(args: Iterable[str], *, check: bool = True, timeout: float = 10,
         env: dict[str, str] | None = None) -> str:
     command = list(args)
-    from . import operations
-    context = operations.current()
-    # Read-only capture and cleanup remain available to a later shutdown,
-    # even when a long-lived tmux environment retains startup authority.
-    executable = Path(command[0]).name if command else ""
-    verb_index = 3 if executable == "tmux" and command[1:3] == ["-L", "default"] else 1
-    verb = command[verb_index] if len(command) > verb_index else ""
-    restores = ((executable == "gnome-winctl" and verb in {"place", "expect"}) or
-                (executable == "tmux" and verb in {"new-session", "new-window", "split-window",
-                    "respawn-pane", "respawn-window", "send-keys", "select-layout"}))
-    if context is not None and context.mode == "startup" and restores:
-        from .startup_control import check_abort
-        check_abort(context)
     try:
         result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as error:

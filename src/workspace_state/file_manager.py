@@ -55,16 +55,6 @@ def _local_folder(uri: str) -> Path | None:
     return Path(posixpath.normpath(unquote(parsed.path))) if parsed.scheme == "file" else None
 
 
-def needs_storage(record: dict | None) -> bool:
-    """Pure classifier: never touch an unavailable FUSE mount during startup."""
-    for window in (record or {}).get("windows", []):
-        for uri in window.get("locations", []):
-            folder = _local_folder(uri)
-            if folder is None or host_config.is_storage_path(folder):
-                return True
-    return False
-
-
 def validate_file_manager(record: Any) -> None:
     if not isinstance(record, dict) or record.get("provider") != "nemo" or record.get("desktop_id") != "nemo.desktop":
         raise ValueError("Unsupported default file manager checkpoint (expected Nemo)")
@@ -134,7 +124,7 @@ class _LiveWindows:
     def __init__(self):
         self.ids: dict[tuple[int, int], int] = {}
 
-    def get(self, *, strict: bool = True) -> list[dict]:
+    def get(self) -> list[dict]:
         shell = capture_shell()
         if not shell.get("available"):
             raise CommandError("Cannot inspect Nemo: GNOME window state is unavailable")
@@ -176,8 +166,6 @@ class _LiveWindows:
             window = next((value for value in visible if value["id"] == wid and value.get("pid") == pid), None)
             if window and item.get("complete"):
                 result.append(dict(item, pid=pid, shell=window))
-        if strict and {item["shell"]["id"] for item in result} != {window["id"] for window in visible}:
-            raise CommandError("Nemo cannot capture every tab/window yet (loading or split-pane view); checkpoint not replaced")
         return result
 
 
@@ -185,20 +173,15 @@ def _marker_directory() -> Path:
     return runtime_home() / "workspace-state" / "workspace-launches"
 
 
-def capture_file_manager(shell: dict, *, include_native_ids: bool = False,
-                         native_window_ids: frozenset[int] | None = None) -> dict:
+def capture_file_manager(shell: dict, native_window_ids: frozenset[int]) -> dict:
     if not shell.get("available"):
         raise CommandError("Cannot capture default file manager: GNOME window state is unavailable")
     record = {"provider": "nemo", "desktop_id": "nemo.desktop", "windows": []}
-    expected = {window["id"] for window in matching_windows(shell)}
-    if native_window_ids is not None:
-        expected.intersection_update(native_window_ids)
+    expected = {window["id"] for window in matching_windows(shell)} & native_window_ids
     if not expected:
         return record
     names = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
-    live = _LiveWindows()
-    windows = (live.get() if native_window_ids is None else
-               [item for item in live.get(strict=False) if item["shell"]["id"] in expected])
+    windows = [item for item in _LiveWindows().get() if item["shell"]["id"] in expected]
     if {item["shell"]["id"] for item in windows} != expected:
         raise CommandError("Nemo windows changed while saving; retry the checkpoint")
     for item in windows:
@@ -206,30 +189,11 @@ def capture_file_manager(shell: dict, *, include_native_ids: bool = False,
         placement = {key: window.get(key) for key in PLACEMENT_KEYS}
         placement["workspace_name"] = names.get(window.get("workspace"))
         saved = {"locations": locations, "active_tab": min(item["active_tab"], len(locations) - 1),
-                 "title": window.get("title", ""), "placement": placement}
-        if include_native_ids:
-            saved["_native_id"] = window["id"]
-            saved["_nemo_native_id"] = item["id"]
-            saved["_nemo_pid"] = item["pid"]
+                 "title": window.get("title", ""), "placement": placement,
+                 "_native_id": window["id"], "_nemo_native_id": item["id"], "_nemo_pid": item["pid"]}
         record["windows"].append(saved)
     validate_file_manager(record)
     return record
-
-
-def verify_switch_close(saved: dict) -> None:
-    state = _bridge("GetState")
-    current = [item for item in state.get("windows", ()) if item.get("id") == saved["_nemo_native_id"]]
-    if (state.get("pid") != saved["_nemo_pid"] or len(current) != 1 or not current[0].get("complete")
-            or current[0].get("locations") != saved["locations"] or current[0].get("active_tab") != saved["active_tab"]):
-        raise CommandError("Nemo tabs changed; the window was left open")
-
-
-def _default_is_nemo() -> bool:
-    try:
-        result = subprocess.run(["xdg-mime", "query", "default", "inode/directory"], capture_output=True, text=True, timeout=3)
-        return result.returncode == 0 and result.stdout.strip() == "nemo.desktop"
-    except (OSError, subprocess.TimeoutExpired):
-        return False
 
 
 def _storage_mount(uri: str) -> tuple[Path, str] | None:
@@ -302,7 +266,7 @@ def _finish_tabs(item: dict, saved: dict) -> None:
 def _open(saved: dict, label: str, live: _LiveWindows, desk: Desktop) -> int:
     def read() -> list[dict]:
         with desk.turn("nemo-bridge"):  # Window identification marks titles for a moment.
-            return live.get(strict=False)
+            return live.get()
 
     def take(items: list[dict], shows: Callable[[dict], bool]) -> tuple[int, dict] | None:
         found = {item["shell"]["id"]: item for item in items if shows(item)}
@@ -346,7 +310,7 @@ def _label(saved: dict) -> str:
     return f"Files {name or urlsplit(uri).scheme}"
 
 
-def rows(record: dict | None, *, workspace: str | None = None) -> list[Row]:
+def rows(record: dict | None) -> list[Row]:
     """The saved file manager windows with their folder tabs."""
     if record is None:
         return []
@@ -354,5 +318,4 @@ def rows(record: dict | None, *, workspace: str | None = None) -> list[Row]:
     live = _LiveWindows()
     return [Row(f"nemo:{index}", _label(saved), tuple(sorted(ALIASES)), saved["placement"],
                 partial(_open, saved, _label(saved), live))
-            for index, saved in enumerate(record["windows"], 1)
-            if not workspace or saved["placement"]["workspace_name"] == workspace]
+            for index, saved in enumerate(record["windows"], 1)]

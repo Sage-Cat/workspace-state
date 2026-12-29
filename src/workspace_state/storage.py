@@ -1,75 +1,16 @@
 from __future__ import annotations
 
-import fcntl
-import json
-import os
-import time
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-from .util import atomic_json, data_home
 from .social_apps import validate_social_apps
 from .file_manager import validate_file_manager
 from .vscode import validate_vscode
 from .tmux_names import validate_pane_names
-from .checkpoint import migrate, keep_generation, newer_version
-
-SNAPSHOT_NAME = "current"
-
-
-def path_for() -> Path:
-    """Return the one canonical workspace-state recipe."""
-    return data_home() / "snapshots" / f"{SNAPSHOT_NAME}.json"
+from .checkpoint import migrate
 
 
 class StateBusy(RuntimeError):
     """Another save holds the state lock and the caller chose not to wait."""
-
-
-@contextmanager
-def state_lock(*, wait: bool = True) -> Iterator[None]:
-    """Serialize capture-through-publication across manual and hook saves."""
-    root = data_home()
-    root.mkdir(parents=True, exist_ok=True)
-    root.chmod(0o700)
-    path = root / "state.lock"
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise StateBusy("another workspace save is running") from error
-        yield
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def capture_lock(*, wait: bool = True, timeout: float | None = None) -> Iterator[None]:
-    """Serialize desktop captures; VS Code and Nemo capture mark live windows.
-
-    `timeout` bounds the wait; a checkpoint holds this lock only while it
-    captures.
-    """
-    root = data_home()
-    root.mkdir(parents=True, exist_ok=True)
-    root.chmod(0o700)
-    descriptor = os.open(root / "capture.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-    deadline = None if timeout is None else time.monotonic() + timeout
-    try:
-        while True:
-            blocking = wait and deadline is None
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as error:
-                if not wait or time.monotonic() >= deadline:
-                    raise StateBusy("another workspace capture is running") from error
-                time.sleep(0.1)
-        yield
-    finally:
-        os.close(descriptor)
 
 
 def validate(snapshot: dict[str, Any]) -> None:
@@ -205,74 +146,3 @@ def validate(snapshot: dict[str, Any]) -> None:
                     )
     from .pending import validate as validate_pending
     validate_pending(snapshot)
-
-
-def save(snapshot: dict[str, Any]) -> Path:
-    from .lifecycle_store import configured as lifecycle_configured
-    if lifecycle_configured():
-        raise ValueError("legacy checkpoint publication is fenced by Workspace Lifecycle Manager")
-    path = path_for()
-    value = migrate(snapshot)
-    value["name"] = SNAPSHOT_NAME
-    value.pop("archived", None)
-    value.pop("capture_warnings", None)  # Reported by the save; not a checkpoint fact.
-    validate(value)
-    if path.is_file():
-        try:
-            previous = json.loads(path.read_text())
-        except (OSError, ValueError):
-            previous = None
-        newer = newer_version(previous)
-        if newer is not None:
-            # An older release must never replace semantics it cannot read.
-            raise ValueError(f"refusing to overwrite workspace checkpoint version {newer} "
-                             "with an older wsctl; install the newer release")
-        try:
-            validate(previous)
-        except (ValueError, TypeError, AttributeError):
-            pass
-        else:
-            atomic_json(data_home() / "recovery" / "current.last-good.json", previous)
-            keep_generation(data_home() / "recovery" / "history", migrate(previous))
-    atomic_json(path, value)
-    return path
-
-
-def load() -> dict[str, Any]:
-    return load_with_bytes()[0]
-
-
-def load_history(path: Path) -> dict[str, Any]:
-    """Read a verified generation without replacing the current checkpoint."""
-    from .checkpoint import history_generations
-    for name, snapshot in history_generations(path.parent):
-        if name == path.name:
-            value = migrate(snapshot)
-            validate(value)
-            return value
-    raise ValueError("requested workspace history generation was not found")
-
-
-def load_with_bytes() -> tuple[dict[str, Any], bytes]:
-    """Return the checkpoint and the exact bytes it was read from."""
-    path = path_for()
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError as error:
-        raise FileNotFoundError("workspace state has not been saved yet; run 'wsctl save'") from error
-    value = migrate(json.loads(raw))
-    validate(value)
-    return value, raw
-
-
-def saved_session_names(snapshot: dict[str, Any]) -> list[str]:
-    """Names of the tmux sessions restore recreates (`cli._restore_items`)."""
-    return [item["name"] for item in snapshot.get("sessions", [])
-            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]]
-
-
-def current_bytes() -> bytes | None:
-    try:
-        return path_for().read_bytes()
-    except FileNotFoundError:
-        return None

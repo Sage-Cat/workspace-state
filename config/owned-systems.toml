@@ -3,30 +3,31 @@
 schema_version = 1
 
 [[sources]]
-id = "workspace-coordinator"
-label = "Workspace coordinator"
+id = "workspace-restore"
+label = "Workspace restore"
 kind = "systemd"
-unit = "wsctl-gnome-session.service"
-ownership = "first-party"
-source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/gnome_session.py"
-
-[[sources]]
-id = "workspace-startup"
-label = "Workspace startup finalizer"
-kind = "systemd"
-unit = "wsctl-login-finalize.service"
+unit = "wsctl-lifecycle-restore.service"
 expected = "on-demand"
 ownership = "first-party"
-source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/login_finalize.py"
+source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/lifecycle.py"
 
 [[sources]]
-id = "workspace-checkpoint"
-label = "Workspace checkpoint"
+id = "workspace-final-save"
+label = "Workspace final save"
 kind = "systemd"
-unit = "wsctl-checkpoint.service"
+unit = "wsctl-lifecycle-shutdown.service"
 expected = "on-demand"
 ownership = "first-party"
-source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/cli.py"
+source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/lifecycle_shutdown.py"
+
+[[sources]]
+id = "workspace-save"
+label = "Workspace save"
+kind = "systemd"
+unit = "wsctl-lifecycle-checkpoint.service"
+expected = "on-demand"
+ownership = "first-party"
+source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/lifecycle_save.py"
 
 [[sources]]
 id = "cloud-metadata-check"

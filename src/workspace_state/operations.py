@@ -1,16 +1,8 @@
-"""Immutable publisher authority and explicit lifecycle transitions.
-
-Deadlines use CLOCK_MONOTONIC seconds and are valid only in their recorded boot.
-Recovery may outlive the work deadline: expiry revokes commit, never rollback.
-The status file is the atomic operation record; existing profile journals retain
-the detailed compensation data. No additional competing lifecycle daemon exists.
-"""
+"""The identity of one restore after login, its end states, and the lock of the session client."""
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-import json
 import fcntl
 import math
 import os
@@ -19,17 +11,9 @@ import time
 from typing import Iterator
 from uuid import uuid4
 
-CONTEXT_ENV = "WSCTL_OPERATION_CONTEXT"
-STARTUP_BUDGET = 25 * 60.0  # Includes cloud finalization, bounded separately.
-_publisher: ContextVar[OperationContext | None] = ContextVar("wsctl_operation", default=None)
-
 
 def boot_id() -> str:
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-
-
-class StartupAborted(RuntimeError):
-    """Expected cooperative startup stop, distinct from an implementation error."""
 
 
 @dataclass(frozen=True)
@@ -42,10 +26,8 @@ class OperationContext:
     deadline: float
 
     @classmethod
-    def create(cls, generation: str, mode: str, *, operation_id: str | None = None,
-               attempt: int = 1, budget: float | None = None) -> OperationContext:
-        if budget is None:
-            budget = STARTUP_BUDGET
+    def create(cls, generation: str, mode: str, *, budget: float, operation_id: str | None = None,
+               attempt: int = 1) -> OperationContext:
         return cls.from_dict(dict(boot_id=boot_id(), login_generation=generation,
                                   operation_id=operation_id or uuid4().hex, mode=mode,
                                   attempt=attempt, deadline=time.monotonic() + budget))
@@ -69,54 +51,6 @@ class OperationContext:
 
     def to_dict(self) -> dict:
         return asdict(self)
-
-    def matches(self, document: dict) -> bool:
-        return (document.get("operation_context") == self.to_dict()
-                and document.get("session_id") == self.login_generation
-                and document.get("mode") == self.mode
-                and document.get("operation_id") == self.operation_id)
-
-    def remaining(self, maximum: float | None = None) -> float:
-        remaining = max(0.0, self.deadline - time.monotonic())
-        return remaining if maximum is None else min(maximum, remaining)
-
-    def check(self) -> None:
-        if self.mode == "startup":
-            from .startup_control import check_abort
-            check_abort(self)
-        if self.boot_id != boot_id() or self.remaining() <= 0:
-            raise TimeoutError("operation expired or belongs to a previous boot")
-
-
-def current() -> OperationContext | None:
-    context = _publisher.get()
-    if context is None and os.environ.get(CONTEXT_ENV):
-        # Malformed inherited authority is an error, never a request to adopt
-        # whichever newer operation happens to be present.
-        context = OperationContext.from_dict(json.loads(os.environ[CONTEXT_ENV]))
-        _publisher.set(context)
-    return context
-
-
-def bind(context: OperationContext | None) -> None:
-    _publisher.set(context)
-
-
-@contextmanager
-def publisher(context: OperationContext) -> Iterator[None]:
-    token = _publisher.set(context)
-    try:
-        yield
-    finally:
-        _publisher.reset(token)
-
-
-def child_environment() -> dict[str, str]:
-    env = dict(os.environ)
-    context = current()
-    if context is not None:
-        env[CONTEXT_ENV] = json.dumps(context.to_dict(), separators=(",", ":"))
-    return env
 
 
 @contextmanager
@@ -152,21 +86,3 @@ def transition(document: dict, target: str) -> None:
     # The status schema keeps both flags, but nothing is authorized or recovered.
     document["recovery_pending"] = False
     document["commit_authorized"] = False
-
-
-def context_from_status(path: Path, mode: str, operation_id: str | None = None,
-                        *, allow_expired: bool = False) -> OperationContext:
-    document = json.loads(path.read_text())
-    context = OperationContext.from_dict(document.get("operation_context"))
-    if not context.matches(document) or context.mode != mode or \
-            (operation_id is not None and context.operation_id != operation_id):
-        raise ValueError("operation context does not belong to this worker")
-    inherited = current()
-    if inherited is not None and inherited != context:
-        raise ValueError("worker belongs to a superseded operation")
-    if not allow_expired:
-        context.check()
-    elif context.boot_id != boot_id():
-        raise ValueError("recovery belongs to another boot")
-    bind(context)
-    return context

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import json
 import sys
 import threading
@@ -37,24 +36,13 @@ def _winctl(arguments: list[str], *, timeout: float | None = None) -> Any:
     return result
 
 
-def _gsettings(schema: str, key: str) -> str:
-    return run(["gsettings", "get", schema, key]).strip()
-
-
-def workspace_names(*, shell: dict[str, Any] | None = None) -> list[str]:
-    if shell is None:
-        shell = capture_shell()
-    workspaces = shell.get("workspaces", [])
-    if workspaces:
-        return [str(item.get("name") or item.get("index", "")) for item in workspaces]
-    try:
-        raw = _gsettings("org.gnome.desktop.wm.preferences", "workspace-names")
-        return [str(item) for item in ast.literal_eval(raw)]
-    except (CommandError, FileNotFoundError, SyntaxError, ValueError):
-        return []
+def workspace_names(shell: dict[str, Any]) -> list[str]:
+    return [str(item.get("name") or item.get("index", "")) for item in shell.get("workspaces", [])]
 
 
 MOVER_CAPABILITY = "one_way_v1"
+
+
 def capture_shell(*, timeout: float | None = None) -> dict[str, Any]:
     try:
         result = _winctl(["state"]) if timeout is None else _winctl(["state"], timeout=timeout)
@@ -93,57 +81,6 @@ def desktop_topology_signature(shell: dict[str, Any]) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
-
-
-def desktop_readiness(
-    shell: dict[str, Any],
-    capabilities: set[str] | None = None,
-) -> tuple[bool, str]:
-    """Describe whether GNOME's display/workspace placement service is ready."""
-    if not shell.get("available"):
-        return False, "GNOME window placement service"
-    required = capabilities or set()
-    available = set(shell.get("capabilities", []))
-    missing = sorted(required - available)
-    if missing:
-        return False, "GNOME window placement capabilities: " + ", ".join(missing)
-    monitors = shell.get("monitors", [])
-    if not isinstance(monitors, list) or not monitors:
-        return False, "GNOME display topology"
-    workspaces = shell.get("workspaces", [])
-    if not isinstance(workspaces, list) or not workspaces:
-        return False, "GNOME workspaces"
-    if any(item.get("index") is None or item.get("name") is None for item in workspaces):
-        return False, "GNOME workspace names"
-    policy = shell.get("monitor_policy")
-    if "monitor_recovery" in required and not isinstance(policy, dict):
-        return False, "GNOME display recovery status"
-    if isinstance(policy, dict):
-        if policy.get("screen_unavailable"):
-            return False, "unlocked GNOME desktop"
-        if (
-            policy.get("display_identity_ready") is False
-            or (
-                "monitor_recovery" in required
-                and policy.get("display_identity_ready") is not True
-            )
-        ):
-            return False, "physical display identities"
-        if (
-            policy.get("display_identity_cache_valid") is False
-            or (
-                "monitor_recovery" in required
-                and policy.get("display_identity_cache_valid") is not True
-            )
-        ):
-            return False, "physical display identity cache"
-        if policy.get("display_identity_refreshing"):
-            return False, "physical display identity refresh"
-        if policy.get("display_identity_retry_pending"):
-            return False, "physical display identity retry"
-        if policy.get("recovery_active"):
-            return False, "GNOME display recovery"
-    return True, "GNOME displays and workspaces"
 
 
 def _unique_monitor(
@@ -288,5 +225,3 @@ def edit_workspaces(shell: dict[str, Any], *, insert: Iterable[str] = (), remove
         return []
     return _winctl(["workspaces-edit", "--epoch", shell["enable_epoch"],
                     "--request-json", json.dumps(request)])["refused"]
-
-

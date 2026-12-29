@@ -1,8 +1,4 @@
-"""Cooperative startup cancellation; never close restored applications.
-
-A same-user private receipt revokes only its full immutable operation context.
-The coordinator delegates bounded transport calls so its GNOME loop stays live.
-"""
+"""The user's request to stop the restore after login, as the HUD writes it."""
 from __future__ import annotations
 
 import json
@@ -11,9 +7,6 @@ from pathlib import Path
 import stat
 
 from . import operations
-
-
-StartupAborted = operations.StartupAborted
 
 
 def _private_startup_json(path: Path) -> dict:
@@ -47,44 +40,3 @@ def abort_requested(context: operations.OperationContext) -> bool:
         return _abort_matches(_private_startup_json(runtime_root() / "startup-abort.json"), context)
     except (OSError, ValueError, TypeError):
         return False
-
-
-def check_abort(context: operations.OperationContext) -> None:
-    if abort_requested(context):
-        raise StartupAborted("Startup restoration was stopped by the user; restored applications are preserved")
-
-
-def cancel(context: operations.OperationContext) -> bool:
-    from . import login_status
-    if not abort_requested(context):
-        return False
-    document = json.loads(login_status.status_path().read_text())
-    if not context.matches(document) or document.get("operation_state") not in {"running", "cancelled"}:
-        return False
-    if document.get("operation_state") == "cancelled":
-        return True
-    message = "Startup restoration stopped; restored applications and saved snapshot are preserved"
-
-    def stop(document):
-        operations.transition(document, "cancelled")
-        document.update(cancelled=True, overall_message=message)
-        for stage in document.get("stages", []):
-            if stage.get("state") not in login_status.TERMINAL_STATES:
-                stage.update(state="degraded", message="Stopped by user; partial restored state preserved")
-                login_status._record_stage_event(stage, "degraded", stage["message"])
-    return login_status._locked_update(stop, context=context, mode="startup", allow_expired=True,
-                                       startup_control=True, event=message)
-
-
-def main():
-    context = operations.current()
-    if context is None:
-        return 2
-    try:
-        return 0 if cancel(context) else 1
-    except (OSError, ValueError, RuntimeError):
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

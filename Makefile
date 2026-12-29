@@ -18,13 +18,13 @@ NATIVE_HOST_PATH := $(abspath $(PREFIX)/bin/wsctl-native-host)
 HOST_CONFIG := XDG_CONFIG_HOME="$(CONFIG_HOME)" PYTHONPATH="$(CURDIR)/src" /usr/bin/python3 -m workspace_state.host_config
 WARMUP_TIMER := cloud-drives-warmup.timer
 
-.PHONY: install install-dev install-vscode install-file-manager install-alerts install-tmux-lifecycle install-session install-shutdown-compat-user install-shutdown-compat-system check-shutdown-compat uninstall check test check-vscode
+.PHONY: install install-dev install-vscode install-file-manager install-alerts install-session install-shutdown-compat-user install-shutdown-compat-system check-shutdown-compat uninstall check test check-vscode
 
 .PHONY: check-install-prerequisites
 check-install-prerequisites:
 	@/usr/bin/python3 -c 'import sys; sys.exit("workspace-state installation requires Python 3.11 or later") if sys.version_info < (3, 11) else None'
 
-install install-dev install-vscode install-file-manager install-alerts install-tmux-lifecycle install-session install-shutdown-compat-user install-shutdown-compat-system: check-install-prerequisites
+install install-dev install-vscode install-file-manager install-alerts install-session install-shutdown-compat-user install-shutdown-compat-system: check-install-prerequisites
 
 # Opt-in host integration: never privilege-escalate as part of normal HUD install.
 check-shutdown-compat:
@@ -68,13 +68,6 @@ install-dev: install-file-manager
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/zsh/site-functions" "$(PREFIX)/share/gnome-shell/extensions" "$(PREFIX)/share/workspace-state" "$(PREFIX)/share/applications"
 	ln -sfn "$(CURDIR)/bin/wsctl" "$(PREFIX)/bin/wsctl"
 	ln -sfn "$(CURDIR)/bin/wsctl-native-host" "$(PREFIX)/bin/wsctl-native-host"
-	ln -sfn "$(CURDIR)/bin/wsctl-startup-launch" "$(PREFIX)/bin/wsctl-startup-launch"
-	ln -sfn "$(CURDIR)/bin/wsctl-startup-worker" "$(PREFIX)/bin/wsctl-startup-worker"
-	ln -sfn "$(CURDIR)/bin/wsctl-gnome-session" "$(PREFIX)/bin/wsctl-gnome-session"
-	ln -sfn "$(CURDIR)/bin/wsctl-login-finalize" "$(PREFIX)/bin/wsctl-login-finalize"
-	ln -sfn "$(CURDIR)/bin/cloud-drives-warmup" "$(PREFIX)/bin/cloud-drives-warmup"
-	ln -sfn "$(CURDIR)/bin/wsctl-continuum-save" "$(PREFIX)/bin/wsctl-continuum-save"
-	ln -sfn "$(CURDIR)/bin/wsctl-continuum-restore" "$(PREFIX)/bin/wsctl-continuum-restore"
 	ln -sfn "$(CURDIR)/bin/wsctl-codex-resume" "$(PREFIX)/bin/wsctl-codex-resume"
 	ln -sfn "$(CURDIR)/bin/wsctl-claude-resume" "$(PREFIX)/bin/wsctl-claude-resume"
 	ln -sfn "$(CURDIR)/bin/wsctl-claude-hook" "$(PREFIX)/bin/wsctl-claude-hook"
@@ -116,46 +109,25 @@ install-alerts:
 	fi
 	/usr/bin/python3 -I scripts/desktop-release migrate-inventory --path "$(CONFIG_HOME)/workspace-state/alerts.d/owned-systems.toml"
 	systemctl --user daemon-reload
-	systemctl --user enable wsctl-alerts.service
 	systemctl --user enable --now wsctl-alerts.timer
 	@echo "Installed read-only owned-system scans; no monitored services were changed."
 
-install-tmux-lifecycle:
+install-session: install-alerts
 	install -d "$(PREFIX)/bin" "$(SYSTEMD_USER_DIR)"
-	ln -sfn "$(CURDIR)/bin/wsctl-tmux-shutdown" "$(PREFIX)/bin/wsctl-tmux-shutdown"
-	install -m 0644 systemd/wsctl-tmux-shutdown.service "$(SYSTEMD_USER_DIR)/"
-	systemctl --user daemon-reload
-	systemctl --user enable --now wsctl-tmux-shutdown.service
-	@echo "Armed Ubuntu-only tmux cleanup; existing sessions were not changed."
-
-install-session: install-alerts install-tmux-lifecycle
-	install -d "$(PREFIX)/bin" "$(SYSTEMD_USER_DIR)"
-	ln -sfn "$(CURDIR)/bin/wsctl-startup-worker" "$(PREFIX)/bin/wsctl-startup-worker"
-	ln -sfn "$(CURDIR)/bin/wsctl-gnome-session" "$(PREFIX)/bin/wsctl-gnome-session"
-	ln -sfn "$(CURDIR)/bin/wsctl-login-finalize" "$(PREFIX)/bin/wsctl-login-finalize"
+	ln -sfn "$(CURDIR)/bin/wsctl-python" "$(PREFIX)/bin/wsctl-python"
 	ln -sfn "$(CURDIR)/bin/cloud-drives-warmup" "$(PREFIX)/bin/cloud-drives-warmup"
-	install -m 0644 systemd/wsctl-gnome-session.service "$(SYSTEMD_USER_DIR)/wsctl-gnome-session.service"
-	install -m 0644 systemd/wsctl-workspace-restored.target "$(SYSTEMD_USER_DIR)/wsctl-workspace-restored.target"
-	install -m 0644 systemd/wsctl-login-finalize.service "$(SYSTEMD_USER_DIR)/wsctl-login-finalize.service"
-	install -m 0644 systemd/cloud-drives-warmup.service "$(SYSTEMD_USER_DIR)/cloud-drives-warmup.service"
-	install -m 0644 systemd/cloud-drives-warmup.timer "$(SYSTEMD_USER_DIR)/cloud-drives-warmup.timer"
-	install -m 0644 systemd/wsctl-checkpoint.service systemd/wsctl-checkpoint.timer "$(SYSTEMD_USER_DIR)/"
-	install -d "$(SYSTEMD_USER_DIR)/$(WARMUP_TIMER).d"
-	install -m 0644 systemd/post-workspace-drive.conf "$(SYSTEMD_USER_DIR)/$(WARMUP_TIMER).d/50-workspace-restore.conf"
+	install -m 0644 systemd/wsctl-lifecycle-*.service systemd/wsctl-lifecycle-*.timer systemd/cloud-drives-warmup.* "$(SYSTEMD_USER_DIR)/"
+	rm -f "$(SYSTEMD_USER_DIR)/$(WARMUP_TIMER).d/50-workspace-restore.conf" # an older release held the timer back
 	$(HOST_CONFIG) install-dropins --systemd-dir systemd --dest "$(SYSTEMD_USER_DIR)"
-	rm -f "$(SYSTEMD_USER_DIR)/wsctl-shutdown-finalize@.service" "$(PREFIX)/bin/wsctl-shutdown-finalize" "$(PREFIX)/bin/wsctl-startup-barrier"
 	systemctl --user daemon-reload
-	-systemctl --user disable $(WARMUP_TIMER) $$($(HOST_CONFIG) units)
-	systemctl --user enable wsctl-login-finalize.service
-	systemctl --user enable wsctl-gnome-session.service
-	@if systemctl --user is-active --quiet graphical-session.target; then \
-		systemctl --user restart wsctl-gnome-session.service; \
-	else \
-		echo "GNOME session is not active; wsctl-gnome-session will start at the next graphical login."; \
-	fi
+	-systemctl --user enable $(WARMUP_TIMER) $$($(HOST_CONFIG) units)
+	@echo "Installed the lifecycle units; docs/lifecycle-manager/installation.md describes how to turn them on."
 
 uninstall:
 	rm -f "$(PREFIX)/share/nemo-python/extensions/wsctl_nemo_bridge.py"
+	-systemctl --user disable --now wsctl-lifecycle-restore.service wsctl-lifecycle-shutdown.service wsctl-lifecycle-checkpoint.timer
+	rm -f "$(SYSTEMD_USER_DIR)/wsctl-lifecycle-restore.service" "$(SYSTEMD_USER_DIR)/wsctl-lifecycle-shutdown.service" "$(SYSTEMD_USER_DIR)/wsctl-lifecycle-checkpoint.service" "$(SYSTEMD_USER_DIR)/wsctl-lifecycle-checkpoint.timer" "$(PREFIX)/bin/wsctl-python"
+	@# The rest of the older commands' files, for a release that still installed them.
 	-systemctl --user disable --now wsctl-tmux-shutdown.service
 	rm -f "$(SYSTEMD_USER_DIR)/wsctl-tmux-shutdown.service" "$(PREFIX)/bin/wsctl-tmux-shutdown"
 	-systemctl --user disable --now wsctl-alerts.timer wsctl-alerts.service
@@ -172,7 +144,6 @@ uninstall:
 	@units="$$($(HOST_CONFIG) remove-dropins --dest "$(SYSTEMD_USER_DIR)")"; \
 		systemctl --user daemon-reload; \
 		for unit in $$units; do systemctl --user enable "$$unit" || true; done
-	-"$(PREFIX)/bin/wsctl" tmux unconfigure # older releases wrote a tmux mapping
 	rm -f "$(PREFIX)/bin/wsctl" "$(PREFIX)/bin/wsctl-native-host" "$(PREFIX)/bin/wsctl-startup-launch" "$(PREFIX)/bin/wsctl-startup-worker" "$(PREFIX)/bin/wsctl-gnome-session" "$(PREFIX)/bin/wsctl-login-finalize" "$(PREFIX)/bin/wsctl-shutdown-finalize" "$(PREFIX)/bin/wsctl-startup-barrier" "$(PREFIX)/bin/cloud-drives-warmup" "$(PREFIX)/bin/wsctl-continuum-save" "$(PREFIX)/bin/wsctl-continuum-restore" "$(PREFIX)/bin/wsctl-codex-resume" "$(PREFIX)/bin/wsctl-claude-resume" "$(PREFIX)/bin/wsctl-claude-hook" "$(PREFIX)/bin/alacritty" "$(PREFIX)/bin/alacritty-tmux-session" "$(PREFIX)/share/zsh/site-functions/_wsctl" "$(PREFIX)/share/applications/Alacritty.desktop" "$(PREFIX)/share/gnome-shell/extensions/$(LEGACY_EXTENSION_UUID)" "$(PREFIX)/share/workspace-state/chrome-extension"
 	@for directory in $(NATIVE_HOST_DIRS); do rm -f "$$directory/$(NATIVE_HOST_MANIFEST)"; done
 

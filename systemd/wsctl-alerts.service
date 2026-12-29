@@ -1,9 +1,7 @@
 [Unit]
 Description=Read-only health scan of explicitly owned programs and plugins
-# Target Wants= must not acquire the usual implicit After=collector ordering:
-# a slow remote probe must never hold workspace readiness or drive startup.
+# Only its timer starts it; a slow remote probe never holds the login.
 DefaultDependencies=no
-After=wsctl-workspace-restored.target
 Conflicts=shutdown.target
 Before=shutdown.target
 
@@ -18,6 +16,3 @@ CPUWeight=20
 MemoryMax=192M
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
-
-[Install]
-WantedBy=wsctl-workspace-restored.target

@@ -15,9 +15,6 @@ import time
 from typing import Any, TypeVar
 
 from . import desktop
-from .concurrency import completed_jobs
-from .provider_results import (EvidenceState, PhaseEvidence, ProviderCount, ProviderItemResult,
-                               ProviderRestoreError)
 from .util import CommandError
 
 T = TypeVar("T")
@@ -202,7 +199,7 @@ def announced(rows: Iterable[Row], *, seconds: int = ANNOUNCE_SECONDS) -> Abstra
     return desktop.announced(windows, seconds=seconds) if windows else nullcontext()
 
 
-def restore(row: Row, desk: Desktop, *, place: bool = True) -> tuple[int, str | None]:
+def restore(row: Row, desk: Desktop) -> tuple[int, str | None]:
     """Open one saved window and move it once; return its number and a sentence, if there is one."""
     desk.check()
     try:
@@ -211,45 +208,4 @@ def restore(row: Row, desk: Desktop, *, place: bool = True) -> tuple[int, str | 
         raise
     except (CommandError, OSError, ValueError) as error:
         raise NotDone(f"{row.label} did not open: {error}") from error
-    return window_id, (
-        move(window_id, row.placement, row.label, key=row.identifier) if place and row.placement else None)
-
-
-def restore_rows(provider: str, rows: Iterable[Row], *, dry_run: bool = False, place: bool = True,
-                 reporter: Callable[[str, str, int, int], None] | None = None,
-                 desk: Desktop | None = None) -> ProviderCount:
-    """For the older commands, which restore one kind of app at a time and count its windows."""
-    rows = list(rows)
-    done = 0
-    results, problems = [], []
-
-    def report(state: str, message: str) -> None:
-        print(message, flush=True)
-        if reporter:
-            reporter(state, message, done, len(rows))
-
-    if dry_run:
-        for row in rows:
-            report("running", f"{row.label}: would be opened")
-        return ProviderCount(len(rows))
-    desk = desk or Desktop()
-    jobs = {str(index): lambda row=row: restore(row, desk, place=place) for index, row in enumerate(rows)}
-    with announced(rows) if place else nullcontext():
-        for index, result, error in completed_jobs(jobs, workers=max(1, len(jobs)), nested=True):
-            row = rows[int(index)]
-            if error is not None and not isinstance(error, NotDone):
-                raise error
-            note = result[1] if result else str(error)
-            if note:
-                problems.append(note)
-            done += error is None
-            state = EvidenceState.VERIFIED if error is None else EvidenceState.FAILED
-            results.append(ProviderItemResult(
-                provider, row.identifier, PhaseEvidence(state, note or ""), PhaseEvidence(EvidenceState.SKIPPED),
-                PhaseEvidence(state if place else EvidenceState.SKIPPED, note or "")))
-            report("running", note or f"{row.label}: open")
-    if done < len(rows):
-        report("failed", "; ".join(problems))
-        raise ProviderRestoreError("; ".join(problems), results)
-    report("ready" if rows else "skipped", "; ".join(problems) or f"Restored {done} window(s)")
-    return ProviderCount(done, results)
+    return window_id, move(window_id, row.placement, row.label, key=row.identifier) if row.placement else None

@@ -1,63 +1,39 @@
 #compdef wsctl
 
-# Workspace names come from the running desktop, not from a fixed list; without
-# a shell within two seconds there are simply no names.
-_wsctl_workspace_names() {
+# Workspace and profile names come from `wsctl lifecycle list`; without an answer there are none.
+_wsctl_lifecycle_names() {
   local -a names
-  names=(${(f)"$(timeout 2 wsctl workspace list 2>/dev/null | cut -f1)"})
+  names=(${(f)"$(timeout 5 wsctl lifecycle list 2>/dev/null | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+print(*(state["profiles"] if sys.argv[1] == "profiles" else [row["id"] for row in state["workspaces"]]), sep="\n")
+' $1 2>/dev/null)"})
   compadd -a names
 }
 
 _arguments -C \
-  '1:command:(save show restore startup tmux alerts deployment workspace browser)' \
+  '1:command:(lifecycle alerts deployment)' \
   '*::arg:->args'
 
-case $words[2] in
-  workspace)
-    _arguments '2:action:(list off on forget)' '--json[print workspace states]' \
-      '--yes[confirm discarding the switch archive]' '3:workspace name:'
-    ;;
-  browser)
-    _arguments '2:action:(reopen)' '--profile=[only this Chrome profile]:profile:' \
-      '*--window=[only this saved window]:window:' '--dry-run[print actions only]'
+case $words[1] in
+  lifecycle)
+    _arguments \
+      '1:action:(list doctor apply set profile checkpoint login migrate history windows recover launch)' \
+      '2:name:->name' '3:state:(active background parked)'
+    case $words[2] in
+      profile) _wsctl_lifecycle_names profiles ;;
+      set|history|recover) _wsctl_lifecycle_names workspaces ;;
+    esac
     ;;
   deployment)
-    _arguments '2:action:(stage schedule deploy install rollback doctor fingerprint dev-link migrate-inventory)' \
+    _arguments '1:action:(stage schedule deploy install rollback doctor fingerprint dev-link migrate-inventory)' \
       '--manifest=[release manifest]:manifest:_files' \
       '--source-root=[sibling repositories]:directory:_files -/' \
       '--host-integration[include maintained host integration]'
     ;;
   alerts)
-    _arguments '2:action:(scan list sources report resolve ack)' \
+    _arguments '1:action:(scan list sources report resolve ack)' \
       '--json[print scan JSON]' '--history[include resolved acknowledged history]' \
       '--lookback-hours=[recheck retained own-unit journals]:hours:'
-    ;;
-  save)
-    _arguments '--allow-partial[save incomplete companion, placement, or Codex data]' \
-      '--verify-idle-codex[verify unresolved conversation IDs in idle empty composers]'
-    ;;
-  show)
-    _arguments '--json[print JSON]' '--details[list tmux and browser names]'
-    ;;
-  restore)
-    _arguments '2:category:(terminals browsers social-apps file-manager vscode)' \
-      '--workspace=[restore named workspace]:workspace:_wsctl_workspace_names' \
-      '*--session=[restore tmux session]:session:' \
-      '--select[select sessions with fzf]' '--dry-run[print actions only]' \
-      '--from-history=[read a verified checkpoint generation]:generation:_files' \
-      '--terminal-placement-only[place one attached terminal without changing tmux]' \
-      '--maximize[maximize the selected editor on its saved monitor]' \
-      '--deck-dashboard[restore a scoped Agent Deck dashboard]:profile: :group:' \
-      '--deck-window=[name the restored dashboard window]:window:' \
-      '--deck-placeholder=[select the dashboard when the named placeholder is idle]:window:' \
-      '--no-place[skip GNOME window placement]'
-    ;;
-  startup)
-    _arguments '2:category:(terminals browsers social-apps file-manager vscode)' \
-      '--dry-run[print actions only]' '--no-place[skip GNOME window placement]' \
-      '--force[run again during this login]' '--wait=[GNOME readiness timeout]:seconds:'
-    ;;
-  tmux)
-    _arguments '2:hook:(save configure unconfigure)'
     ;;
 esac

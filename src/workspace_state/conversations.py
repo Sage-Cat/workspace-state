@@ -40,14 +40,6 @@ def key(value: tuple[str, str]) -> str:
     return f"{value[0]}:{value[1]}"
 
 
-def saved_ids(session: dict[str, Any]) -> dict[tuple[int, int], str]:
-    return {
-        (int(window["index"]), int(pane["index"])): key(found)
-        for window in session.get("windows", []) for pane in window.get("panes", [])
-        if (found := identity(pane)) is not None
-    }
-
-
 def live_for_pane(pane_pid: int, cwd: str, *, pane_id: str = "") -> dict[str, Any] | None:
     codex = codex_for_pane(pane_pid, cwd, pane_id=pane_id)
     from .claude_identity import claude_for_pane

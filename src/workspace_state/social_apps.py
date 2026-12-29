@@ -110,7 +110,6 @@ def configured_apps() -> tuple[App, ...]:
     return tuple(apps)
 
 
-
 def matching_windows(app: App, shell: dict[str, Any]) -> list[dict[str, Any]]:
     matches = []
     for window in shell.get("windows", []):
@@ -157,8 +156,7 @@ def running_apps(proc_root: Path = Path("/proc"), *, apps: tuple[App, ...] | Non
     return result
 
 
-def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = False,
-                        native_window_ids: frozenset[int] | None = None) -> dict[str, Any]:
+def capture_social_apps(shell: dict[str, Any], native_window_ids: frozenset[int]) -> dict[str, Any]:
     if not shell.get("available"):
         raise CommandError("Cannot capture social apps: GNOME window state is unavailable")
     apps = configured_apps()
@@ -167,15 +165,10 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
     result = {}
     for app in apps:
         windows = matching_windows(app, shell)
-        scoped = (windows if native_window_ids is None else
-                  [window for window in windows if window["id"] in native_window_ids])
-        if native_window_ids is not None:
-            # An updater's window is not the app's; a save keeps the app's previous windows.
-            scoped = [window for window in scoped if not updater(app, window)]
+        # An updater's window is not the app's; a save keeps the app's previous windows.
+        scoped = [window for window in windows if window["id"] in native_window_ids and not updater(app, window)]
         placements = []
         for window in scoped:
-            if native_window_ids is None and window.get("state") == "minimized":
-                continue  # The older commands save it as an app without a window.
             placement = {key: window.get(key) for key in (
                 "workspace", "monitor", "monitor_identity", "monitor_intent",
                 "monitor_geometry", "geometry", "geometry_relative", "state",
@@ -190,16 +183,12 @@ def capture_social_apps(shell: dict[str, Any], *, include_native_ids: bool = Fal
                     placement["steam_title"] = window["title"]
             if app.independent_windows and (notebook := trilium_notebook(window.get("pid"))):
                 placement["trilium_dir"] = notebook
-            if include_native_ids:
-                placement["_native_id"] = window["id"]
+            placement["_native_id"] = window["id"]
             placements.append(placement)
         active = bool(scoped) or (not windows and app.id in running)
         result[app.id] = {"running": active,
                           "mode": "windowed" if placements else "background" if active else "stopped",
-                          "windows": placements}
-        if include_native_ids:
-            # The close verifier still needs the full app-wide native count.
-            result[app.id]["_native_window_count"] = len(windows)
+                          "windows": placements, "_native_window_count": len(windows)}
     validate_social_apps(result)
     return result
 
@@ -443,7 +432,7 @@ def _discord_window(app: App, matches: Callable[[dict[str, Any]], bool], desk: D
     return find
 
 
-def rows(records: dict[str, Any] | None, *, workspace: str | None = None) -> list[Row]:
+def rows(records: dict[str, Any] | None) -> list[Row]:
     """The saved windows of the desktop apps; apps without a visible window are never started."""
     if records is None:
         return []
@@ -452,8 +441,6 @@ def rows(records: dict[str, Any] | None, *, workspace: str | None = None) -> lis
     result = []
     for identifier, record in records.items():
         for index, target in enumerate(record["windows"], 1):
-            if workspace and target["workspace_name"] != workspace:
-                continue
             app = apps.get(identifier)
             result.append(Row(
                 f"{identifier}:{index}", _label(app, target) if app else identifier,

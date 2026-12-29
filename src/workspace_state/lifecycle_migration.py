@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 from . import checkpoint, pending, storage
@@ -25,6 +26,9 @@ from .workspace_switch import _project
 CURRENT = "snapshots/current.json"
 LAST_GOOD = "recovery/current.last-good.json"
 HISTORY = "recovery/history"
+HISTORY_LIMIT = 8
+HISTORY_MAX_BYTES = 16 * 1024 * 1024
+_HISTORY_NAME = re.compile(r"\d{8}T\d{12}Z-([a-f0-9]{20})\.json")
 ARCHIVES = "workspaces"
 ORDER = "workspace-order.json"
 CATEGORY_FIELDS = {
@@ -93,10 +97,10 @@ class _Sources:
             try:
                 before = os.fstat(fd)
                 if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
-                        or before.st_mode & 0o022 or not 0 < before.st_size <= checkpoint.HISTORY_MAX_BYTES):
+                        or before.st_mode & 0o022 or not 0 < before.st_size <= HISTORY_MAX_BYTES):
                     raise ValueError("unsafe or oversized legacy file")
                 with os.fdopen(fd, "rb", closefd=False) as stream:
-                    raw = stream.read(checkpoint.HISTORY_MAX_BYTES + 1)
+                    raw = stream.read(HISTORY_MAX_BYTES + 1)
                 after = os.fstat(fd)
                 if (len(raw) != before.st_size or
                         (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
@@ -123,11 +127,11 @@ class _Sources:
 
     def history(self) -> list[tuple[str, dict]]:
         try:
-            names = [name for name in self.names(HISTORY) if checkpoint._HISTORY_NAME.fullmatch(name)]
+            names = [name for name in self.names(HISTORY) if _HISTORY_NAME.fullmatch(name)]
         except (OSError, ValueError):
             self.warnings.append("Cannot inventory legacy history")
             return []
-        if len(names) > checkpoint.HISTORY_LIMIT:
+        if len(names) > HISTORY_LIMIT:
             self.warnings.append("Legacy history exceeds its generation bound")
             return []
         result = []
@@ -136,7 +140,7 @@ class _Sources:
             raw = self.optional(path)
             if raw is None:
                 continue
-            expected = checkpoint._HISTORY_NAME.fullmatch(name).group(1)
+            expected = _HISTORY_NAME.fullmatch(name).group(1)
             actual = hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
             if expected != actual:
                 self.warnings.append(f"Legacy history hash mismatch: {path}")

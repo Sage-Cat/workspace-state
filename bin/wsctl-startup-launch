@@ -1,3 +1,0 @@
-#!/bin/sh
-# Retired shim: the session agent starts the login restore itself. Exit 1 keeps an older agent that still runs during an upgrade from treating this as a scheduled worker.
-exit 1

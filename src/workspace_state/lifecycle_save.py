@@ -11,9 +11,9 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import (browser, cli, desktop, file_manager, lifecycle_kitty, restore, social_apps, steps, vscode,
-               workspace_switch)
-from .capture import snapshot_time
+from . import (browser, desktop, file_manager, lifecycle_kitty, restore, snapshot_view, social_apps, steps,
+               vscode, workspace_switch)
+from .capture import capture_terminal_state, snapshot_time
 from .checkpoint import CURRENT_VERSION
 from .file_manager import PLACEMENT_KEYS
 from .lifecycle_store import Workspace
@@ -33,10 +33,10 @@ class Saved:
 
 
 def records(snapshot: dict[str, Any]) -> Iterator[tuple[Key, dict[str, Any]]]:
-    """Every saved window with its app, in the order of `providers.rows`."""
+    """Every saved window with its app, in the order of their rows."""
     for window in snapshot.get("terminals", []):
         yield ("terminals", ""), window
-    for _, window in browser.browser_windows(workspace_switch.snapshot_view._browser_state(snapshot)):
+    for _, window in browser.browser_windows(snapshot_view._browser_state(snapshot)):
         yield ("browsers", ""), window
     for category in ("file_manager", "vscode", "kitty_dashboards"):
         for window in (snapshot.get(category) or {}).get("windows", []):
@@ -52,7 +52,7 @@ def rows(snapshot: dict[str, Any], together: Sequence[dict[str, Any]] = ()) -> I
     `together` are the snapshots of all workspaces that the same procedure opens: Chrome
     and the editor start once for all of them and may show windows of any.
     """
-    state = workspace_switch.snapshot_view._browser_state
+    state = snapshot_view._browser_state
     chrome = [saved for each in together for saved in browser.browser_windows(state(each))]
     editors = [saved for each in together for saved in (each.get("vscode") or {}).get("windows", ())]
     positions: dict[Key, list[int]] = {}
@@ -74,7 +74,7 @@ def rows(snapshot: dict[str, Any], together: Sequence[dict[str, Any]] = ()) -> I
 def listed(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     """Every saved window once, to be read: its name on the HUD, its place and what its app gets back."""
     found = {position: row for position, _, row in rows(snapshot)}
-    profiles = iter(browser.browser_windows(workspace_switch.snapshot_view._browser_state(snapshot)))
+    profiles = iter(browser.browser_windows(snapshot_view._browser_state(snapshot)))
     numbers: Counter[str] = Counter()
     result = []
     for position, (key, record) in enumerate(records(snapshot)):
@@ -150,7 +150,7 @@ def _empty(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
 
 
 def _read_terminals(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
-    snapshot = cli.capture_terminal_state(shell, names)
+    snapshot = capture_terminal_state(shell, names)
     errors = snapshot.pop("capture_errors", {}).get("tmux")
     incomplete = {session["name"] for session in snapshot["sessions"] if session.get("incomplete")}
     if errors and not incomplete:
@@ -175,11 +175,11 @@ def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | 
             ids.setdefault(key[0], set()).add(window_id)
 
     def scoped(capture: Callable[..., dict], category: str) -> Callable[[], dict]:
-        return lambda: capture(shell, include_native_ids=True, native_window_ids=frozenset(ids[category]))
+        return lambda: capture(shell, frozenset(ids[category]))
 
     jobs = {
         "terminals": lambda: _read_terminals(shell, names),
-        "browsers": lambda: browser.capture_browser(shell=shell, names=names, include_native_ids=True),
+        "browsers": lambda: browser.capture_browser(shell, names),
         "file_manager": scoped(file_manager.capture_file_manager, "file_manager"),
         "vscode": scoped(vscode.capture_vscode, "vscode"),
         "social_apps": scoped(social_apps.capture_social_apps, "social_apps"),
@@ -196,7 +196,7 @@ def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | 
         if category == "terminals":
             snapshot.update({key: value for key, value in answer.items() if key not in {"version", "created_at"}})
         elif category == "browsers":
-            snapshot["browsers"] = {workspace_switch.snapshot_view.BROWSER_KEY: answer}
+            snapshot["browsers"] = {snapshot_view.BROWSER_KEY: answer}
         elif category == "kitty_dashboards":
             snapshot[category], problems = answer
             empty = ids[category] - set(problems) - {item["_native_id"] for item in snapshot[category]["windows"]}
@@ -238,9 +238,9 @@ def _merge(snapshot: dict[str, Any], other: dict[str, Any]) -> None:
                 if record["windows"]:
                     app = apps.setdefault(identifier, {"windows": []})
                     app.update(running=True, mode="windowed", windows=app["windows"] + record["windows"])
-    if chrome := workspace_switch.snapshot_view._browser_state(other):
-        browsers = snapshot.setdefault("browsers", {workspace_switch.snapshot_view.BROWSER_KEY: {**chrome, "profiles": []}})
-        profiles = browsers[workspace_switch.snapshot_view.BROWSER_KEY]["profiles"]
+    if chrome := snapshot_view._browser_state(other):
+        browsers = snapshot.setdefault("browsers", {snapshot_view.BROWSER_KEY: {**chrome, "profiles": []}})
+        profiles = browsers[snapshot_view.BROWSER_KEY]["profiles"]
         for profile in chrome["profiles"]:
             same = next((item for item in profiles if item.get("profile") == profile.get("profile")), None)
             if same is None:
@@ -275,7 +275,7 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
     is ending, so its windows are kept.
     """
     shell = settled(shell)
-    names = desktop.workspace_names(shell=shell)
+    names = desktop.workspace_names(shell)
     native = {window["id"]: window for window in shell["windows"]}
     apps = {window_id: app_of(window) for window_id, window in native.items()}
     places = {workspace.id: {window_id: key for window_id, key in apps.items()

@@ -8,7 +8,6 @@ containers = ["{data}/workspace-state/chrome-extension"]
 # The companion keeps one worker URL and version while its sources are unchanged: Chrome
 # can retain a registration across releases. sha256 covers chrome-extension/; see docs/deployment.md.
 chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-387ea75a338db2ae81c01ebe", sha256="387ea75a338db2ae81c01ebe0b155426a1cddc206faee963e0511a190eb03689"}
-runtime = {kind="coordinator"}
 probes = [
  {name="native-host", runtime={kind="native-host"}},
  {name="chrome", protocol=3, capabilities=["exact_capture_identity", "restore_window", "finish_window", "installed_build_activation", "runtime_build"], runtime={kind="chrome"}},
@@ -29,7 +28,6 @@ install = [
  {source="nemo-extension/*.py", target="{data}/nemo-python/extensions/{name}"},
  {source="systemd/*.service", target="{config}/systemd/user/{name}"},
  {source="systemd/*.timer", target="{config}/systemd/user/{name}"},
- {source="systemd/*.target", target="{config}/systemd/user/{name}"},
  {source="system-integration/user/tmux-spawn-.scope.d/70-wsctl-terminal-hangup.conf", target="{config}/systemd/user/tmux-spawn-.scope.d/70-wsctl-terminal-hangup.conf"},
 ]
 

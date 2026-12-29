@@ -1,12 +1,9 @@
 """Serialize Codex initialization while retaining the pane's native terminal."""
 from __future__ import annotations
 
-import base64
-import binascii
 import fcntl
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -29,60 +26,12 @@ from .capture import (
 from .codex_readiness import loaded_thread_ids
 from .codex_directories import directory_ready, saved_cwd
 from .login_status import runtime_root
-from .util import atomic_json
 
 START_TIMEOUT = 30.0
 QUEUE_TIMEOUT = 600.0
 MAX_ATTEMPTS = 3
 DIRECTORY_TIMEOUT = 600.0
 PROC_ROOT = Path("/proc")
-
-
-def _process_stamp(pid: int) -> str | None:
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
-    except (OSError, IndexError):
-        return None
-
-
-def _record(session_id: str, state: str) -> None:
-    from . import operations
-    context = operations.current()
-    atomic_json(runtime_root() / "codex-starts" / f"{session_id}.json", {
-        "session_id": session_id, "state": state, "pid": os.getpid(),
-        "start_ticks": _process_stamp(os.getpid()), "pane": os.environ.get("TMUX_PANE", ""),
-        **({"operation_context": context.to_dict()} if context and context.mode == "startup" else {}),
-    })
-
-
-def _pending_ids(states: set[str]) -> set[str]:
-    result = set()
-    for path in (runtime_root() / "codex-starts").glob("*.json"):
-        try:
-            value = json.loads(path.read_text())
-            stamp = _process_stamp(int(value["pid"]))
-            if stamp and stamp == value["start_ticks"] and value["state"] in states:
-                result.add(str(value["session_id"]))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return result
-
-
-def waiting_directory_ids() -> set[str]:
-    return _pending_ids({"waiting-directory"})
-
-
-def pending_start_ids() -> set[str]:
-    return _pending_ids({"waiting-directory", "queued", "starting"})
-
-
-def unverified_start_ids() -> set[str]:
-    """Conversations whose supervised resume has not verified its client.
-
-    Such a client can wait at a sign-in or update prompt indefinitely, so it
-    is an attempt, not a conversation seen live.
-    """
-    return _pending_ids({"waiting-directory", "queued", "starting", "unverified"})
 
 
 def pane_text(pane: str, *, history: bool = False) -> str:
@@ -183,13 +132,6 @@ def _composer_layout(client: _TerminalClient, screen: str) -> bool:
     ))
 
 
-def _composer_ready(pid: int, pane: str, screen: str) -> bool:
-    """Recognize the live terminal's composer layout, not one theme's glyph."""
-    client = _terminal_client(pid, pane)
-    return bool(client and not _startup_screen(screen) and _composer_layout(client, screen)
-                and _client_unchanged(pid, client))
-
-
 def _startup_screen(screen: str) -> bool:
     tail = "\n".join(screen.rstrip().splitlines()[-12:])
     return bool(re.search(
@@ -285,17 +227,9 @@ def startup_lock_path() -> Path:
     return root / f"codex-startup-{key}.lock"
 
 
-def _check_startup_abort() -> None:
-    from . import operations
-    context = operations.current()
-    if context is not None and context.mode == "startup":
-        context.check()
-
-
 def acquire_startup_lock(descriptor: int, timeout: float = QUEUE_TIMEOUT) -> bool:
     deadline = time.monotonic() + timeout
     while True:
-        _check_startup_abort()
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
@@ -320,15 +254,14 @@ SESSION_ID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12
 
 
 def resume(session_id: str) -> int:
-    from .operations import StartupAborted
     from . import conversation_guard
     if not SESSION_ID_RE.fullmatch(session_id):
         print("wsctl: invalid Codex session UUID", file=sys.stderr)
         return 2
     # One client per conversation: a second launcher (another restore path
     # or a duplicated checkpoint pane) returns to its shell without starting
-    # Codex and without touching the owner's start record. This supervisor
-    # stays alive while Codex runs, so its claim lasts as long as the client.
+    # Codex. This supervisor stays alive while Codex runs, so its claim lasts
+    # as long as the client.
     try:
         claimed = conversation_guard.claim("codex", session_id)
     except OSError as error:
@@ -343,12 +276,7 @@ def resume(session_id: str) -> int:
         if location is not None:
             print(conversation_guard.refuse_message("codex", session_id, location), flush=True)
             return 0
-        try:
-            return _resume(session_id)
-        except StartupAborted:
-            _record(session_id, "aborted-before-launch")
-            print("wsctl: startup stopped; Codex pane preserved", flush=True)
-            return 0
+        return _resume(session_id)
     finally:
         try:
             conversation_guard.release("codex", session_id)
@@ -360,21 +288,16 @@ def _resume(session_id: str) -> int:
     if not SESSION_ID_RE.fullmatch(session_id):
         print("wsctl: invalid Codex session UUID", file=sys.stderr)
         return 2
-    _check_startup_abort()
     pane = os.environ.get("TMUX_PANE", "")
     directory = saved_cwd(session_id)
     if directory is not None and not directory_ready(directory):
-        _record(session_id, "waiting-directory")
         print(f"wsctl: waiting for saved Codex directory: {directory}", flush=True)
         deadline = time.monotonic() + DIRECTORY_TIMEOUT
         while not directory_ready(directory):
-            _check_startup_abort()
             if time.monotonic() >= deadline:
-                _record(session_id, "failed")
                 print("wsctl: saved directory unavailable; pane preserved", file=sys.stderr)
                 return 1
             time.sleep(1)
-    _record(session_id, "queued")
     descriptor = os.open(startup_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     child: subprocess.Popen | None = None
@@ -401,10 +324,8 @@ def _resume(session_id: str) -> int:
                 child.terminate()
         signal.signal(signal.SIGTERM, terminate)
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            _check_startup_abort()
             if cancelled:
                 return 143
-            _record(session_id, "starting")
             marker = f"wsctl-start-{uuid.uuid4().hex}"
             print(f"wsctl: resuming {session_id}, attempt {attempt}/{MAX_ATTEMPTS} [{marker}]", flush=True)
             try:
@@ -430,7 +351,6 @@ def _resume(session_id: str) -> int:
             while child.poll() is None and time.monotonic() < deadline:
                 if resumed_session(child.pid, session_id, pane):
                     ready = True
-                    _record(session_id, "ready")
                     break
                 time.sleep(0.2)
             if child.poll() is None:
@@ -438,11 +358,8 @@ def _resume(session_id: str) -> int:
                 # relaunch a possibly live conversation to enforce a deadline.
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 locked = False
-                if not ready:
-                    _record(session_id, "unverified")
-                    # The TUI owns the terminal now. Its input cursor can be
-                    # anywhere, so a supervisor warning would corrupt the
-                    # composer. The receipt exposes the unresolved state.
+                # The TUI owns the terminal now. Its input cursor can be
+                # anywhere, so a supervisor warning would corrupt the composer.
                 result = child.wait()
                 break
             result = child.returncode
@@ -459,64 +376,19 @@ def _resume(session_id: str) -> int:
             print(f"wsctl: Codex session {session_id} exited with status {result}; pane preserved", file=sys.stderr)
         return 143 if cancelled else result if result >= 0 else 128 - result
     finally:
-        try:
-            _record(session_id, "exited")
-        finally:
-            if locked:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-            signal.signal(signal.SIGINT, old_int)
-            signal.signal(signal.SIGTERM, old_term)
-
-
-STARTUP_CONTEXT_OPTION = "--startup-context="
-
-
-def startup_context_argument(context) -> str:
-    """Carry launcher ownership through tmux without changing shell environment."""
-    from .operations import OperationContext
-    context = OperationContext.from_dict(context.to_dict())
-    if context.mode != "startup":
-        raise ValueError("Codex launcher context must be startup")
-    payload = json.dumps(context.to_dict(), separators=(",", ":"), sort_keys=True).encode()
-    return STARTUP_CONTEXT_OPTION + base64.urlsafe_b64encode(payload).decode("ascii")
-
-
-def decode_startup_context(argument: str):
-    from .operations import OperationContext
-    if not isinstance(argument, str) or not argument.startswith(STARTUP_CONTEXT_OPTION):
-        raise ValueError("invalid Codex startup context argument")
-    encoded = argument[len(STARTUP_CONTEXT_OPTION):]
-    if not encoded or len(encoded) > 4096 or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", encoded):
-        raise ValueError("invalid encoded Codex startup context")
-    try:
-        context = OperationContext.from_dict(json.loads(base64.b64decode(
-            encoded.encode("ascii"), altchars=b"-_", validate=True)))
-    except (ValueError, UnicodeError, binascii.Error) as error:
-        raise ValueError("invalid encoded Codex startup context") from error
-    if context.mode != "startup":
-        raise ValueError("Codex launcher context must be startup")
-    return context
+        if locked:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import operations
     arguments = sys.argv[1:] if argv is None else argv
-    if len(arguments) not in {1, 2}:
-        print("wsctl: expected Codex UUID and optional startup context", file=sys.stderr)
+    if len(arguments) != 1:
+        print("wsctl: expected Codex UUID", file=sys.stderr)
         return 2
-    try:
-        if len(arguments) == 1:
-            return resume(arguments[0])
-        context = decode_startup_context(arguments[1])
-        inherited = operations.current()
-        if inherited is not None and inherited != context:
-            raise ValueError("Codex launcher belongs to another operation")
-        with operations.publisher(context):
-            return resume(arguments[0])
-    except (ValueError, TimeoutError) as error:
-        print(f"wsctl: Codex startup refused: {error}", file=sys.stderr)
-        return 2
+    return resume(arguments[0])
 
 
 if __name__ == "__main__":

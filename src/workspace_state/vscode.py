@@ -214,19 +214,6 @@ def validate_vscode(record: Any) -> None:
                 raise ValueError("Invalid VS Code geometry")
 
 
-def needs_storage(record: dict | None) -> bool:
-    """Pure classification: no stat()/resolve() on a possibly blocked mount."""
-    for item in (record or {}).get("windows", []):
-        uris = [folder["uri"] for folder in item.get("folders", [])]
-        if item.get("workspace_file"):
-            uris.append(item["workspace_file"])
-        for uri in uris:
-            parsed = _uri(uri, untitled=True)
-            if parsed.scheme == "file" and host_config.is_storage_path(Path(os.path.normpath(unquote(parsed.path)))):
-                return True
-    return False
-
-
 def _window_aliases(window: dict) -> set[str]:
     values = set(str(item).lower() for item in window.get("app_ids", []))
     values.update(str(window.get(key) or "").lower() for key in ("app_id", "wm_class", "wm_class_instance"))
@@ -259,7 +246,7 @@ def _verify_native_image(window: dict, product: str) -> None:
     raise CommandError("The native editor executable could not be verified")
 
 
-def _bound_project_state(state: dict, window: dict, *, require_proof: bool = False) -> dict:
+def _bound_project_state(state: dict, window: dict) -> dict:
     """Bind a companion's project to the exact identified native editor product."""
     products = {name for name, aliases in PRODUCT_ALIASES.items() if _window_aliases(window) & aliases}
     if len(products) != 1:
@@ -268,9 +255,9 @@ def _bound_project_state(state: dict, window: dict, *, require_proof: bool = Fal
     advertised = state.get("product")
     if advertised is not None and advertised != product:
         raise CommandError("The editor companion and native product disagree")
-    # An old Code companion keeps the original Code-only behavior. Codium and
-    # lifecycle close always require an observed executable, even for old companions.
-    if product == "codium" or advertised is not None or require_proof:
+    # An old Code companion keeps the original Code-only behavior. Codium always
+    # requires an observed executable, even for an old companion.
+    if product == "codium" or advertised is not None:
         _verify_native_image(window, product)
         return {**state, "product": product}
     return state
@@ -386,7 +373,7 @@ def _request_once(endpoint: Path, method: str, token: str | None = None, *, time
         return result
 
 
-def _states(deadline: float, *, busy: list[CompanionBusy] | None = None, tolerant: bool = False) -> list[dict]:
+def _states(deadline: float, *, busy: list[CommandError], tolerant: bool) -> list[dict]:
     root = runtime_root()
     if not root.exists():
         return []
@@ -401,8 +388,6 @@ def _states(deadline: float, *, busy: list[CompanionBusy] | None = None, toleran
         try:
             state = _request(endpoint, "state", timeout=min(.5, deadline - time.monotonic()))
         except CompanionBusy as error:
-            if busy is None:
-                raise
             busy.append(error)
             continue
         except CommandError:
@@ -540,83 +525,23 @@ def _check_product_scope(item: dict, current: list[dict]) -> None:
             raise CommandError("another editor is using its user data directory")
 
 
-_JSONC_STRING = r'"(?:[^"\\]|\\.)*"'
-_JSONC_COMMENTS = re.compile(_JSONC_STRING + r'|//[^\r\n]*|/\*[\s\S]*?\*/')
-_JSONC_TRAILING = re.compile(_JSONC_STRING + r'|,(?=\s*[}\]])')
-
-
-def _settings_object(pairs: list[tuple[str, Any]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate VS Code settings key")
-        result[key] = value
-    return result
-
-
-def _read_user_settings(path: Path) -> dict:
-    # Also allow a symlink to a regular settings file. Nonblocking open avoids
-    # hanging the desktop operation if a settings path is an unexpected FIFO.
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding="utf-8-sig") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MESSAGE:
-            raise ValueError("Unexpected VS Code settings file")
-        raw = stream.read(MAX_MESSAGE + 1)
-    if len(raw) > MAX_MESSAGE:
-        raise ValueError("VS Code settings are too large")
-    # Preserve quoted keys/values, including URLs and literal comment markers.
-    text = _JSONC_COMMENTS.sub(lambda match: match[0] if match[0].startswith('"') else ' ', raw)
-
-    def trailing(match: re.Match) -> str:
-        if match[0] != ",":
-            return match[0]
-        before = match.start() - 1
-        while before >= 0 and text[before].isspace():
-            before -= 1
-        return "" if before >= 0 and text[before] not in "{[,:" else ","
-
-    settings = json.loads(_JSONC_TRAILING.sub(trailing, text), object_pairs_hook=_settings_object)
-    if not isinstance(settings, dict):
-        raise ValueError("VS Code settings must be an object")
-    return settings
-
-
-def _verify_scoped_cold_start(scope: str) -> None:
-    """A parked window stays closed only if a cold start reopens no earlier window."""
-    # Application-scoped settings remain in the default profile even when
-    # this particular window opens under a different editor profile.
-    required = "Lifecycle cold launch requires verified window.restoreWindows='none'"
-    try:
-        settings = _read_user_settings(Path(scope) / "User" / "settings.json")
-    except (OSError, ValueError, RecursionError) as error:
-        raise CommandError(required) from error
-    values = [settings["window.restoreWindows"]] if "window.restoreWindows" in settings else []
-    window = settings.get("window")
-    if isinstance(window, dict) and "restoreWindows" in window:
-        values.append(window["restoreWindows"])
-    if not values or any(value != "none" for value in values):
-        raise CommandError(required)
-
-
 class _LiveWindows:
     def __init__(self):
         self.ids: dict[str, int] = {}
         self.epoch: str | None = None
         self.pairs: dict[str, tuple[int, int, int]] = {}
 
-    def get(self, deadline: float, *, strict: bool = True, skip_busy: bool = False,
-            native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None,
-            accept: Callable[[dict], bool] | None = None) -> list[dict]:
+    def get(self, deadline: float, *, native_window_ids: frozenset[int] | None = None,
+            expected_epoch: str | None = None, accept: Callable[[dict], bool] | None = None) -> list[dict]:
         """Read the live windows.
 
-        With `skip_busy`, a non-strict read omits windows whose companion is
-        busy or broken. A restore uses it, so one extension host cannot hide the
-        other windows. `accept` leaves out companions before their window is
-        identified.
+        A save names the windows that it needs, and they must stay the same
+        meanwhile; an unrelated busy companion does not matter. A restore names
+        none and omits windows whose companion is busy or broken, so one
+        extension host cannot hide the other windows. `accept` leaves out
+        companions before their window is identified.
         """
-        if skip_busy and (strict or native_window_ids is not None):
-            raise ValueError("Only a non-strict global read can skip busy VS Code companions")
+        saving = native_window_ids is not None
         shell = capture_shell()
         if not shell.get("available"):
             raise CommandError("GNOME window state is unavailable for VS Code")
@@ -630,12 +555,8 @@ class _LiveWindows:
         if epoch:
             self.pairs.update(_read_native_pairs(epoch))
         windows = matching_windows(shell)
-        # Only an explicit native-window capture, or the wait for a launched
-        # window, can tolerate an unrelated busy companion. Global discovery
-        # and restoration still fail closed.
-        busy = [] if native_window_ids is not None or skip_busy else None
-        states = _states(deadline, **({} if busy is None else {"busy": busy}),
-                         **({"tolerant": True} if skip_busy else {}))
+        busy: list[CommandError] = []
+        states = _states(deadline, busy=busy, tolerant=not saving)
         if accept is not None:
             states = [state for state in states if accept(state)]
         result = []
@@ -655,14 +576,10 @@ class _LiveWindows:
                 except (FileNotFoundError, ConnectionRefusedError):
                     continue  # closed after it reported its state
                 except CompanionBusy as error:
-                    if busy is not None:
-                        busy.append(error)
-                        continue
-                    if strict:
-                        raise
+                    busy.append(error)
                     continue
                 except CommandError as error:
-                    if strict or (native_window_ids is not None and not isinstance(error, CompanionNotReady)):
+                    if saving and not isinstance(error, CompanionNotReady):
                         raise
                     continue
                 if epoch:
@@ -672,7 +589,7 @@ class _LiveWindows:
                         _remember_native_pair(epoch, instance, pair)
                 else:
                     self.ids[instance] = native["id"]
-            if native_window_ids is not None:
+            if saving:
                 if native["id"] in identified_ids:
                     raise CommandError("Several VS Code companions identified the same native window")
                 identified_ids.add(native["id"])
@@ -681,7 +598,7 @@ class _LiveWindows:
             try:
                 item = _project(_bound_project_state(state, native))
             except CommandError:
-                if strict or native_window_ids is not None:
+                if saving:
                     raise
                 continue
             result.append({**item, "instance": instance, "endpoint": state["endpoint"], "shell": native,
@@ -690,11 +607,10 @@ class _LiveWindows:
                            "text_editor_uris": state.get("text_editor_uris"),
                            "capabilities": state.get("capabilities", []),
                            "terminal_count": state.get("terminal_count"),
-                           "lifecycle_close_problem": _strict_close_problem(state),
                            "workspace_launch_markers": state.get("workspace_launch_markers", [])})
         if len({item["shell"]["id"] for item in result}) != len(result):
             raise CommandError("Several VS Code companions identified the same native window")
-        if native_window_ids is not None:
+        if saving:
             if {item["shell"]["id"] for item in result} != native_window_ids and busy:
                 raise busy[0]
             latest = capture_shell()
@@ -706,17 +622,6 @@ class _LiveWindows:
             if (not latest.get("available") or latest.get("enable_epoch") != shell.get("enable_epoch")
                     or set(before) != native_window_ids or before != after or before != observed):
                 raise CommandError("VS Code native windows changed while capturing; checkpoint not replaced")
-        elif strict:
-            # Identification yields to the compositor. Native recovery may
-            # create another window meanwhile, before its extension activates.
-            latest = capture_shell()
-            if not latest.get("available"):
-                raise CommandError("GNOME window state is unavailable for VS Code")
-            if latest.get("enable_epoch") != epoch:
-                raise CommandError("VS Code native window identity changed while capturing")
-            if {item["shell"]["id"]: item["shell"].get("pid") for item in result} != {
-                    window["id"]: window.get("pid") for window in matching_windows(latest)}:
-                raise CompanionNotReady("VS Code companion is not ready for every open window; if this persists, install/enable it in each profile")
         return result
 
     @_serialized_identification
@@ -758,41 +663,30 @@ class _LiveWindows:
                 pass  # companion additionally expires the panel after 3 seconds
 
 
-def _settled_windows(live: _LiveWindows, deadline: float, *, strict: bool = True,
-                     native_window_ids: frozenset[int] | None = None, expected_epoch: str | None = None) -> list[dict]:
+def _settled_windows(live: _LiveWindows, deadline: float, native_window_ids: frozenset[int],
+                     expected_epoch: str | None) -> list[dict]:
     """Read the live windows, waiting for one that is just closing to be gone."""
     until = min(deadline, time.monotonic() + CLOSING_SECONDS)
     while True:
         try:
-            return live.get(deadline, strict=strict, **({"native_window_ids": native_window_ids,
-                                                        "expected_epoch": expected_epoch}
-                                                       if native_window_ids is not None else {}))
+            return live.get(deadline, native_window_ids=native_window_ids, expected_epoch=expected_epoch)
         except CompanionBusy:
             if time.monotonic() >= until:
                 raise
         time.sleep(.1)
 
 
-def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = False,
-                   native_window_ids: frozenset[int] | None = None, strict_close: bool = False) -> dict:
-    """Capture projects. Strict close additionally proves there is no unrecorded work."""
-    shell = shell if shell is not None else capture_shell()
+def capture_vscode(shell: dict, native_window_ids: frozenset[int]) -> dict:
     if not shell.get("available"):
         raise CommandError("Cannot capture VS Code without GNOME window state")
     record = {"provider": "vscode", "version": 1, "windows": []}
-    before = matching_windows(shell)
-    if native_window_ids is not None:
-        before = [item for item in before if item["id"] in native_window_ids]
+    before = [item for item in matching_windows(shell) if item["id"] in native_window_ids]
     if not before:
         return record
     deadline = time.monotonic() + 15
     live = _LiveWindows()
-    if native_window_ids is None:
-        captured = _settled_windows(live, deadline)
-    else:
-        requested = frozenset(window["id"] for window in before)
-        captured = _settled_windows(live, deadline, strict=False, native_window_ids=requested,
-                                    expected_epoch=shell.get("enable_epoch"))
+    captured = _settled_windows(live, deadline, frozenset(window["id"] for window in before),
+                                shell.get("enable_epoch"))
     if {item["shell"]["id"] for item in captured} != {window["id"] for window in before}:
         raise CommandError("VS Code windows changed while capturing; checkpoint not replaced")
     workspaces = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
@@ -800,36 +694,23 @@ def capture_vscode(shell: dict | None = None, *, include_native_ids: bool = Fals
     originals = {window["id"]: window for window in before}
     for live in captured:
         window = originals[live["shell"]["id"]]
-        if native_window_ids is not None and any(live["shell"].get(key) != window.get(key) for key in ("pid", "workspace")):
+        if any(live["shell"].get(key) != window.get(key) for key in ("pid", "workspace")):
             raise CommandError("VS Code native window identity changed while capturing; checkpoint not replaced")
-        if strict_close:
-            problem = live.get("lifecycle_close_problem") or _strict_close_problem(live)
-            if problem:
-                raise UnsafeEditorState(problem)
-            # Recheck the native image even when using an older Code companion.
-            live = _bound_project_state(live, window, require_proof=True)
         item = _project(live)
-        if strict_close:
-            if item["kind"] not in {"folder", "workspace"}:
-                raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
-            _verify_scoped_cold_start(item["user_data_dir"])
         item["placement"] = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}
         item["placement"]["workspace_name"] = workspaces.get(window.get("workspace"), "")
         if item["dirty_count"] and item.get("hot_exit") not in {"onExit", "onExitAndWindowClose"}:
             raise UnsafeEditorState("VS Code has unsaved edits without verified Hot Exit recovery; save them or enable native recovery before shutdown")
         if volatile_project(item):
-            if strict_close:
-                raise UnsafeEditorState("A volatile editor project has no recoverable lifecycle recipe")
             continue
         if item.get("product", "code") != "code":
             record["version"] = 2
-        if include_native_ids:
-            item["_native_id"] = window["id"]
-            blockers = live.get("switch_blockers")
-            item["_unsupported_editors"] = None if blockers is not None else live.get("unsupported_editors")
-            item["_switch_blockers"] = blockers
-            item["_supports_workspace_switch"] = "workspace_switch" in live.get("capabilities", ())
-            item["_vscode_instance"] = live["instance"]
+        item["_native_id"] = window["id"]
+        blockers = live.get("switch_blockers")
+        item["_unsupported_editors"] = None if blockers is not None else live.get("unsupported_editors")
+        item["_switch_blockers"] = blockers
+        item["_supports_workspace_switch"] = "workspace_switch" in live.get("capabilities", ())
+        item["_vscode_instance"] = live["instance"]
         record["windows"].append(item)
     validate_vscode(record)
     return record
@@ -848,49 +729,6 @@ def saved_text_editors(item: dict) -> list[str]:
 
 def _live_text_editors(state: dict) -> set[str]:
     return set(state.get("text_editor_uris", state.get("editor_uris", [])))
-
-
-def _strict_close_problem(state: dict) -> str | None:
-    """Lifecycle never assumes a clean preview, webview or terminal is recoverable."""
-    capabilities = state.get("capabilities")
-    if not isinstance(capabilities, (tuple, list)) or "lifecycle_close" not in capabilities:
-        return "Editor lifecycle close requires an updated companion"
-    counts = (state.get("dirty_count"), state.get("unsupported_editors"), state.get("terminal_count"))
-    if any(type(value) is not int or value < 0 for value in counts):
-        return "Editor lifecycle close state could not be verified"
-    dirty, unsupported, terminals = counts
-    blockers = switch_blockers(state)
-    if dirty or blockers != []:
-        return "The editor has unsaved edits, active tasks or unverified state"
-    if unsupported:
-        return "The editor has tabs whose state cannot be restored"
-    # No integrated terminal is recreated by the editor recipe. Even a tmux
-    # client may destroy a session when it is the last attachment.
-    if terminals:
-        return "Detach or close integrated terminals before parking this editor"
-    return None
-
-
-def verify_switch_close(saved: dict, *, strict: bool = False) -> None:
-    endpoint = runtime_root() / (saved["_vscode_instance"] + ".sock")
-    state = _request(endpoint, "state")
-    if strict or state.get("product") is not None or saved.get("product") is not None:
-        shell = capture_shell()
-        matches = [window for window in matching_windows(shell) if window.get("id") == saved.get("_native_id")]
-        if not shell.get("available") or len(matches) != 1:
-            raise CommandError("The native editor window could no longer be verified")
-        state = _bound_project_state(state, matches[0], require_proof=strict or saved.get("product") is not None)
-    if strict and (problem := _strict_close_problem(state)):
-        raise UnsafeEditorState(problem)
-    if strict:
-        if saved.get("kind") not in {"folder", "workspace"}:
-            raise UnsafeEditorState("Save this editor as a folder or workspace before parking it")
-        _verify_scoped_cold_start(saved["user_data_dir"])
-    blockers = switch_blockers(state)
-    blocked = (state.get("dirty_count") != 0 or state.get("unsupported_editors") != 0) if blockers is None else bool(blockers)
-    if (_identity(_project(state)) != _identity(saved) or blocked
-            or _live_text_editors(state) != set(saved_text_editors(saved))):
-        raise CommandError("VS Code editors changed; the window was left open")
 
 
 def _check_resource(uri: str, *, folder: bool, deadline: float | None = None) -> None:
@@ -980,7 +818,7 @@ def _look(desk: steps.Desktop, live: _LiveWindows, item: dict, marker: str | Non
     """The open windows that are this saved one, by GNOME window number."""
     with desk.turn("vscode.live"):
         desk.shell()
-        windows = live.get(time.monotonic() + 10, strict=False, skip_busy=True,
+        windows = live.get(time.monotonic() + 10,
                            accept=lambda state: _could_be(state, item, marker))
     return {window["shell"]["id"]: window for window in windows if marker or _identity(window) == _identity(item)}
 
@@ -1128,7 +966,7 @@ def _open(item: dict, saved: list[dict], label: str, desk: steps.Desktop) -> int
     return window["shell"]["id"]
 
 
-def rows(record: dict | None, *, workspace: str | None = None, together: Collection[dict] = ()) -> list[steps.Row]:
+def rows(record: dict | None, *, together: Collection[dict] = ()) -> list[steps.Row]:
     """The saved editor windows, each opened through its own row.
 
     `together` are the windows of all workspaces that the same procedure opens.
@@ -1139,8 +977,6 @@ def rows(record: dict | None, *, workspace: str | None = None, together: Collect
     saved = record["windows"]
     result = []
     for index, item in enumerate(saved, 1):
-        if workspace and item["placement"]["workspace_name"] != workspace:
-            continue
         label = _label(item)
         result.append(steps.Row(f"vscode:{index}", label,
                                 tuple(sorted(PRODUCT_ALIASES[item.get("product", "code")])), item["placement"],

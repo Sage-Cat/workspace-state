@@ -375,12 +375,11 @@ def _label(recipe: dict) -> str:
     return f"Kitty {recipe['group']}"
 
 
-def rows(record: dict | None, *, workspace: str | None = None) -> list[Row]:
+def rows(record: dict | None) -> list[Row]:
     """The saved dashboard windows; other Kitty windows are never taken or closed."""
     if record is None:
         return []
     validate(record)
     return [Row(f"kitty:{index}", _label(item["dashboard"]), tuple(sorted(ALIASES)), item["placement"],
                 partial(_open, item["dashboard"]))
-            for index, item in enumerate(record["windows"], 1)
-            if not workspace or item["placement"]["workspace_name"] == workspace]
+            for index, item in enumerate(record["windows"], 1)]

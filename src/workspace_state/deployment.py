@@ -1058,25 +1058,40 @@ def _migrated_inventory(original: str) -> str:
     return updated
 
 
-_CHECKPOINT_SOURCE = (
-    '[[sources]]\nid = "workspace-checkpoint"\nlabel = "Workspace checkpoint"\nkind = "systemd"\n'
-    'unit = "wsctl-checkpoint.service"\nexpected = "on-demand"\nownership = "first-party"\n'
-    'source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/cli.py"\n')
+# The units of the older coordinator, and what does their work now.
+_LIFECYCLE_SOURCES = {
+    'wsctl-gnome-session.service': ('workspace-final-save', 'Workspace final save',
+                                    'wsctl-lifecycle-shutdown.service', 'lifecycle_shutdown.py'),
+    'wsctl-login-finalize.service': ('workspace-restore', 'Workspace restore',
+                                     'wsctl-lifecycle-restore.service', 'lifecycle.py'),
+    'wsctl-checkpoint.service': ('workspace-save', 'Workspace save',
+                                 'wsctl-lifecycle-checkpoint.service', 'lifecycle_save.py'),
+}
 
 
-def _with_checkpoint_source(original: str) -> str:
-    """Add the periodic checkpoint unit to an inventory of ours that lacks it.
+def _with_lifecycle_sources(original: str) -> str:
+    """Name the lifecycle units in place of the older ones that this release no longer has.
 
-    Only an inventory that already lists first-party wsctl units is ours to extend;
-    a custom file keeps exactly what it has. Everything present is kept verbatim.
+    Only first-party entries of those units change; comments and every other entry stay
+    verbatim. An older release adds its own entry again after a rollback, so an entry
+    whose unit is already listed goes instead.
     """
-    sources = tomllib.loads(original).get('sources', [])
-    units = {entry.get('unit') for entry in sources if isinstance(entry, dict)}
-    ours = any(entry.get('ownership') == 'first-party' and str(entry.get('unit', '')).startswith('wsctl-')
-               for entry in sources if isinstance(entry, dict))
-    if not ours or 'wsctl-checkpoint.service' in units:
-        return original
-    updated = original + ('' if original.endswith('\n') or not original else '\n') + '\n' + _CHECKPOINT_SOURCE
+    listed = {entry.get('unit') for entry in tomllib.loads(original).get('sources', [])}
+    blocks = re.split(r'(?=^\[\[sources\]\]\s*$)', original, flags=re.MULTILINE)
+    for index, block in enumerate(blocks):
+        if not block.startswith('[[sources]]'):
+            continue
+        entry = tomllib.loads(block)['sources'][0]
+        if entry.get('ownership') != 'first-party' or entry.get('unit') not in _LIFECYCLE_SOURCES:
+            continue
+        identifier, label, unit, module = _LIFECYCLE_SOURCES[entry['unit']]
+        rest = re.sub(r'^(?:\[\[sources\]\]|[A-Za-z_]+\s*=.*)\n?', '', block, flags=re.MULTILINE)
+        blocks[index] = rest.lstrip('\n') if unit in listed else (
+            f'[[sources]]\nid = "{identifier}"\nlabel = "{label}"\nkind = "systemd"\nunit = "{unit}"\n'
+            'expected = "on-demand"\nownership = "first-party"\n'
+            f'source_ref = "~/Projects/ubuntu-workspace/workspace-state/src/workspace_state/{module}"\n{rest}')
+        listed.add(unit)
+    updated = ''.join(blocks)
     tomllib.loads(updated)
     return updated
 
@@ -1092,7 +1107,7 @@ def _replace_inventory(path: Path, updated: str) -> None:
 
 
 _INVENTORY_MIGRATIONS = ((_migrated_inventory, '.before-input-guard-v2'),
-                         (_with_checkpoint_source, '.before-checkpoint-source'))
+                         (_with_lifecycle_sources, '.before-lifecycle-sources'))
 
 
 def _migrated_inventory_all(original: str) -> str:
@@ -1191,19 +1206,6 @@ def _process_start(pid: int) -> str:
 
 def _boot_id() -> str:
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-
-
-def record_coordinator_build(login_key: str) -> dict:
-    """Called by the coordinator itself; never infers another process's build."""
-    root = Locations.environment().runtime / 'workspace-state'
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    details = root.lstat()
-    if not stat.S_ISDIR(details.st_mode) or details.st_uid != os.getuid() or details.st_mode & 0o077:
-        raise ValueError('coordinator receipt directory is not private')
-    value = {'schema_version': 1, 'pid': os.getpid(), 'start_tick': _process_start(os.getpid()),
-             'boot_id': _boot_id(), 'login_key': str(login_key), 'build': build_fingerprint()}
-    _json(root / 'coordinator-build.json', value)
-    return value
 
 
 def _coordinator_state(path: Path) -> dict:

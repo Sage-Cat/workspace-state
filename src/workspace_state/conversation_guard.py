@@ -31,8 +31,6 @@ PANE_FORMAT = "\t".join([
     "#{pane_index}", "#{pane_current_path}",
 ])
 PROC_ROOT = Path("/proc")
-# Evidence strong enough to refuse a second client but never to verify one.
-REFUSE_ONLY = frozenset({"native-title", "title-conflict"})
 # Evidence of a launcher rather than a hook- or rollout-verified client.
 LAUNCHER_EVIDENCE = frozenset({"restore-wrapper", "resume-claim"})
 
@@ -253,16 +251,13 @@ def matching(index: dict[str, Any], provider: str, session_id: str) -> list[Any]
     return found
 
 
-def live_locations(*, exclude_sessions: Collection[str] = (), exclude_pane: str = "",
-                   include_launchers: bool = True, verified_only: bool = False,
+def live_locations(*, exclude_pane: str = "",
                    runner: Callable[[list[str]], str] = run) -> dict[str, list[str]]:
     """Map live provider-qualified conversations to their `session:window.pane`.
 
     Codex launchers that still wait to start a client (`restore-wrapper`) and
-    Claude clients known only by their launcher's claim (`resume-claim`) count
-    only when `include_launchers` is true. Concurrent launchers coordinate through
-    `claim`, so a launcher looking for a real client excludes them.
-    `verified_only` drops evidence that may refuse but never verify.
+    Claude clients known only by their launcher's claim (`resume-claim`) do not
+    count: concurrent launchers coordinate through `claim`.
     """
     try:
         output = runner(["tmux", "list-panes", "-a", "-F", PANE_FORMAT])
@@ -277,7 +272,7 @@ def live_locations(*, exclude_sessions: Collection[str] = (), exclude_pane: str 
             if len(parts) != 6:
                 continue
             pane_id, pane_pid, session, window, pane, cwd = parts
-            if pane_id == exclude_pane or session in exclude_sessions:
+            if pane_id == exclude_pane:
                 continue
             try:
                 providers = _client_providers(int(pane_pid), children, names)
@@ -285,18 +280,15 @@ def live_locations(*, exclude_sessions: Collection[str] = (), exclude_pane: str 
             except (OSError, ValueError):
                 continue
             for provider, session_id, evidence in found:
-                if ((not include_launchers and evidence in LAUNCHER_EVIDENCE)
-                        or (verified_only and evidence in REFUSE_ONLY)):
-                    continue
-                result.setdefault(normalized_key(provider, session_id), []).append(
-                    f"{session}:{window}.{pane}")
+                if evidence not in LAUNCHER_EVIDENCE:
+                    result.setdefault(normalized_key(provider, session_id), []).append(
+                        f"{session}:{window}.{pane}")
     return result
 
 
-def running_elsewhere(provider: str, session_id: str, *, exclude_pane: str = "",
-                      runner: Callable[[list[str]], str] = run) -> str | None:
+def running_elsewhere(provider: str, session_id: str, *, exclude_pane: str = "") -> str | None:
     """Return where a live client already holds this conversation, if anywhere."""
-    locations = live_locations(exclude_pane=exclude_pane, include_launchers=False, runner=runner)
+    locations = live_locations(exclude_pane=exclude_pane)
     found = matching(locations, provider, session_id)
     return found[0] if found else None
 
@@ -306,16 +298,3 @@ def refuse_message(provider: str, session_id: str, location: str | None) -> str:
     where = f"already runs in {location}" if location else "is already being resumed in another pane"
     return (f"wsctl: {label} conversation {session_id} {where}; "
             "no second client was started and this pane stays a shell")
-
-
-def live_sessions(*, runner: Callable[[list[str]], str] = run) -> dict[str, set[str]]:
-    """Map verified live clients to the tmux sessions showing them.
-
-    Waiting launchers and title-only evidence do not count: verification must
-    never accept a conversation that only a native title suggests.
-    """
-    return {
-        key: {location.rsplit(":", 1)[0] for location in locations}
-        for key, locations in live_locations(include_launchers=False, verified_only=True,
-                                             runner=runner).items()
-    }

@@ -1,5 +1,5 @@
 [Unit]
-Description=Remember owned-system incidents for the next workspace restoration
+Description=Scan the owned systems every five minutes
 
 [Timer]
 OnBootSec=2min

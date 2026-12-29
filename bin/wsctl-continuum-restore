@@ -1,6 +1,0 @@
-#!/bin/sh
-# Compatibility shim for tmux configurations that still point
-# @resurrect-restore-script-path here. wsctl alone restores tmux from its own
-# snapshot, so this never starts tmux-resurrect and always succeeds.
-echo "wsctl: tmux-resurrect restore is obsolete; wsctl restores tmux itself" >&2
-exit 0

@@ -178,11 +178,10 @@ def load_config(path: Path | None = None) -> Configuration:
 
 
 def configured() -> bool:
-    """A malformed existing config must fail closed, even for legacy commands."""
+    """Whether lifecycle mode is enabled. A malformed existing config must fail closed."""
     path = config_path()
     if not path.exists() and not path.is_symlink():
-        # Removing the configuration must not silently re-enable the legacy
-        # global owner while independent workspace intent still exists.
+        # A removed configuration must not look like a fresh installation while saves exist.
         root = data_home() / "lifecycle"
         if root.exists() or root.is_symlink():
             raise StateError("lifecycle state exists but its configuration is missing; restoration is fenced")
@@ -536,3 +535,13 @@ def session_id() -> str | None:
     except (AttributeError, session.GLib.Error):
         return None
     return hashlib.sha256(str(owner).encode()).hexdigest()[:16]
+
+
+def saved_sessions() -> set[str]:
+    """The tmux sessions of the current saves; a new terminal must not take such a name."""
+    store, names = Store(), set()
+    if configured():
+        for workspace in load_config().workspaces.values():
+            if digest := store.read(workspace)["checkpoint"]:
+                names |= {session["name"] for session in store.recipe(workspace, digest)["sessions"]}
+    return names

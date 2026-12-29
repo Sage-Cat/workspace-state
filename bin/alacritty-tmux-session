@@ -1,13 +1,12 @@
 #!/bin/sh
 
 # A user terminal gets a temporary workspace-scoped tmux session on every
-# launch, so it never creates or attaches `main` before wsctl restores the
-# saved one; this wrapper starts no restore. A temporary session never takes
-# the name of a saved tmux session, so restore can always recreate it; if the
-# saved names cannot be read, the name gets a per-launch suffix (this
-# wrapper's PID). Every tmux target names the session exactly (`=`): a closed
-# `Workspace-1` must never resolve to a restored `Workspace-10`. The window
-# title is the session name, and tmux keeps it current (`set-titles`).
+# launch. It never takes the name of a saved tmux session, also of a parked
+# workspace, so wsctl can always open the saved one; if the saved names cannot
+# be read, the name gets a per-launch suffix (this wrapper's PID). Every tmux
+# target names the session exactly (`=`): a closed `Workspace-1` must never
+# resolve to a restored `Workspace-10`. The window title is the session name,
+# and tmux keeps it current (`set-titles`).
 unset WINIT_UNIX_BACKEND
 script_path=$(readlink -f -- "$0")
 bin_dir=$(CDPATH= cd -- "$(dirname -- "${script_path}")" && pwd)
@@ -15,7 +14,8 @@ repo_dir=$(CDPATH= cd -- "${bin_dir}/.." && pwd)
 
 saved_sessions_rc=0
 saved_sessions=$(PYTHONPATH="${repo_dir}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-  /usr/bin/timeout 5 python3 -m workspace_state.startup saved-sessions 2>/dev/null) ||
+  /usr/bin/timeout 5 python3 -c 'from workspace_state.lifecycle_store import saved_sessions
+print(*saved_sessions(), sep="\n")' 2>/dev/null) ||
   saved_sessions_rc=1
 
 session_name=""
