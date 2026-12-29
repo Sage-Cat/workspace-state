@@ -20,7 +20,7 @@ route.
 | Route | Required handoff |
 | --- | --- |
 | Another Window Session Manager (AWSM) | Disable automatic previous-session restore, its generated XDG autostart and its Shell extension. Preserve saved data. |
-| Previous wsctl | Disable the old GNOME restore, checkpoint timer, login finalizer, tmux shutdown and any separately configured shutdown-save service. Preserve legacy snapshots and archives. |
+| A wsctl release with the older commands | Upgrade as described [below](#upgrade-from-a-release-with-the-older-commands). Its units must not be active. Preserve its snapshots and archives. |
 | Chrome | Configure every managed profile to start without replaying the previous session. Verify the companion's installed and running version and profile identity. A closed profile is started once with one marker window. |
 | VS Code or VSCodium | Install the companion for the actual product and profile. The application-scoped user setting `window.restoreWindows` must explicitly be `none` to park a workspace with an editor. Preserve native Hot Exit data. Save unsaved work before parking. |
 | Kitty | Preserve layouts and logout snapshots. Disable the automatic Kitty restore prepare/place services and any launcher or autostart that opens a saved Kitty desktop. The native dashboard adapter saves the Agent Deck profile and group. A window that cannot be saved keeps its previous content. A Kitty window that runs only idle shells, such as one reopened from a logout snapshot, is not saved. |
@@ -83,9 +83,45 @@ schedule mechanism. Keep lifecycle mode disabled for the installation login.
 Verify the installed files before preparing a separate lifecycle activation at
 a subsequent graphical login.
 
+## Upgrade from a release with the older commands
+
+The commands `wsctl save`, `restore`, `show`, `forget`, `workspace`, `startup` and
+`tmux` are gone, and so are their units: `wsctl-gnome-session.service`,
+`wsctl-checkpoint.service` and `.timer`, `wsctl-login-finalize.service`,
+`wsctl-tmux-shutdown.service` and `wsctl-workspace-restored.target`. The installer
+removes their files and keeps a backup. The saves of the lifecycle mode keep their
+format, so the previous release can still read them after a rollback.
+
+| You had | Now |
+| --- | --- |
+| `wsctl save` | `wsctl lifecycle checkpoint` |
+| `wsctl show` | `wsctl lifecycle windows` |
+| `wsctl restore` | `wsctl lifecycle set NAME active` |
+| `wsctl workspace off\|on` | `wsctl lifecycle set NAME parked\|active` |
+
+Before you schedule the release:
+
+1. If you still use the older commands, [import their state](#preserve-the-migration-input)
+   and turn the lifecycle mode on. Otherwise nothing saves or restores the desktop
+   after the upgrade.
+2. Remove `wsctl tmux …`, `wsctl-continuum-save` and `wsctl-continuum-restore` from
+   the tmux configuration and set `@continuum-restore 'off'`. A hook that stays
+   only prints an error.
+3. Look for your own units that name `wsctl-workspace-restored.target`. An ordering
+   on it does nothing now, and a unit that requires it no longer starts. An older
+   `make install-session` wrote such a file for every drive, and the installer
+   leaves it alone: remove `*.d/50-workspace-restore.conf` under
+   `~/.config/systemd/user` yourself.
+
+After the upgrade `systemctl --user is-enabled wsctl-alerts.timer` must say
+`enabled`; enable the timer if you want the scans. Links of
+removed units under `*.target.wants/` do nothing; `systemctl --user disable
+wsctl-alerts.service` removes the one of the alerts service.
+
 ## Preserve the migration input
 
-Migration accepts legacy checkpoints and archives without replacing them. Use
+Migration accepts the checkpoints and archives of the older commands without
+replacing them. Use
 a private copy of the source to make the dry run and subsequent import
 reproducible, especially when an old periodic save is still possible. Take the
 copy from a consistent checkpoint with an old save completed in the authorized
@@ -201,13 +237,11 @@ procedure is for a later authorized change.
    is present, verify its running managed mode. Independent external windows
    can be listed in `external_app_ids`, so that saves leave them out.
 2. Disable only observed old restore owners and their automatic enablement
-   links, including `wsctl-gnome-session.service`,
-   `wsctl-checkpoint.timer`, `wsctl-login-finalize.service`,
-   `wsctl-shutdown-save.service` if present, `wsctl-tmux-shutdown.service`,
-   `kitty-restore-prepare.service` and `kitty-restore-place.service` if
-   present, and the AWSM routes above. Leave live old coordinators and tmux
-   processes intact until their session ends. Follow each application's
-   procedure for disabling independent native replay.
+   links: `kitty-restore-prepare.service` and `kitty-restore-place.service` if
+   present, the AWSM routes above and, if the installed release still has the
+   older commands, its units. Leave live old processes and tmux intact until
+   their session ends. Follow each application's procedure for disabling
+   independent native replay.
 
    For immutable Desktop Workspace installs, keep every canonical package-owned
    unit symlink recorded in `desktop-releases/installation.json`. On systemd 255,
@@ -264,8 +298,8 @@ mode prevents their work. The timer ends with the graphical session. If the
 restore service remains enabled while the mode is disabled, its timer may
 reach the condition, but it does not perform capture.
 
-The shutdown client holds the legacy coordinator's process-held lock.
-It registers for GNOME end-session and logind shutdown signals and delegates
+The shutdown client holds a process-held lock, which the shutdown client of an
+older release holds as well. It registers for GNOME end-session and logind shutdown signals and delegates
 the final save to the existing bounded process-group handling. Its budget is
 at most 20 seconds, adjusted to logind's delay window. A timeout terminates
 the checkpoint's worker group and releases the delay inhibitor. GNOME receives
@@ -305,8 +339,7 @@ recorded before migration. If a release rollback is required, schedule the
 verified previous immutable revision through the established deployment
 procedure. Retain both the old checkpoint archives and the new lifecycle
 directory. There is no automatic reverse migration of the new per-workspace
-work into the old canonical recipe. Explicitly recover affected recipes before
-allowing an unfiltered legacy startup.
+work into the old global snapshot.
 
 Before activating the previous route, verify that the lifecycle login service
 cannot run and that only the selected previous route will restore

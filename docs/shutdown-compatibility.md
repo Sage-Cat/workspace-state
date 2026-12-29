@@ -43,18 +43,6 @@ it applies to newly launched workspace-state app units.
 
 An ordering dependency on GNOME Shell alone is insufficient: Shell can exit
 through the session protocol before systemd starts stopping the app services.
-After the verified checkpoint and committed HUD countdown, the coordinator
-therefore drains the exact managed app units before releasing the native
-shutdown action. It records their invocation identities and waits for their
-stop jobs; failure or withdrawn authorization prevents handoff. This step does
-not run during checkpoint capture or a still-cancellable countdown.
-
-Workspace capture starts after joining startup workers; there is no separate
-application-helper integrity preflight. Existing managed app units may retain
-their checkout or installed helper paths. Before stopping an application, the
-coordinator still requires its exact transient user unit, invocation, cgroup,
-stop command and unit argument. A helper's release directory or write mode does
-not determine whether the current workspace can be saved.
 
 The tmux policy applies only to the `tmux-spawn-` scope prefix. It does not stop
 panes during installation or checkpoint capture, shorten their timeout, or

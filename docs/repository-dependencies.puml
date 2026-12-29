@@ -8,7 +8,7 @@ skinparam ArrowColor #285879
 skinparam componentBackgroundColor #EAF4FA
 left to right direction
 title Public repository dependencies
-component "workspace-state\nDesktop coordinator and installer" as Workspace
+component "workspace-state\nSaves, restore and installer" as Workspace
 component "gnome-winctl\nWindow placement" as Windows
 component "login-hud\nProgress and shutdown UI" as HUD
 component "hide-suspend\nPower menu extension" as Suspend

@@ -16,7 +16,7 @@ wsctl alerts list
 ```
 
 This narrow installer installs the CLI link, collector service/timer and initial
-inventory. It does not restart the coordinator, applications, drives or GNOME.
+inventory. It does not restart applications, drives or GNOME.
 Repeated installation preserves the existing inventory. Full `make install`
 also includes it. Uninstall removes the collector units but preserves incident
 history and the inventory. Python 3.11+ and systemd are required; GNOME error
@@ -31,8 +31,8 @@ writable. Duplicate IDs, wildcards, shell commands and unrecognized adapters
 are rejected. This is an explicit reviewed allowlist, **not heuristic discovery
 of all installed services**. New own applications must be registered here.
 
-The bundled inventory contains ten local first-party components: the workspace
-coordinator/finalizer, cloud metadata check, cache cleaner, browser companion,
+The bundled inventory contains eleven local first-party components: the final
+save, restore and timed save of the workspaces, the cloud metadata check, cache cleaner, browser companion,
 and five GNOME extensions. Personal applications and remote services belong in
 private inventory files under the configuration directory above. Existing
 installed inventories are preserved; publishing this template does not replace
@@ -50,12 +50,11 @@ successful one-shot job is not classified as a missing daemon.
 
 ## Collection and honest coverage
 
-The collector runs after `wsctl-workspace-restored.target` and every five minutes
-via `wsctl-alerts.timer`, including while the HUD is closed. It uses up to four
+The collector runs every five minutes via `wsctl-alerts.timer`, including while
+the HUD is closed. It uses up to four
 workers, per-command deadlines, a 55-second queue budget and a 90-second service
 timeout. Shutdown never starts it; it has only normal stop ordering against
-`shutdown.target`, no inhibitor or repair actions. Explicit ordering after the
-workspace target prevents slow checks from delaying that target or drives. Network work
+`shutdown.target`, no inhibitor or repair actions. Network work
 never holds the incident database lock. Overlapping scans are refused.
 An execution condition skips automatic scans without an active graphical
 session, so intentionally dormant GNOME session services do not become false
@@ -121,6 +120,11 @@ wsctl alerts resolve my-owned-app drive-auth
 wsctl alerts list --history
 ```
 
+![The report, acknowledge and resolve commands with example data](screenshots/incident-lifecycle.png)
+
+`python3 docs/capture-cli.py` renders this picture from the real commands with
+temporary configuration and state.
+
 Use stable event IDs for retries. An application can call these fixed CLI argv
 directly without a shell; reporting errors must not crash that application. The
 local report API is intended for the current user's programs. Server sources
@@ -155,7 +159,7 @@ the new tab is naturally presented on the next eligible post-boot restoration.
 
 ## Verification
 
-`make test` includes temporary private-database CLI tests, persistence across
+`make check` includes temporary private-database CLI tests, persistence across
 reopens/boots, deduplication/recurrence, acknowledgement vs resolution, registry
 rejection, scoped read-only SSH and browser calls, log filtering/redaction,
 disabled/one-shot lifecycle handling, timeouts, permission failures and incomplete

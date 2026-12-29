@@ -1,36 +1,30 @@
 # Workspace State
 
-Save and restore a GNOME Wayland desktop: application windows, workspaces,
-monitors, browser tabs and terminal layouts. Requires Python 3.11+ and GNOME 46.
+Save and restore a GNOME Wayland desktop, one workspace at a time: application
+windows, monitors, browser tabs and terminal layouts. Requires Python 3.11+ and
+GNOME 46.
 
 ![Restoration progress](docs/screenshots/restoration.png)
 
-Native HUD screenshot with example data. [More screenshots](docs/visual-guide.md).
+Native HUD screenshot with example data.
 
-- Restore Chrome, Alacritty/tmux, VS Code, Nemo and supported social apps.
-- Restore Agent Deck dashboards and their saved Claude Code and Codex conversations.
-- Checkpoint every five minutes, plus one bounded final save at power-off; shutdown is never blocked or cancelled.
-- Keep the last good checkpoint when a new capture is incomplete.
-- Show restoration progress and reported application problems in Login HUD.
+- Restore Chrome, Alacritty with tmux, VS Code, Nemo, Kitty dashboards of Agent
+  Deck, Trilium and configured desktop apps.
+- Keep each workspace open, open in the background or parked, and switch several
+  at once with a profile.
+- Save every open workspace every five minutes and once more at power-off;
+  shutdown is never blocked or cancelled.
+- Show the restoration and what was not done in Login HUD.
 
-## Workspace Lifecycle Manager
-
-The opt-in lifecycle mode keeps stable workspace identities and independent
-workspace checkpoints. It supports permanent slots or removing verified parked
-slots from GNOME, Active, Background and Parked states,
-profiles, explicit resource ownership, and a Login HUD management panel.
 Each procedure runs once. A window that does not open or cannot be moved is a
 yellow note on its workspace; a failure of the desktop itself stops the
-operation in red. The lifecycle owner restores layouts without replaying agent
-tasks.
+procedure in red. Agent tasks and terminal commands are never replayed.
 
-- [Architecture and ownership](docs/lifecycle-manager/architecture.md)
-- [Configuration, lifecycle commands and recovery](docs/lifecycle-manager/configuration.md)
-- [Installation, migration, ownership handover and rollback](docs/lifecycle-manager/installation.md)
+- [Overview in diagrams](docs/lifecycle-manager/architecture-overview.md)
+- [What the code does](docs/lifecycle-manager/architecture.md)
+- [Settings and commands](docs/lifecycle-manager/configuration.md)
+- [Installation, migration and rollback](docs/lifecycle-manager/installation.md)
 - [Validation and limitations](docs/lifecycle-manager/evidence.md)
-
-Existing deployments retain the legacy behavior described below until they
-explicitly migrate and enable lifecycle mode. Do not enable both restore owners.
 
 ## Install
 
@@ -47,62 +41,31 @@ make install
 
 Installation is scheduled for the next graphical login. Chrome also needs its
 [companion extension in each managed profile](docs/reference.md#install).
+Nothing is saved or restored until you
+[configure and enable the lifecycle mode](docs/lifecycle-manager/installation.md).
+
+A release with the older commands (`wsctl save`, `restore`, `show`, `forget`,
+`workspace`, `startup` and `tmux`) needs a look at
+[what to do before the upgrade](docs/lifecycle-manager/installation.md#upgrade-from-a-release-with-the-older-commands).
 
 ## Use
 
 ```sh
-wsctl save                 # replace the saved desktop state
-wsctl show --details       # inspect it, including pending items
-wsctl forget KEY           # drop a pending item that should not be restored
-wsctl restore --dry-run    # preview restoration
-wsctl restore              # restore saved applications and placement
-wsctl deployment doctor   # compare source, installed and running versions
+wsctl lifecycle list                   # the workspaces and their states
+wsctl lifecycle set writing parked     # save and close one workspace
+wsctl lifecycle set writing active     # open it again
+wsctl lifecycle profile gaming         # switch several workspaces at once
+wsctl lifecycle checkpoint             # save the open workspaces now
+wsctl lifecycle windows                # the windows that the saves hold
+wsctl lifecycle history writing        # older saves, for `wsctl lifecycle recover`
+wsctl deployment doctor                # compare source, installed and running versions
 ```
 
-Save records the currently observed desktop. A saved item that is absent from
-a complete capture disappears from the next checkpoint once this login has seen
-it live; until then it stays pending, so an unrestored session, conversation or
-window is never lost. `wsctl forget` drops one deliberately. When a provider reports an
-incomplete capture, an explicitly allowed partial save keeps that provider's
-last-good data. With Agent Deck configured, wsctl restores its dashboard scopes
-and asks Agent Deck to resume open conversations by exact UUID. Missing,
-ambiguous and changed records stay pending. See
-[Agent Deck requirements and migration](docs/terminal-restoration.md#agent-deck).
-Restore opens each missing window once and asks the window mover for one move.
-A window that is already open is used where it is found.
-
-During login restoration, **Run in background** hides the HUD while work
-continues. Reopen it from the top-bar status indicator. Tab and Enter navigate
-the bounded panel without grabbing the desktop.
-
-**Abort restoration** begins no further step; what is open stays open. With the
-lifecycle manager, later saves cover what is open and the complete save stays in
-the history. The older coordinator keeps the items it did not restore pending in
-later checkpoints.
-
-## Turn a workspace off or on
-
-Open **Workspaces** in the GNOME top panel. Turn off a named workspace to save
-its supported windows (Alacritty with tmux and Agent Deck, Chrome, VS Code,
-Nemo, configured desktop apps and Trilium Desktop) and request their normal
-close; any other application on it is closed without being restored. The
-workspace then leaves GNOME. Turn it on again to bring it back at its place in
-the order, with its windows on their displays. Off workspaces stay parked
-across logins and checkpoints and are not created at login.
-
-The same controls are available from the terminal:
-
-```sh
-wsctl workspace list --json
-wsctl workspace off -- "Writing"
-wsctl workspace on -- "Writing"
-wsctl workspace forget --yes -- "Writing"   # discard its archive
-```
-
-Turning a workspace off stops and keeps it partial if a window does not close
-or its content changed; finish any save prompt and retry. Turning it on opens
-each window once, and a window that does not open is a note. See
-[workspace switches](docs/workspace-switches.md) for supported windows.
+**Workspaces** in the GNOME top panel does the same with buttons. During the
+restoration after login, **Run in background** hides the HUD while work
+continues; reopen it from the top-bar status indicator. **Abort restoration**
+begins no further step; what is open stays open, and the complete save stays in
+the history.
 
 ## Repositories
 
@@ -113,12 +76,10 @@ Solid arrows show runtime integration; dotted arrows show packaging only.
 
 ## Documentation
 
-- [Usage and screenshots](docs/visual-guide.md)
-- [Configuration and commands](docs/reference.md)
-- [Terminal names and conversation recovery](docs/terminal-restoration.md)
-- [Deployment and rollback](docs/deployment.md)
+- [Setup and application reference](docs/reference.md)
+- [Terminals and conversations](docs/terminal-restoration.md) · [Editor](docs/vscode.md) · [File manager](docs/file-manager.md)
+- [How applications are restored](docs/provider-contract.md)
+- [Deployment and rollback](docs/deployment.md) · [Shutdown compatibility](docs/shutdown-compatibility.md)
 - [Report problems to the HUD](docs/owned-system-alerts.md)
-- [Architecture](docs/architecture.svg) · [PlantUML](docs/architecture.puml)
-- [Shutdown sequence](docs/shutdown-flow.svg) · [PlantUML](docs/shutdown-flow.puml)
-- [Testing method and results](docs/testing.md) · [Test commands](tests/integration/README.md)
+- [Testing](docs/testing.md) · [Test commands](tests/integration/README.md)
 - [Releases](docs/publication.md)

@@ -473,8 +473,9 @@ To roll back, schedule the previous release.
 
 ### 7.9 Outside this design
 
-- The older coordinator `wsctl-gnome-session` and its units still exist.
-  Lifecycle mode refuses to run while any of them is active.
+- The older commands and the coordinator `wsctl-gnome-session` are removed. Only
+  `wsctl lifecycle migrate` still reads their state. Lifecycle mode refuses to
+  run while a unit of a release that had them is active.
 - `wsctl alerts scan` runs every five minutes and checks the systems listed in
   its configuration; the HUD shows their alerts.
 - The other components of the parent repository (hide-suspend,

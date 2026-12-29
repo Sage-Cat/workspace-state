@@ -111,9 +111,7 @@ ready, 3 when a step was not done and 1 when it failed. Its result holds `state`
 
 ## Durable storage
 
-Under `XDG_DATA_HOME/workspace-state/lifecycle/` each configured ID has its own `state.json` and immutable checksummed `checkpoints/`. Files are private and updates are atomic. The eight newest saves are retained, and also the saves that the last eight openings started from. `profile.json` records the chosen profile and states, `last-save.json` the result of the last save, and `migration.json` the imported legacy data; do not publish it. The older global checkpoints and archives stay separate, and their write and restore paths are refused while lifecycle mode is enabled.
-
-Do not use the old `wsctl workspace off|on` commands while lifecycle mode is selected. A missing configuration with existing lifecycle data also refuses the older owner. Keep the disabled configuration in place during a deliberate rollback.
+Under `XDG_DATA_HOME/workspace-state/lifecycle/` each configured ID has its own `state.json` and immutable checksummed `checkpoints/`. Files are private and updates are atomic. The eight newest saves are retained, and also the saves that the last eight openings started from. `profile.json` records the chosen profile and states, `last-save.json` the result of the last save, and `migration.json` the imported legacy data; do not publish it. The global checkpoints and archives of the older commands stay separate and unchanged.
 
 ### Schema version 1
 

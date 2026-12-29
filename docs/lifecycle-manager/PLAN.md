@@ -434,8 +434,9 @@ the same single move and see it as done.
 | `lifecycle.py`, `lifecycle_session.py` | 4,010 | Shrink: retries, re-verification, repair commands |
 | `browser.py`, `vscode.py`, `social_apps.py`, `file_manager.py`, `lifecycle_kitty.py`, `desktop.py` | 6,413 | Shrink: waiting for placements, second moves, refusals |
 
-The older coordinator `wsctl-gnome-session` is not part of this plan. Removing
-it is a separate decision of the owner after the new version has proven itself.
+The older coordinator `wsctl-gnome-session` was not part of this plan. The owner
+decided on its removal later: the older commands and their units went on
+2026-12-29, and `wsctl lifecycle migrate` stayed.
 
 ## Reviews
 

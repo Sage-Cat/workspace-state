@@ -1,26 +1,13 @@
 # VS Code workspaces
 
-`wsctl save` captures VS Code windows through the optional workspace-state
-bridge. The `vscode` checkpoint is provider-tagged and contains only validated
-window/workspace records; an unavailable bridge is reported as a partial
-capture and never replaces an existing good checkpoint.
+The workspace-state companion tells wsctl which projects and files the windows of
+VS Code or VSCodium show. A window whose companion does not answer keeps the
+content of the previous save, and a note says so.
 
-Use `wsctl restore vscode --dry-run` to validate a checkpoint, or
-`wsctl restore vscode` to reconcile it. Startup restoration is idempotent and
-storage-backed workspaces are deferred (the stage waits with no results) until
-configured cloud mounts are available and the login finalizer restores them. A missing legacy `vscode` category produces no action.
+## Installation
 
-Shutdown-safe saves fail closed when live Code is present but the bridge cannot
-produce a complete record and no previous VS Code checkpoint exists. With a
-previous checkpoint, that checkpoint is retained and the shutdown HUD reports
-the degraded capture.
-
-## Installation and operation
-
-```
+```sh
 make install-vscode
-wsctl restore vscode --dry-run
-wsctl restore vscode
 ```
 
 The narrow installer builds a local VSIX using only Python's standard library
@@ -35,21 +22,19 @@ force it. No GNOME extension update is required: HUD rows are data-driven.
 `--extensions-dir`, `--profile`, `--force`, and `--package-only` for explicit
 isolated installations. Named profiles must exist in the local registry.
 
-Automatic startup uses the existing bounded category worker pool. Code is
-started only when there are saved windows, and existing matching windows are
-taken. A missing window needs one start of the editor, which brings back its own
-windows, and one launch of the project. The restore waits up to 60 seconds for
-the editor and for each window and then asks the window mover for one move. A
-text file that VS Code did not bring back is asked for once. Nothing observes VS
-Code content afterwards. A window that does not open is one note; the other
-windows and applications continue. Storage-backed projects are restored after
-the configured drives are mounted.
-Drive-backed projects defer until the post-workspace mount phase to avoid a
-startup dependency cycle. Filesystem probes and companion requests are bounded.
+## Restore
+
+The editor is started only when there are saved windows, and existing matching
+windows are taken. A missing window needs one start of the editor, which brings
+back its own windows, and one launch of the project. The restore waits up to 60
+seconds for the editor and for each window and then asks the window mover for one
+move. A text file that VS Code did not bring back is asked for once. Nothing
+observes VS Code content afterwards. A window that does not open is one note; the
+other windows and applications continue. A project on a
+configured cloud drive that is not mounted yet is a note.
 
 A closing window takes requests until its extension host exits, then drops
-them. A capture, including the one before each window that a workspace switch
-closes, asks again for up to six seconds until that companion is gone. A
+them. A capture asks again for up to six seconds until that companion is gone. A
 companion that keeps failing to answer still fails the capture: its window may
 be open.
 
@@ -73,72 +58,42 @@ title to a GNOME window, then disposes only that temporary panel. Focus is
 preserved; a three-second lease also cleans up after an interrupted client.
 Once identified, the companion instance and its authenticated process ID are
 bound to the GNOME stable window ID and native PID in a private runtime cache.
-Later checkpoints reuse that proof within the same GNOME enable epoch, reading
+Later saves reuse that proof within the same GNOME enable epoch, reading
 fresh editor state from the companion without opening any identification tabs.
 A new companion instance, changed PID or new GNOME epoch requires identification
-again. An unresponsive companion still cannot supply a checkpoint.
+again. A window whose companion does not answer keeps the content of the previous save.
 Custom `window.title` settings that omit the active editor can hide the marker;
 this produces an explicit identification failure, never title/PID guessing.
 A locked screen leaves the move to the window mover.
 
 VS Code owns its editor layout, tabs, extensions and Hot Exit buffer backups.
 wsctl never runs Save All, overwrites unsaved edits, rewrites Code's databases,
-or claims that a fresh blank window recovered missing data. Unsaved edits with
-disabled or unknown Hot Exit recovery block the shutdown checkpoint even when
-a previous project recipe exists. Authentication and trust prompts are never
-bypassed.
+or claims that a fresh blank window recovered missing data. While a window has
+unsaved edits and Hot Exit is off or unknown, the editor windows keep the content
+of the previous save. Authentication and trust prompts are never bypassed.
 
 Empty editor windows with files/unsaved buffers and unsaved multi-folder
-workspaces use native Code session recovery. If their exact identity is not
-recovered, the job reports failure rather than synthesizing a different empty
-window or workspace. Deleted projects, missing/renamed profiles, ambiguous
-profile identities and unavailable saved displays likewise remain visible.
-The adapter supports the installed stable `code` and `codium` applications on
+workspaces use native Code session recovery. If the editor does not bring one
+back, it is a note, and so is a deleted project or a missing profile. The adapter supports the installed stable `code` and `codium` applications on
 the local GNOME desktop.
+
+## Parking a workspace
+
+Parking closes the editor windows of the workspace after the save. The setting
+`window.restoreWindows` must be `none`, otherwise the editor brings parked
+projects back by itself. A diff, a preview or a webview is closed with its window.
+A window that stays open, for example because it asks to save, ends as described
+in [closing and safety](lifecycle-manager/architecture.md#closing-and-safety).
+Only plain text files (`file` and `vscode-remote`) are asked for again.
+
+The companion also reports `switch_blockers`: unsaved tabs, untitled tabs with
+content and terminals with a running command. wsctl keeps them in the save for
+older releases and does not act on them.
+
+Running windows pick up an updated companion after **Developer: Reload Window**.
 
 ## Verification
 
-`make test` includes adapter, capture/save/startup wiring, socket/extension and
-VSIX packaging tests. Node protocol checks use a private temporary runtime.
-
-`scripts/test-vscode-live.py --root /tmp/wsctl-vscode-live.<fixture>` is an opt-in
-live harness: first launch disposable Code project windows using the fixture's
-separate `data` and `extensions` directories. It limits ownership by both the
-native process's exact user-data argument and the companion's user-data record.
-It tests saved placement and a repeated restore that must not launch duplicates.
-`--restore-saved` replays the fixture recipe after a separate test process exit;
-`--minimize-first` also exercises minimized inactive-workspace placement.
-The harness never starts/stops the OS or writes the production checkpoint.
-
-Live verification on 2026-09-15 used three disposable windows: two different
-folders both named `demo`, and a saved multi-folder workspace. Capture, placement
-across physical displays/workspaces, normal/maximized/minimized states, process
-exit/reopen and repeated duplicate-free restoration passed. Existing production
-windows stayed open. This was not a full OS shutdown/reboot test, nor a live
-Remote SSH/unsaved-buffer recovery test.
-
-## Switching a workspace off
-
-The companion reports the `switch_policy` capability and a `switch_blockers`
-list. The protocol version stays 1; clients that do not know the field keep
-using `unsupported_editors`, which still counts every non-text tab. Turning a
-workspace off is blocked only by unsaved tabs, untitled tabs with content and
-terminals with a running command. `editor_uris` keeps its original meaning
-(it still lists diff operands and untitled tabs). The plain text files that can
-be reopened by URI (`file` and `vscode-remote` schemes) are the separate
-`text_editor_uris`; only those are compared and reopened when a workspace is
-turned on, so diff and preview editors are never reopened as text.
-
-Terminal commands are tracked with `window.onDidStartTerminalShellExecution`
-and `onDidEndTerminalShellExecution` (VS Code 1.93 and later; the extension
-still loads on 1.85 without them). The process tree is always read for a local
-terminal through `/proc/<pid>/comm` and `/proc/<pid>/task/<pid>/children`: a
-root process that is not zsh, bash, fish, sh or dash blocks, and so does any
-child process of the shell, including a background or stopped job, or a running
-shell integration command. A process named exactly `tmux` or `tmux: client`, as the root or a child,
-does not block unless a shell integration command is running; a tmux server
-(`tmux -D`) or any other name does.
-Terminals of a remote window always block, as do terminals without a process ID
-and unreadable processes; the message names the terminal.
-
-Running windows pick up an updated companion after **Developer: Reload Window**.
+`make check` includes the adapter, capture, restore, socket, extension and VSIX
+packaging tests. The [real applications scenario](testing.md#real-applications-scenario)
+uses VSCodium with a disposable profile.

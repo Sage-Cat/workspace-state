@@ -87,7 +87,8 @@ of the workspaces it has windows on. There are no memory caps and no freezing.
 
 ## Migration
 
-`migrate` reads the state of the older commands and reports what it would
+`migrate` reads the state that the removed commands `wsctl save` and `wsctl
+workspace` left and reports what it would
 import. `--apply` imports it while lifecycle mode is disabled and only for
 workspaces that have no state yet. A workspace with an unfinished switch starts
 parked. The sources are not changed.

@@ -25,18 +25,17 @@ Scheduling does not switch this session's installed helper paths. For existing
 immutable installations that keeps the old release coherent. During the initial
 migration, legacy source-linked helpers already see checkout edits; scheduling
 cannot undo that exposure. Use a normal logout and login for this first
-activation. Receipts and `shutdown-*` files left by earlier versions are ignored
-and never promoted into authorization.
+activation.
 
 A private `pending-install.json` receipt binds the release, optional
 host profile and installation roots. The immutable staged helper runs from
-`wsctl-release-activate.service` before the next Shell/coordinator starts. Shell
-and coordinator drop-ins use `Wants` plus ordering, so installer failure cannot
-prevent graphical login. There is no `RemainAfterExit`: another login on the same
-boot can apply a later schedule. Failure preserves the prior release, retains
-retry diagnostics, and lets the desktop start. A live old Shell/coordinator causes
-deferral; `activating` with `MainPID=0` is permitted before startup. A live-desktop
-deferral emits `state: waiting` and `deferred: true` with a clean exit, so the
+`wsctl-release-activate.service` before the next Shell starts. The Shell drop-in
+uses `Wants` plus ordering, so installer failure cannot prevent graphical login.
+There is no `RemainAfterExit`: another login on the same boot can apply a later
+schedule. Failure preserves the prior release, retains retry diagnostics, and lets
+the desktop start. A live old Shell causes deferral, and so does the live
+`wsctl-gnome-session.service` of a release that still had it; `activating` with
+`MainPID=0` is permitted before startup. A live-desktop deferral emits `state: waiting` and `deferred: true` with a clean exit, so the
 activation unit does not fail; the scheduled release remains pending and is not
 installed by that invocation.
 
@@ -45,7 +44,7 @@ After publishing a release, the helper performs a bounded user-manager
 as `installed-pending-reload`; its retry only reloads definitions and preserves the
 previous rollback release. Doctor distinguishes scheduled, installed and running
 builds. Schedule the doctor-reported previous revision to roll back safely at the
-next login. Immediate CLI `install`/`rollback` reject a live desktop/coordinator;
+next login. Immediate CLI `install`/`rollback` reject a live desktop;
 the Python filesystem APIs remain available for explicitly isolated/offline roots.
 
 Production `make install` requires the default `PREFIX`; a nondefault prefix is
@@ -70,7 +69,9 @@ moving or modifying its source checkout. The final pointer
 switch publishes the packaged components together. No source checkout is needed
 for installed execution. Original owned paths are retained in a transaction
 backup directory, with the path mapping in `installation.json`. A user replacement
-of a previously managed link stops installation rather than overwriting it.
+of a previously managed link stops installation rather than overwriting it. When a
+release no longer has a path, the original returns, except an older copy of wsctl
+itself: a removed `wsctl*` command or unit stays removed.
 Exceptions roll back changed paths and both release pointers.
 A pre-existing user-owned read-only directory is moved to its backup with
 its original permissions. If installation fails after restoring an original
@@ -189,25 +190,26 @@ machine and are not in this repository. They live in
 
 ```toml
 [[drives]]
-stage = "drive-a"                       # HUD stage id: lower case, digits, dashes
-label = "Drive A"                       # text shown in the HUD
+stage = "drive-a"                       # identifier: lower case, digits, dashes
+label = "Drive A"                       # name in messages
 unit = "example-drive-a.service"        # user service that mounts it
 mountpoint = "/home/user/Drives/drive-a"
-# start = false                         # gate on it, but never start it at login
+# start = false                         # check it, but leave its unit alone
 ```
 
-- No file: no drives. The login has no drive or warm-up stage, no drop-ins are
-  installed, `cloud-drives-warmup` exits 0, and nothing reports an error.
-- An invalid file (syntax, unknown key, duplicate or invalid value): no drives,
-  one failed "Cloud drive configuration" stage with the exact reason, and an
-  error in doctor. It never stops the login.
-- The file feeds the login finalizer, the file-manager and VS Code mount gates,
-  the Codex directory check and `bin/cloud-drives-warmup`. The directories that
+- No file: no drives. No drop-ins are installed, `cloud-drives-warmup` exits 0,
+  and nothing reports an error.
+- An invalid file (syntax, unknown key, duplicate or invalid value): no drives
+  and an error in doctor. It never stops the login.
+- The file feeds the file-manager and VS Code mount checks, the Codex directory
+  check and `bin/cloud-drives-warmup`. wsctl starts no drive: enable the units, so
+  that systemd starts them at login. The directories that
   contain the configured mountpoints are treated as storage roots; a path below
   one of them that no drive covers is refused as unmanaged.
-- `make install-session` writes `50-workspace-restore.conf` (the restore gate)
-  and `60-shutdown-unmount.conf` (from `systemd/drive-shutdown.conf.in`) for each
-  started drive through `python3 -m workspace_state.host_config install-dropins`.
+- `make install-session` writes `60-shutdown-unmount.conf` (from
+  `systemd/drive-shutdown.conf.in`) for each started drive through `python3 -m
+  workspace_state.host_config install-dropins`, removes the
+  `50-workspace-restore.conf` that an older release wrote, and enables the units.
   `make uninstall` removes drop-ins with those two file names from every unit
   directory, with or without `host.toml`.
 - `schedule`, `install` and therefore the next-login apply step refuse to run
@@ -225,11 +227,11 @@ The alerts inventory is created only if absent. Its migration updates only the
 known first-party `input-source-popup-guard` v1 UUID and its exact built-in
 `~/.local/share/gnome-shell/extensions/input-source-popup-guard@sagecat.local`
 source path to v2, including entries whose UUID was already migrated. Custom
-source paths, comments, fields and other entries are preserved. When the
-inventory already lists first-party `wsctl-*` units but not
-`wsctl-checkpoint.service`, the migration appends the `workspace-checkpoint`
-source (the original is kept as `….before-checkpoint-source`). Explicit
-migration is idempotent:
+source paths, comments, fields and other entries are preserved. First-party
+entries of the removed units `wsctl-gnome-session.service`,
+`wsctl-login-finalize.service` and `wsctl-checkpoint.service` are replaced with
+those of the final save, the restore and the timed save (the original is kept as
+`….before-lifecycle-sources`). Explicit migration is idempotent:
 
 ```
 wsctl deployment migrate-inventory --path ~/.config/workspace-state/alerts.d/owned-systems.toml
@@ -249,9 +251,8 @@ metadata RPCs, and Nemo exposes its scoped `GetState`. Runtime fingerprints are
 loaded once with each module. An installed pointer or manifest is never evidence
 that a running process loaded that build. `wsctl deployment fingerprint` and
 Python `deployment.build_fingerprint()` expose the calling Python process's loaded
-build. This is separate from the running coordinator: it publishes a private
-receipt at registration, and doctor trusts it only while boot ID, PID and process
-start tick all still match. Missing or legacy coordinator receipts mean unknown.
+build. No running wsctl process reports its build, so doctor compares only the
+installed one.
 
 Public Python API: `stage(manifest_path, source_root, locations)`,
 `install(revision, locations, profiles=(), development=False, activation='pending')`,
@@ -260,7 +261,6 @@ Public Python API: `stage(manifest_path, source_root, locations)`,
 `apply_pending(locations, blocker_reader=…, reload_manager=False)`,
 `doctor(manifest_path, source_root, locations, runtime_reader=…)`,
 `migrate_inventory(path)`, `build_fingerprint()`, and `add_parser(subparsers)`.
-`record_coordinator_build(login_key)` publishes that coordinator receipt.
 `Locations` allows isolated tests/alternate user roots. Python 3.11 or newer is
 checked before staging imports and by legacy Makefile install prerequisites. Installation is serialized
 with a filesystem lock; staging and rollback never activate runtime components.
@@ -278,7 +278,7 @@ An older successful installation may still have recorded `pending` metadata;
 the normal activation path repairs that receipt idempotently.
 
 This does not prove that an existing process loaded the new code. Check the
-coordinator and companion running revisions independently, including browser
+running revisions of the companions independently, including browser
 activation-pending state. A scheduled release is not an active release, and
 an applied installation is not permission to restart current applications.
 

@@ -1,8 +1,9 @@
 # Contributing
 
-`workspace-state` targets native GNOME Wayland and treats shutdown authorization
-as a fail-closed protocol. Keep desktop placement in `gnome-winctl`, rendering
-in Login HUD, and orchestration in `wsctl`.
+`workspace-state` targets native GNOME Wayland. Keep desktop placement in
+`gnome-winctl`, rendering in Login HUD, and orchestration in `wsctl`. Every
+procedure runs once, without retries or checks of its own result; a problem with
+a window is a note ([the rules](docs/lifecycle-manager/SPEC.md)).
 
 Run the standalone checks before submitting a change:
 
@@ -22,9 +23,5 @@ New persisted checkpoint semantics bump `CURRENT_VERSION` in
 version. Never give an existing version a new meaning: older releases refuse a
 newer schema only when its version number says so.
 
-Shutdown changes must preserve operation/session binding, exact systemd
-invocation verification, HUD cancellation before final GNOME `EndSession`, and
-rollback of every application state mutation. The logind block inhibitor may be
-released only after the prepared marker is durably published, or as part of a
-verified GNOME final handoff with no HUD transaction. Never add cloud-drive,
-GPU, or GNOME teardown to a shutdown profile.
+A power-off must never wait for more than the bounded final save, and nothing in
+wsctl may cancel or block it. Never add cloud-drive, GPU, or GNOME teardown.
