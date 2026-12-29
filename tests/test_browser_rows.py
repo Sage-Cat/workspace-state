@@ -186,6 +186,23 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         tokens = [item["token"] for item in self.companion.sent("restore_window")]
         self.assertEqual(sum(command[-1] == browser.bootstrap_url(token) for token in tokens), 1)
 
+    def test_the_start_window_goes_after_a_popup_that_cannot_take_it(self):
+        mail, player = window("Mail"), window("Player", type="popup")
+        for back in ([mail], []):
+            with self.subTest(back=len(back)):
+                self.setUp()
+                self.companion.connected = False
+                for saved in back:
+                    self.companion.already(3, saved, gnome_id=30)
+                self.assertEqual(self.restore(browser.rows(chrome(*back, player)))[1], [])
+                popup, = self.companion.sent("restore_window")
+                tokens = [item["token"] for item in self.companion.sent("finish_window")]
+                self.assertEqual(len(tokens), 2)
+                self.assertIn(popup["token"], tokens)
+                self.assertTrue(any(token in self.launches[0][-1] for token in tokens))
+                # Chrome would quit with its last window, so the popup is there first.
+                self.assertEqual("restore_window" in [name for name, _ in self.companion.requests][:-1], True)
+
     def test_the_start_window_goes_when_chrome_brought_every_window_back(self):
         saved = window("Mail")
         self.companion.already(3, saved, gnome_id=30)

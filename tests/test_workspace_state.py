@@ -14,7 +14,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workspace_state.browser import profile_socket_path
+from workspace_state.checkpoint import migrate
 from workspace_state.cli import parser
+from workspace_state import storage
 from workspace_state.capture import ROLLOUT_RE, _open_rollout_sessions, _parse_proc_stat
 from workspace_state.desktop import capture_shell, desktop_topology_signature
 from workspace_state.native_host import (
@@ -296,6 +298,32 @@ class ProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             proc = self._side_chat_process(Path(directory), with_parent=False)
             self.assertEqual(_open_rollout_sessions(123, proc_root=proc), set())
+
+
+    def test_a_subagent_belongs_to_the_conversation_that_started_it(self):
+        root_id, child_id = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions, descriptors = root / "sessions/2026/08/04", root / "proc/123/fd"
+            sessions.mkdir(parents=True)
+            descriptors.mkdir(parents=True)
+            started = {"subagent": {"thread_spawn": {"parent_thread_id": root_id, "depth": 1}}}
+            for number, (identifier, source) in enumerate(((child_id, started), (root_id, "cli"))):
+                rollout = sessions / f"rollout-2026-08-04T20-0{number}-00-{identifier}.jsonl"
+                rollout.write_text(json.dumps({"type": "session_meta", "payload": {
+                    "id": identifier, "session_id": root_id, "source": source}}) + "\n")
+                (descriptors / str(number)).symlink_to(rollout)
+                self.assertEqual({root_id}, _open_rollout_sessions(123, proc_root=root / "proc"))
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_a_save_that_cannot_be_restored_is_refused(self):
+        window = {"index": 1, "name": "broken", "layout": "layout", "panes": []}
+        for broken in ({"sessions": [{"name": "work", "windows": [window]}], "terminals": [{"session": "work"}]},
+                       {"sessions": [], "terminals": [], "browsers": {"google_chrome": {"profiles": [
+                           {"profile": "Default", "windows": [{"tabs": "not-a-list"}]}]}}}):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "invalid window"):
+                storage.validate(migrate({"version": 1, "created_at": "2026-01-01T00:00:00+00:00", **broken}))
 
 
 class RestoreTests(unittest.TestCase):

@@ -365,6 +365,15 @@ class ApplyTests(LifecycleMixin, unittest.TestCase):
         self.show(7, "slack")
         self.assertEqual("ready", self.controller.apply({"study": "active"})["state"])
 
+    def test_a_refused_slot_leaves_the_workspaces_to_park_open(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        with patch.object(desktop, "edit_workspaces", return_value=[{"name": GAMES, "reason": "dynamic_workspaces"}]):
+            self.assertEqual("failed", self.controller.apply({"study": "parked", "games": "active"})["state"])
+        self.assertEqual("active", self.store.opened()["study"].state)
+        self.controller.apply({"study": "parked", "games": "active"})  # Apply again finishes it.
+        self.assertEqual([7], self.closed)
+
     def test_a_silent_shell_a_conflict_and_a_refused_slot_are_red(self):
         self.open_session(main="active")
         for target, name, answer in ((desktop, "capture_shell", {"available": False, "windows": [], "workspaces": []}),
@@ -560,6 +569,21 @@ class SaveTests(LifecycleMixin, unittest.TestCase):
         with patch.object(self.store, "save", side_effect=OSError("disk is full")):
             self.assertEqual("disk is full", self.controller.checkpoint(final=True)["error"])
         self.assertEqual("disk is full", self.store.last_save()["error"])
+
+    def test_a_save_does_not_replace_the_older_one_that_was_chosen_meanwhile(self):
+        self.show(7, "slack", STUDY)
+        self.open_session(study="active")
+        chosen = self.store.read(self.study)["checkpoint"]
+        self.show(8, "viber", STUDY)
+        save = self.store.save
+
+        def recovered(workspaces):
+            self.store.join(self.study, "opening", {})
+            return save(workspaces)
+
+        with patch.object(self.store, "save", side_effect=recovered):
+            self.controller.checkpoint(final=True)
+        self.assertEqual(chosen, self.store.read(self.study)["checkpoint"])
 
     def test_a_final_save_that_is_stopped_is_red_at_the_next_login(self):
         self.open_session(study="active")

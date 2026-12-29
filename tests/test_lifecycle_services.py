@@ -8,6 +8,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -137,11 +138,13 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(lifecycle_shutdown.main([]), 0)
         self.run_client.assert_not_called()
 
-    def test_malformed_configuration_fails_closed(self):
+    def test_an_unreadable_configuration_does_not_skip_the_services_in_silence(self):
+        """The login then tells what is wrong; a skipped service would tell nothing."""
         self.configured.side_effect = lifecycle_store.StateError("invalid config")
-        self.assertEqual(lifecycle_shutdown.main(["--check"]), 1)
-        self.assertEqual(lifecycle_shutdown.main([]), 2)
-        self.run_client.assert_not_called()
+        self.assertEqual(lifecycle_shutdown.main(["--check"]), 0)
+        with patch.object(operations, "coordinator_lock", return_value=nullcontext()):
+            self.assertEqual(lifecycle_shutdown.main([]), 0)
+        self.run_client.assert_called_once()
 
     def test_client_refuses_competing_coordinator_lock(self):
         with tempfile.TemporaryDirectory() as directory:

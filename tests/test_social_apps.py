@@ -206,6 +206,12 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
         with self.assertRaises(CommandError):
             social.capture_social_apps({"available": False}, frozenset())
 
+    def test_a_capture_reads_only_the_windows_that_it_was_asked_for(self):
+        self.shell["windows"] = [visible("slack", 11), visible("slack", 12), visible("discord", 13)]
+        saved = social.capture_social_apps(self.shell, frozenset({11}))
+        self.assertEqual([11], [window["_native_id"] for window in saved["slack"]["windows"]])
+        self.assertEqual("stopped", saved["discord"]["mode"])
+
     def test_trilium_is_a_default_app_that_old_saves_need_not_mention(self):
         social.validate_social_apps(records())
         social.validate_social_apps(records(trilium=[placement()]))

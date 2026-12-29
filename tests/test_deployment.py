@@ -709,6 +709,13 @@ source_ref = "~/other" # kept
         self.assertFalse(release.migrate_inventory(path))
         self.assertEqual(path.read_text(), migrated)
 
+    def test_your_own_fields_of_an_older_entry_stay(self):
+        own = 'interval = 60\nhosts = [\n  "desk",\n]\n'
+        migrated = release._with_lifecycle_sources(self.OLDER_SOURCES.replace(
+            'unit = "wsctl-checkpoint.service"\n', 'unit = "wsctl-checkpoint.service"\n' + own))
+        entry = tomllib.loads(migrated)['sources'][2]
+        self.assertEqual(('workspace-save', 60, ['desk']), (entry['id'], entry['interval'], entry['hosts']))
+
     def test_an_older_entry_goes_when_its_successor_is_already_listed(self):
         # The previous release lists its checkpoint again after a rollback.
         migrated = release._with_lifecycle_sources(self.OLDER_SOURCES)
