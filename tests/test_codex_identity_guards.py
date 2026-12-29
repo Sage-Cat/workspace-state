@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import capture, codex_resume, codex_title, restore, operations
+from workspace_state import capture, codex_resume, codex_title
 
 
 FIRST = "11111111-1111-4111-8111-111111111111"
@@ -249,17 +249,6 @@ class CodexIdentityGuardTests(unittest.TestCase):
         self.assertEqual(result, {"pid": 456, "session_id": FIRST, "confidence": "restore-wrapper",
                                   "start_ticks": "10"})
 
-    def test_startup_owned_waiting_wrapper_preserves_uuid_with_exact_encoded_argument(self):
-        context = operations.OperationContext.create("synthetic-login", "startup")
-        argument = codex_resume.startup_context_argument(context)
-        argv = f"python3\0-m\0workspace_state.codex_resume\0{FIRST}\0{argument}\0".encode()
-        self.assertEqual(self._capture(set(), argv, comm="python3"), {
-            "pid": 456, "session_id": FIRST, "confidence": "restore-wrapper", "start_ticks": "10",
-        })
-        for suffix in ("--startup-context=bad!", argument + "\0extra"):
-            argv = f"python3\0-m\0workspace_state.codex_resume\0{FIRST}\0{suffix}\0".encode()
-            self.assertIsNone(self._capture(set(), argv, comm="python3"))
-
     def test_arbitrary_python_command_with_uuid_is_not_a_restore_wrapper(self):
         for argv in (f"python3\0other.py\0{FIRST}", f"python3\0-m\0workspace_state.codex_resume\0{FIRST}\0extra"):
             with self.subTest(argv=argv):
@@ -275,15 +264,6 @@ class CodexIdentityGuardTests(unittest.TestCase):
     def test_canonical_resume_wrapper_preserves_exact_positional_identity(self):
         result = self._capture(set(), f"codex\0resume\0--no-alt-screen\0{FIRST}\0Mention {SECOND}".encode())
         self.assertEqual(result["session_id"], FIRST)
-
-    def test_waiting_wrapper_cannot_be_verified_by_stale_pane_or_daemon(self):
-        state = {1: {"panes": {1: {"pid": 456, "cwd": "/work", "id": "%123"}}}}
-        with patch.object(restore, "codex_for_pane", return_value={
-            "pid": 456, "session_id": FIRST, "confidence": "restore-wrapper",
-        }), patch.object(restore, "resumed_session", return_value=True) as resumed:
-            self.assertEqual(restore._live_codex_ids(state), {(1, 1): FIRST})
-            self.assertEqual(restore._live_codex_ids(state, require_ready=True), {})
-        resumed.assert_not_called()
 
 
 if __name__ == "__main__":

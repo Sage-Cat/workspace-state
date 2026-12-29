@@ -57,9 +57,11 @@ class VscodeTransportReadinessTests(unittest.TestCase):
             with patch.object(vscode, "runtime_root", return_value=root), patch.object(
                 vscode, "_request_once", side_effect=[TimeoutError(), state],
             ) as request:
-                with self.assertRaises(vscode.CompanionNotReady):
-                    vscode._states(time.monotonic() + 10)
-                self.assertEqual(vscode._states(time.monotonic() + 10), [{**state, "endpoint": endpoint}])
+                busy = []
+                self.assertEqual(vscode._states(time.monotonic() + 10, busy=busy, tolerant=False), [])
+                self.assertIsInstance(busy[0], vscode.CompanionNotReady)
+                self.assertEqual(vscode._states(time.monotonic() + 10, busy=busy, tolerant=False),
+                                 [{**state, "endpoint": endpoint}])
             self.assertEqual(request.call_count, 2)
 
     def test_transport_classification_does_not_retry_security_or_protocol_errors(self):

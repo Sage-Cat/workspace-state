@@ -67,8 +67,9 @@ class DesktopAppTests(unittest.TestCase):
         shell = {"available": True, "workspaces": [{"index": 1, "name": "Work"}],
                  "windows": [dict(placement(), id=4, app_ids=["org.example.Notes"])]}
         with patch.object(social, "running_apps", return_value=set()):
-            saved = social.capture_social_apps(shell)
-        self.assertEqual(saved["notes"], {"running": True, "mode": "windowed", "windows": [placement()]})
+            saved = social.capture_social_apps(shell, frozenset({4}))
+        self.assertEqual(saved["notes"], {"running": True, "mode": "windowed", "_native_window_count": 1,
+                                          "windows": [{**placement(), "_native_id": 4}]})
         proc = self.root / "proc"
         executable = self.root / "notes-bin"
         executable.touch()

@@ -107,8 +107,7 @@ class Editor(FakeDesktopMixin, unittest.TestCase):
         return self.restore(vscode.rows({"provider": "vscode", "version": 1, "windows": list(items)}), desk)
 
     def test_rows_name_the_window_as_the_user_knows_it(self):
-        record = {"provider": "vscode", "version": 1, "windows": [saved(), saved("draft", workspace=MAIN)]}
-        row, = vscode.rows(record, workspace=STUDY)
+        row, = vscode.rows({"provider": "vscode", "version": 1, "windows": [saved()]})
         self.assertEqual((row.identifier, row.label), ("vscode:1", "VS Code notes"))
         self.assertIn("com.microsoft.vscode", row.app_ids)
         self.assertEqual(row.placement["workspace_name"], STUDY)
@@ -138,15 +137,6 @@ class Editor(FakeDesktopMixin, unittest.TestCase):
             {"provider": "vscode", "version": 1, "windows": [item]}, together=[study, main])]
         self.assertEqual(self.restore(rows), ([102, 8], []))
         self.assertNotIn("--folder-uri", self.started[0][1])
-
-    def test_rows_of_all_workspaces_share_one_start(self):
-        record = {"provider": "vscode", "version": 1, "windows": [saved(), saved("paper", workspace=MAIN)]}
-        rows = [*vscode.rows(record, workspace=STUDY), *vscode.rows(record, workspace=MAIN)]
-        count = steps.restore_rows("vscode", rows)
-        self.assertEqual(count, 2)
-        self.assertEqual(sorted(purpose for purpose, _ in self.started),
-                         ["vscode-native-recovery", "vscode-project"])
-        self.assertEqual(sorted(workspace for _, workspace in self.moves), [MAIN, STUDY])
 
     def test_a_missing_window_is_opened_once_and_its_saved_files_are_reopened(self):
         self.window(saved("paper"), "one", 7)

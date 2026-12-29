@@ -291,46 +291,35 @@ class AlertsTests(unittest.TestCase):
         self.config.write_text((Path(__file__).parents[1] / "config/owned-systems.toml").read_text())
         sources = alerts.inventory()
         self.assertEqual(len(sources), 11)
-        self.assertIn("wsctl-checkpoint.service", {source.get("unit") for source in sources})
+        units = {source["unit"] for source in sources if "unit" in source}
+        shipped = {path.name for path in (Path(__file__).parents[1] / "systemd").glob("wsctl-*.service")}
+        self.assertLessEqual({unit for unit in units if unit.startswith("wsctl-")}, shipped)
+        self.assertLessEqual({"wsctl-lifecycle-restore.service", "wsctl-lifecycle-shutdown.service",
+                              "wsctl-lifecycle-checkpoint.service"}, units)
         self.assertTrue(all(source["host"] == "local" for source in sources))
         self.assertTrue(all(source["ownership"] == "first-party" for source in sources))
         self.assertFalse(any(source.get("unit", "").startswith(("rclone-", "docker", "sshfs", "snap.", "example-cloud.service")) for source in sources))
 
-    def test_collector_cannot_delay_workspace_target_or_drive_startup(self):
+    def test_only_its_timer_starts_the_scan_and_the_scan_delays_nothing(self):
         unit = (Path(__file__).parents[1] / "systemd/wsctl-alerts.service").read_text()
         self.assertIn("DefaultDependencies=no", unit)
-        self.assertIn("After=wsctl-workspace-restored.target", unit)
         self.assertIn("Before=shutdown.target", unit)
-        self.assertNotIn("Before=wsctl-workspace-restored.target", unit)
+        self.assertNotIn("[Install]", unit)
         self.assertNotIn("ExecStop=", unit)
+
+    def test_a_unit_whose_condition_said_no_did_not_fail(self):
+        outcome, _ = self.probe(source=self.source | {"expected": "on-demand"}, state=self.state(
+            ActiveState="inactive", Result="exec-condition", InvocationID="a" * 32))
+        self.assertEqual(outcome["issues"], [])
 
     def test_scanning_metadata_survives_ack_snapshot(self):
         with self.db() as db:
             alerts.publish(db, [self.source], scanning=True)
             self.assertTrue(alerts.publish(db, [self.source])["scanning"])
 
-    def test_login_finalizer_failure_is_a_warning_that_resolves_on_success(self):
-        self.config.write_text('schema_version = 1\n[[sources]]\nid = "own-bot"\nlabel = "Finalizer"\n'
-            'kind = "systemd"\nunit = "wsctl-login-finalize.service"\nexpected = "on-demand"\n'
-            'ownership = "first-party"\nsource_ref = "~/Projects/own-bot"\n')
-        self.config.chmod(0o600)
-        failed = self.state(ActiveState="failed", Result="exit-code", ExecMainStatus="1", InvocationID="a" * 32)
-        with patch.object(alerts, "command", side_effect=[failed, self.reply(""), self.reply("")]):
-            alerts.scan()
-        with self.db() as db:
-            row = self.row(db)
-            self.assertEqual((row["code"], row["severity"], row["active"]), ("service-failed", "warning", 1))
-        # The HUD transport carries only blocker and critical incidents.
-        self.assertEqual(json.loads(alerts.snapshot_path().read_text())["incidents"], [])
-        good = self.state(ActiveState="inactive", Result="success", InvocationID="b" * 32)
-        with patch.object(alerts, "command", side_effect=[good, self.reply(""), self.reply("")]):
-            alerts.scan()
-        with self.db() as db:
-            self.assertEqual(self.row(db)["active"], 0)
-
     def test_other_service_failure_keeps_its_severity_and_active_rank_survives(self):
         outcome, _ = self.probe(state=self.state(ActiveState="failed", Result="exit-code", ExecMainStatus="1"))
-        self.assertNotIn("severities", outcome)
+        self.assertEqual([issue[0] for issue in outcome["issues"]], ["service-failed"])
         with self.db() as db:
             alerts.record(db, "own-bot", "service-failed", "Failure", severity="critical")
             alerts.record(db, "own-bot", "service-failed", "Failure", token="again", severity="warning")

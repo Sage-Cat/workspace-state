@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workspace_state import codex_resume, codex_status, codex_title
+from workspace_state import codex_resume, codex_title
 
 
 SESSION = "11111111-1111-4111-8111-111111111111"
@@ -121,7 +121,6 @@ class CodexComposerTests(unittest.TestCase):
                 self.column = 8
                 self.screen = draft + "\n\n" + FOOTER
                 self.assertTrue(self._ready())
-                self.assertTrue(codex_resume._composer_ready(456, "%987", self.screen))
 
     def test_multiline_composer_requires_a_visible_unambiguous_prompt(self):
         cases = (("  clipped first line\n  continuation\n\n" + FOOTER, 1),
@@ -146,19 +145,6 @@ class CodexComposerTests(unittest.TestCase):
         self.screen = "model:       loading\n" + self.screen
         self.assertFalse(self._ready())
         self.loaded.assert_not_called()
-
-    def test_drafts_remain_ineligible_for_status_without_any_input(self):
-        for draft, row, column in (("› draft", 0, 2), ("› draft", 0, 7),
-                                   ("› first line\n  second line", 1, 2),
-                                   ("› first line\n  second line", 1, 8),
-                                   ("› first line\n  ›", 1, 2)):
-            with self.subTest(draft=draft, column=column):
-                self.screen, self.row, self.column = draft + "\n\n" + FOOTER, row, column
-                client = codex_resume._terminal_client(456, "%987")
-                snapshot = codex_status._Snapshot(client, self.title, self.screen, 80, 24)
-                self.assertFalse(codex_status._safe_composer(snapshot))
-                self.assertFalse(codex_status._safe_composer(snapshot, typed=True))
-        self.assertTrue(all(call.args[0][1] == "display-message" for call in self.tmux.call_args_list))
 
     def test_layout_change_during_daemon_probe_can_remain_ready(self):
         def resize():
@@ -200,7 +186,6 @@ class CodexComposerTests(unittest.TestCase):
     def test_signin_menu_cannot_use_a_stale_model_footer(self):
         self.screen = "› Sign in with ChatGPT\n\n" + FOOTER
         self.assertFalse(self._ready())
-        self.assertFalse(codex_resume._composer_ready(456, "%987", self.screen))
         self.loaded.assert_not_called()
 
     def test_startup_screen_after_daemon_probe_cannot_use_an_earlier_composer(self):
@@ -235,7 +220,6 @@ class CodexComposerTests(unittest.TestCase):
             with self.subTest(comm=comm, command=command):
                 self._process(456, comm=comm, command=command)
                 self.assertFalse(self._ready())
-                self.assertFalse(codex_resume._composer_ready(456, "%987", self.screen))
         self.loaded.assert_not_called()
 
     def test_background_unrelated_and_other_terminal_clients_are_unready(self):
@@ -317,7 +301,6 @@ class CodexComposerTests(unittest.TestCase):
         self.title = SESSION
         self.title_proof.return_value = self._native_proof()
         self.assertFalse(self._ready())
-        self.assertFalse(codex_resume._composer_ready(456, "%987", self.screen))
         self.loaded.assert_not_called()
         self.title_proof.assert_not_called()
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import agent_deck, restore, tmux_server
+from workspace_state import agent_deck, capture, restore, tmux_names, tmux_server
 
 TAB = "0123456789abcdef0123456789abcdef"
 CLEAN_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -146,8 +147,7 @@ class RealTabTests(unittest.TestCase):
                     patched = patch("workspace_state.tmux_server._manager_environment",
                                     return_value=dict(self.manager) if manager else None)
                     with patched:
-                        actual, _actions = restore.recreate_tmux(saved)
-                    self.assertEqual(actual, name)
+                        restore.create_session(saved)
                     self.wait_for_panes(name, 5)
                     self.check_panes(name)
 
@@ -164,8 +164,7 @@ class RealTabTests(unittest.TestCase):
         for indexes in ((1, 2, 4, 5), (3, 5, 6, 9), (2, 4, 5, 8)):
             with self.subTest(indexes=indexes):
                 self.kill_server()
-                actual, _actions = restore.recreate_tmux({**self.saved(indexes), "name": "gaps"})
-                self.assertEqual(actual, "gaps")
+                restore.create_session({**self.saved(indexes), "name": "gaps"})
                 self.wait_for_panes("gaps", 5)
                 self.assertEqual(self.windows("gaps"), [
                     f"{indexes[0]}:alpha", f"{indexes[1]}:DECK", f"{indexes[2]}:beta", f"{indexes[3]}:gamma"])
@@ -174,8 +173,67 @@ class RealTabTests(unittest.TestCase):
                 self.assertEqual([row.split(":")[0] for row in self.windows("gaps")],
                                  [str(index) for index in indexes])
 
+    def test_panes_labels_layout_and_the_active_tab_come_back(self):
+        self.kill_server()
+        self.start_server()
+        name = "tab #{pane_id};"
+        tiled = [pane(index, label=f"pane {index}", active=index == 2) for index in range(6)]
+        restore.create_session({"name": "one", "windows": [
+            window(2, name, *tiled), window(3, "plain", pane(0))]})
+        self.tmux("select-window", "-t", "=one:3")
+        layout = self.tmux("display-message", "-p", "-t", "=one:2", "#{window_layout}").strip()
+        restore.create_session({"name": "two", "windows": [
+            {**window(2, name, *tiled), "layout": layout}, {**window(3, "plain", pane(0)), "active": True}]})
+        self.assertEqual(self.windows("two"), [f"2:{name}", "3:plain"])
+        self.assertEqual(self.tmux("list-panes", "-t", "=two:2", "-F", "#{pane_index} #{@pane_label} #{pane_active}"),
+                         self.tmux("list-panes", "-t", "=one:2", "-F", "#{pane_index} #{@pane_label} #{pane_active}"))
+        self.assertIn("2 pane 2 1", self.tmux("list-panes", "-t", "=two:2", "-F", "#{pane_index} #{@pane_label} #{pane_active}"))
+        # The checksum in front covers the pane numbers, which are new.
+        shape = lambda text: re.sub(r",\d+(?=[,\]}]|$)", "", text.partition(",")[2])
+        self.assertEqual(shape(self.tmux("display-message", "-p", "-t", "=two:2", "#{window_layout}").strip()), shape(layout))
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "=two:", "#{window_index}").strip(), "3")
+
+    def test_a_session_comes_back_as_it_was_saved(self):
+        self.kill_server()
+        self.start_server()
+        names = ["project #{pane_id} #(printf expanded) ;", "tab\tname\nwith delimiters"]
+        panes = [("Перевірка #{pane_id} #(printf literal) ;", "application title"), ("", "  spaces and Україна  "),
+                 ("third", "third title"), ("fourth", "fourth title"), ("fifth", "fifth title")]
+        self.tmux("new-session", "-d", "-s", "saved", "-x", "140", "-y", "50", "-n", "main", "-c", "/tmp")
+        for split in (("-h",), ("-v",), ("-v", "-l", "5"), ("-h", "-l", "20")):
+            self.tmux("split-window", *split, "-t", "=saved:", "-c", "/tmp")
+        target = self.tmux("display-message", "-p", "-t", "=saved:", "#{window_id}").strip()
+        for pane_id, (label, title) in zip(self.tmux("list-panes", "-t", target, "-F", "#{pane_id}").split(), panes):
+            tmux_names.restore_pane_names(pane_id, target, {"label": label, "title": title})
+        self.tmux("select-pane", "-t", f"{target}.3")
+        for name in names:
+            self.tmux("new-window", "-d", "-t", "=saved:", "-c", "/tmp",
+                      "-n", tmux_names.literal_tmux_argument(name, expands_formats=True))
+
+        def saved():
+            found = capture.capture_terminal_state({"windows": []}, ["Main"])
+            self.assertEqual(found["capture_errors"]["tmux"], [])
+            return next(item for item in found["sessions"] if item["name"] == "saved")
+
+        def shape(session):
+            return [(item["index"], item["name"], item.get("active"), [
+                {key: row.get(key) for key in ("index", "label", "title", "cwd", "active", "allow_rename")}
+                for row in item["panes"]]) for item in session["windows"]]
+
+        def places():
+            return self.tmux("list-panes", "-s", "-t", "=saved:", "-F", "#{window_index}.#{pane_index} "
+                             "#{pane_left},#{pane_top} #{pane_width}x#{pane_height}")
+        before, geometry = saved(), places()
+        self.assertEqual([item["name"] for item in before["windows"][1:]], names)
+        self.assertEqual([(row["label"], row["title"]) for row in before["windows"][0]["panes"]][0][0], panes[0][0])
+        self.kill_server()
+        restore.create_session(before)
+        self.assertEqual(shape(saved()), shape(before))
+        self.tmux("resize-window", "-t", "=saved:", "-x", "140", "-y", "50")
+        self.assertEqual(places().splitlines()[:5], geometry.splitlines()[:5])
+
     def test_dashboard_starts_in_the_home_directory_not_the_saved_one(self):
-        restore.recreate_tmux({**self.saved((1, 2, 3, 4)), "name": "home"})
+        restore.create_session({**self.saved((1, 2, 3, 4)), "name": "home"})
         self.wait_for_panes("home", 5)
         pid = next(pid for position, pid, _ in self.panes("home") if position == "2.0")
         self.assertEqual((Path("/proc") / str(pid) / "cwd").readlink(), self.home)
@@ -183,7 +241,7 @@ class RealTabTests(unittest.TestCase):
         self.assertEqual((Path("/proc") / str(other) / "cwd").readlink(), Path("/tmp"))
 
     def test_shell_with_a_tab_id_is_the_pane_process_and_the_id_stays_in_that_pane(self):
-        restore.recreate_tmux({**self.saved((1, 2, 3, 4)), "name": "tabs"})
+        restore.create_session({**self.saved((1, 2, 3, 4)), "name": "tabs"})
         self.wait_for_panes("tabs", 5)
         found = self.check_panes("tabs")
         pid, command = found["1.1"]
@@ -199,77 +257,12 @@ class RealTabTests(unittest.TestCase):
         created = self.tmux("new-window", "-d", "-t", "=tabs:8", "-P", "-F", "#{pane_pid}", "/bin/sh").strip()
         self.assertNotIn("WSCTL_TAB_ID", self.environ(int(created)))
 
-    def test_a_conversation_tab_finds_its_resume_wrapper_and_still_has_a_clean_path(self):
-        uuid = "00000000-0000-4000-8000-000000000001"
-        user_bin = self.home / ".local" / "bin"
-        user_bin.mkdir(parents=True, mode=0o755)
-        wrapper = user_bin / "wsctl-codex-resume"
-        wrapper.write_text(f'#!/bin/sh\nprintf "%s" "$PATH" > "{self.home}/path"\nprintf "%s" "$1" > "{self.home}/arg"\n')
-        wrapper.chmod(0o755)
-        for label, manager in (("manager", True), ("fallback", False)):
-            with self.subTest(source=label):
-                self.kill_server()
-                for name in ("path", "arg"):
-                    (self.home / name).unlink(missing_ok=True)
-                saved = {"name": f"talk-{label}", "windows": [
-                    window(1, "ai", pane(0, codex={"session_id": uuid}))]}
-                with patch("workspace_state.tmux_server._manager_environment",
-                           return_value=dict(self.manager) if manager else None):
-                    tmux_server._manager_cache = None
-                    restore.recreate_tmux(saved)
-                deadline = time.monotonic() + 5
-                while not (self.home / "arg").exists():
-                    self.assertLess(time.monotonic(), deadline, "the resume wrapper was not found on PATH")
-                    time.sleep(0.05)
-                self.assertEqual((self.home / "arg").read_text(), uuid)
-                path = (self.home / "path").read_text()
-                self.assertEqual(path, f"{user_bin}:{CLEAN_PATH}")
-                self.assertNotIn(POISON, path)
-
-    def test_a_dashboard_started_through_if_shell_gets_the_clean_environment(self):
-        from workspace_state import agent_deck_migration as migration
-        restore.recreate_tmux({"name": "mig", "windows": [window(1, "Legacy", pane(0))]})
-        self.wait_for_panes("mig", 1)
-        (_position, pid, _command), = self.panes("mig")
-        pane_id = self.tmux("list-panes", "-t", "=mig:", "-F", "#{pane_id}").strip()
-        deadline = time.monotonic() + 5
-        blank = None
-        while blank is None and time.monotonic() < deadline:
-            time.sleep(0.1)
-            pane_row = migration.Pane(
-                self.tmux("display-message", "-p", "-t", pane_id, "#{window_id}").strip(), 1, True, pane_id, pid)
-            blank = migration._empty_shell(pane_row)
-        self.assertIsNotNone(blank, "no recognizable empty prompt")
-        identity = migration.tmux_runtime_identity("mig")
-        argv = migration._respawn_if_unchanged(identity, pane_row, blank, ["/bin/sleep", "300"])
-        self.assertEqual(argv[1], "if-shell")
-        self.assertIsNotNone(tmux_server.pane_environment(argv))
-        restore.run(argv)
-        deadline = time.monotonic() + 5
-        while (current := int(self.tmux("display-message", "-p", "-t", pane_id, "#{pane_pid}"))) == pid:
-            self.assertLess(time.monotonic(), deadline, "the guarded respawn did not run")
-            time.sleep(0.05)
-        self.assertEqual(self.environ(current)["PATH"], CLEAN_PATH)
-        self.assertNotIn(POISON, self.environ(current)["PATH"])
-
     def test_an_invalid_saved_tab_id_is_not_passed_on(self):
         saved = {"name": "bad", "windows": [window(1, "one", pane(0, tab_id="NOT-AN-ID"))]}
-        restore.recreate_tmux(saved)
+        restore.create_session(saved)
         self.wait_for_panes("bad", 1)
         (_position, pid, _command), = self.panes("bad")
         self.assertNotIn("WSCTL_TAB_ID", self.environ(pid))
-
-    def test_split_and_additional_windows_of_a_live_session_use_the_clean_environment(self):
-        restore.recreate_tmux({"name": "live", "windows": [window(1, "one", pane(0))]})
-        self.wait_for_panes("live", 1)
-        state = restore._tmux_state("live")
-        saved = {"name": "live", "windows": [window(1, "one", pane(0), pane(1, tab_id=TAB)),
-                                              window(3, "three", pane(0))]}
-        restore._reconcile_tmux("live", saved, state, dry_run=False)
-        self.wait_for_panes("live", 3)
-        for _position, pid, _command in self.panes("live"):
-            self.assertEqual(self.environ(pid)["PATH"], CLEAN_PATH)
-        self.assertEqual(self.windows("live"), ["1:one", "3:three"])
 
 
 if __name__ == "__main__":

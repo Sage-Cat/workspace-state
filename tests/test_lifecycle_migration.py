@@ -73,7 +73,9 @@ class LifecycleMigrationTests(unittest.TestCase):
         atomic_json(self.root / relative, value)
 
     def history(self, value):
-        checkpoint.keep_generation(self.root / "recovery/history", value)
+        """An earlier checkpoint, as the older releases kept it."""
+        digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+        self.write(f"recovery/history/20260101T000000000000Z-{digest}.json", value)
 
     def inventory(self):
         return {str(path.relative_to(self.root)): path.read_bytes() for path in self.root.rglob("*")

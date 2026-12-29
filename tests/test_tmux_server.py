@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from workspace_state import operations, tmux_server
+from workspace_state import tmux_server
 from workspace_state.util import CommandError
 
 ARGUMENTS = ["-d", "-s", "main", "-c", "/tmp"]
@@ -29,11 +29,7 @@ class TmuxServerScopeTests(unittest.TestCase):
     """Every subprocess is replaced; no scope, unit or tmux server is ever created."""
 
     def setUp(self):
-        for target, value in (("workspace_state.tmux_server.operations.current", None),
-                              ("workspace_state.tmux_server._manager_environment", dict(MANAGER))):
-            patcher = patch(target, return_value=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.enterContext(patch.object(tmux_server, "_manager_environment", return_value=dict(MANAGER)))
 
     def run_new_session(self, *, running, scoped=None, systemd_run="/usr/bin/systemd-run",
                         direct=None, session_exists=False):
@@ -270,19 +266,6 @@ class TmuxServerScopeTests(unittest.TestCase):
             self.assertTrue(tmux_server.server_running())
         with patch("workspace_state.tmux_server.subprocess.run", side_effect=OSError):
             self.assertFalse(tmux_server.server_running())
-
-    def test_cancelled_startup_creates_no_server(self):
-        context = operations.OperationContext(
-            boot_id="b", login_generation="g", operation_id="o", mode="startup",
-            attempt=1, deadline=1.0)
-        with patch.object(tmux_server, "server_running", return_value=False), patch(
-            "workspace_state.tmux_server.operations.current", return_value=context,
-        ), patch("workspace_state.startup_control.check_abort", side_effect=RuntimeError("stopped")), patch(
-            "workspace_state.tmux_server.subprocess.run",
-        ) as scope:
-            with self.assertRaisesRegex(RuntimeError, "stopped"):
-                tmux_server.new_session(ARGUMENTS)
-        scope.assert_not_called()
 
 
 if __name__ == "__main__":

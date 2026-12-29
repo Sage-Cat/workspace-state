@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 from fake_desktop import GAMES, MAIN, STUDY, placement
 from lifecycle_fixture import LifecycleMixin
-from workspace_state import browser, cli, lifecycle_kitty, lifecycle_save as save, social_apps, steps, storage, vscode
+from workspace_state import (
+    browser, lifecycle_kitty, lifecycle_save as save, social_apps, steps, storage, vscode,
+)
 from workspace_state.util import CommandError
 
 
@@ -26,7 +28,7 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         self.enterContext(patch.object(storage, "validate"))  # The editor records here are short.
         self.vscode = self.enterContext(patch.object(vscode, "capture_vscode", side_effect=self.capture_editors))
 
-    def capture_editors(self, shell, *, include_native_ids, native_window_ids):
+    def capture_editors(self, shell, native_window_ids):
         return {"provider": "vscode", "version": 1,
                 "windows": [editor(key, name) for key, name in self.editors.items() if key in native_window_ids]}
 
@@ -152,7 +154,7 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         self.show(7, "alacritty")
         self.show(8, "alacritty")
         self.terminals = {7: "one", 8: "two"}
-        with patch.object(cli, "capture_terminal_state", side_effect=capture):
+        with patch.object(save, "capture_terminal_state", side_effect=capture):
             self.open_session(study="active")
             self.terminals = {8: "two"}
             self.assertEqual(["Study: Alacritty: 1 window keeps the content of the previous save"], self.checkpoint())
@@ -165,7 +167,7 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         for incomplete, kept in (("one", "1 window keeps"), (None, "2 windows keep")):
             sessions["one"]["incomplete"] = incomplete == "one"
             with self.subTest(incomplete=incomplete), \
-                    patch.object(cli, "capture_terminal_state", side_effect=capture):
+                    patch.object(save, "capture_terminal_state", side_effect=capture):
                 self.assertEqual([f"Study: Alacritty: {kept} the content of the previous save"], self.checkpoint())
 
 

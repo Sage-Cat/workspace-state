@@ -1,10 +1,9 @@
 import os
-import stat
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from workspace_state import vscode
 from workspace_state.util import CommandError
@@ -76,7 +75,7 @@ class VscodeTests(unittest.TestCase):
         shell = {"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]}
         state = {**project(), "instance": "one", "shell": native, "product": "codium"}
         with patch.object(vscode._LiveWindows, "get", return_value=[state]):
-            saved = vscode.capture_vscode(shell, include_native_ids=True, native_window_ids=frozenset({3}))
+            saved = vscode.capture_vscode(shell, frozenset({3}))
         self.assertEqual(saved["version"], 2)
         self.assertEqual(saved["windows"][0]["product"], "codium")
         self.assertEqual(saved["windows"][0]["_native_id"], 3)
@@ -99,35 +98,6 @@ class VscodeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vscode.validate_vscode(record(project(uri="file://relative/x")))
 
-    def test_lifecycle_cold_start_reads_application_jsonc_settings(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            settings = Path(temporary) / "User" / "settings.json"
-            settings.parent.mkdir()
-            settings.write_text("""{
-                // Saved by the Settings editor
-                "unrelated.value": "https://example.test/a/*not-a-comment*/",
-                "window.restoreWindows": "none", /* parked windows stay closed */
-            }""")
-            vscode._verify_scoped_cold_start(temporary)
-            for document in ('{"window.restoreWindows": "preserve", "window.restoreWindows": "none"}', '{,}'):
-                settings.write_text(document)
-                with self.subTest(document=document), self.assertRaisesRegex(CommandError, "restoreWindows='none'"):
-                    vscode._verify_scoped_cold_start(temporary)
-
-    def test_lifecycle_cold_start_requires_an_explicit_none_setting(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            settings = root / "User" / "settings.json"
-            settings.parent.mkdir()
-            with self.assertRaisesRegex(CommandError, "Lifecycle cold launch"):
-                vscode._verify_scoped_cold_start(str(root))
-            for content in ('{}', '{"window.restoreWindows":"all"}', '{"window.restoreWindows":"none","window":{"restoreWindows":"one"}}'):
-                settings.write_text(content)
-                with self.subTest(content=content), self.assertRaisesRegex(CommandError, "Lifecycle cold launch"):
-                    vscode._verify_scoped_cold_start(str(root))
-            settings.write_text('{"window.restoreWindows":"none"}')
-            vscode._verify_scoped_cold_start(str(root))
-
     def test_same_basename_folders_match_by_uri(self):
         a = project(uri="file:///home/example/a/demo")
         b = project(uri="file:///home/example/b/demo")
@@ -137,14 +107,15 @@ class VscodeTests(unittest.TestCase):
         shell = {"available": True, "windows": [{"id": 1, "app_id": "code"}], "workspaces": [{"index": 0, "name": "Work"}]}
         with patch.object(vscode._LiveWindows, "get", return_value=[]):
             with self.assertRaises(CommandError):
-                vscode.capture_vscode(shell)
+                vscode.capture_vscode(shell, frozenset({1}))
 
     def test_dirty_editor_with_hot_exit_off_fails(self):
         state = {"instance": "one", "profile": {"id": "default", "name": "Default"}, "user_data_dir": "/tmp/code", "folders": [{"uri": "file:///tmp/demo", "name": "demo"}], "workspace_file": None, "editor_uris": [], "dirty_count": 1, "hot_exit": "off"}
         native = {"id": 1, "app_id": "code", "workspace": 0, "monitor": 0, "state": "normal", "geometry": PLACEMENT["geometry"]}
         with patch.object(vscode._LiveWindows, "get", return_value=[{**state, "shell": native}]):
             with self.assertRaises(CommandError):
-                vscode.capture_vscode({"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]})
+                vscode.capture_vscode({"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]},
+                                      frozenset({1}))
 
     def test_volatile_project_is_only_storage_cleared_at_reboot(self):
         with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/4242"}):
@@ -168,10 +139,10 @@ class VscodeTests(unittest.TestCase):
         kept = {**base, "window_key": "kept", "folders": [{"uri": "file:///home/example/Projects/demo", "name": "demo"}]}
         scratch = {**base, "window_key": "scratch", "folders": [{"uri": "file:///tmp/tool/scratch", "name": "scratch"}]}
         natives = [{**PLACEMENT, "id": index, "app_id": "code"} for index in (1, 2)]
-        with patch.object(vscode._LiveWindows, "get", return_value=[{**kept, "shell": natives[0]},
-                                                                    {**scratch, "shell": natives[1]}]):
+        with patch.object(vscode._LiveWindows, "get", return_value=[{**kept, "instance": "one", "shell": natives[0]},
+                                                                    {**scratch, "instance": "two", "shell": natives[1]}]):
             captured = vscode.capture_vscode({"available": True, "windows": natives,
-                                              "workspaces": [{"index": 0, "name": "Work"}]})
+                                              "workspaces": [{"index": 0, "name": "Work"}]}, frozenset({1, 2}))
         self.assertEqual([item["window_key"] for item in captured["windows"]], ["kept"])
 
     def test_identification_releases_in_finally(self):
@@ -212,76 +183,6 @@ class SwitchPolicyTests(unittest.TestCase):
         for bad in (None, "x", [{"kind": "other", "label": "a"}], [{"kind": "unsaved"}], [1]):
             self.assertEqual(vscode.switch_blockers(self.state(bad))[0]["kind"], "unverified")
 
-    def close_check(self, state, saved):
-        with patch.object(vscode, "_request", return_value=state), patch.object(vscode, "runtime_root", return_value=Path("/x")):
-            vscode.verify_switch_close({**saved, "_vscode_instance": "one"})
-
-    def test_close_is_allowed_with_previews_and_blocked_by_the_current_policy_only(self):
-        saved = project()
-        self.close_check(self.state([]), saved)  # five non-text editors do not block
-        for kind in ("unsaved", "untitled", "terminal"):
-            with self.subTest(kind=kind), self.assertRaisesRegex(CommandError, "editors changed"):
-                self.close_check(self.state([{"kind": kind, "label": "x", "reason": ""}]), saved)
-
-    def lifecycle_state(self, **overrides):
-        return self.state([], **{"capabilities": ["workspace_switch", "switch_policy", "lifecycle_close"],
-                                "unsupported_editors": 0, "terminal_count": 0,
-                                "workspace_launch_markers": [], **overrides})
-
-    def test_strict_lifecycle_close_rejects_unverified_or_unrecorded_work(self):
-        native = {"id": 1, "pid": 123, "app_id": "code"}
-        saved = {**project(), "_native_id": 1, "_vscode_instance": "one"}
-        with patch.object(vscode, "capture_shell", return_value={"available": True, "windows": [native]}), \
-                patch.object(vscode, "_verify_native_image"), patch.object(vscode, "_verify_scoped_cold_start") as policy, \
-                patch.object(vscode, "_request") as request:
-            request.return_value = self.lifecycle_state()
-            vscode.verify_switch_close(saved, strict=True)
-            policy.assert_called_once_with(saved["user_data_dir"])
-            for fields in ({"unsupported_editors": 1}, {"terminal_count": 1}, {"terminal_count": None},
-                           {"dirty_count": 1}, {"switch_blockers": [{"kind": "terminal", "label": "job"}]},
-                           {"capabilities": ["workspace_switch", "switch_policy"]}):
-                with self.subTest(fields=fields), self.assertRaises(vscode.UnsafeEditorState):
-                    request.return_value = self.lifecycle_state(**fields)
-                    vscode.verify_switch_close(saved, strict=True)
-
-    def test_strict_capture_blocks_before_a_close_recipe_is_published(self):
-        native = {**PLACEMENT, "id": 1, "pid": 123, "app_id": "code"}
-        shell = {"available": True, "windows": [native], "workspaces": [{"index": 0, "name": "Work"}]}
-        with patch.object(vscode._LiveWindows, "get") as live, patch.object(vscode, "_verify_native_image"), \
-                patch.object(vscode, "_verify_scoped_cold_start") as policy:
-            live.return_value = [{**self.lifecycle_state(), "instance": "one", "shell": native}]
-            captured = vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
-            self.assertEqual(captured["windows"][0]["_native_id"], 1)
-            policy.assert_called_once_with(captured["windows"][0]["user_data_dir"])
-            policy.side_effect = CommandError("cold launch unsafe")
-            with self.assertRaisesRegex(CommandError, "cold launch unsafe"):
-                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
-            policy.side_effect = None
-            live.return_value = [{**self.lifecycle_state(terminal_count=1), "instance": "one", "shell": native}]
-            with self.assertRaisesRegex(vscode.UnsafeEditorState, "integrated terminals"):
-                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
-            live.return_value = [{**self.lifecycle_state(folders=[]), "instance": "one", "shell": native}]
-            with self.assertRaisesRegex(vscode.UnsafeEditorState, "folder or workspace"):
-                vscode.capture_vscode(shell, include_native_ids=True, strict_close=True)
-
-    def test_close_compares_text_files_while_editor_uris_may_hold_diff_operands(self):
-        saved = {**project(), "editor_uris": ["file:///example/a.md"], "_text_editor_uris": ["file:///example/a.md"]}
-        wide = self.state([], editor_uris=["file:///example/a.md", "file:///example/old.md"],
-                          text_editor_uris=["file:///example/a.md"])
-        self.close_check(wide, saved)
-        with self.assertRaisesRegex(CommandError, "editors changed"):
-            self.close_check({**wide, "text_editor_uris": []}, saved)
-
-    def test_a_companion_without_the_policy_still_blocks_on_non_text_editors(self):
-        saved = project()
-        legacy = {key: value for key, value in self.state([]).items() if key != "switch_blockers"}
-        legacy["capabilities"] = ["workspace_switch"]
-        legacy["unsupported_editors"] = 0
-        self.close_check(legacy, saved)
-        legacy["unsupported_editors"] = 1
-        with self.assertRaisesRegex(CommandError, "editors changed"):
-            self.close_check(legacy, saved)
-
     def test_editor_list_keeps_its_meaning_and_text_files_have_their_own_list(self):
         old = {"kind": "empty", "editor_uris": ["file:///example/a.md"]}
         self.assertEqual(vscode.saved_text_editors(old), ["file:///example/a.md"])
@@ -297,24 +198,6 @@ class EmptyWindowTests(unittest.TestCase):
                 "editor_uris": editor_uris, "_text_editor_uris": text, "dirty_count": dirty, "user_data_dir": "/example/code",
                 "profile": {"id": "default", "name": "Default"}, "remote_name": None, "_supports_workspace_switch": True,
                 "_switch_blockers": [], "_unsupported_editors": None}
-
-    def test_non_text_tabs_do_not_block_off_or_on_for_a_window_without_a_folder(self):
-        from workspace_state import workspace_switch as switch
-        relaunched = self.empty([], [])
-        for name, uris in (("untitled", ["untitled:Untitled-1"]),
-                           ("diff", ["file:///example/old.md", "file:///example/new.md"]),
-                           ("preview", ["file:///example/image.png"])):
-            item = self.empty(uris, [])
-            with self.subTest(name):
-                self.assertEqual(switch._vscode_problems(item), [])
-                self.assertEqual(vscode._identity(item), vscode._identity(relaunched))
-
-    def test_text_files_and_unsaved_state_still_guard_an_empty_window(self):
-        from workspace_state import workspace_switch as switch
-        files = self.empty(["file:///example/a.md"], ["file:///example/a.md"])
-        self.assertTrue(switch._vscode_problems(files))
-        self.assertNotEqual(vscode._identity(files), vscode._identity(self.empty([], [])))
-        self.assertNotEqual(vscode._identity(self.empty([], [], dirty=1)), vscode._identity(self.empty([], [])))
 
     def test_the_text_editor_list_is_validated(self):
         item = self.empty([], [])

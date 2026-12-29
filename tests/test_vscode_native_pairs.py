@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workspace_state import vscode
+from workspace_state.util import CommandError
 from test_vscode import PLACEMENT
 
 
@@ -44,8 +45,7 @@ class NativePairTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def capture(self):
-        return vscode.capture_vscode(copy.deepcopy(self.shell), include_native_ids=True,
-                                     native_window_ids=frozenset({self.native["id"]}))["windows"][0]
+        return vscode.capture_vscode(copy.deepcopy(self.shell), frozenset({self.native["id"]}))["windows"][0]
 
     def test_repeated_checkpoints_read_current_editors_without_markers(self):
         self.assertEqual(self.capture()["editor_uris"], [])
@@ -76,8 +76,8 @@ class NativePairTests(unittest.TestCase):
         self.methods.clear()
         live = vscode._LiveWindows()
         with patch.object(vscode, "_states", return_value=[]):
-            with self.assertRaises(vscode.CompanionNotReady):
-                live.get(time.monotonic() + 1)
+            with self.assertRaisesRegex(CommandError, "native windows changed"):
+                live.get(time.monotonic() + 1, native_window_ids=frozenset({self.native["id"]}))
         with patch.object(vscode, "_states", side_effect=vscode.CompanionBusy("busy")):
             with self.assertRaises(vscode.CompanionBusy):
                 live.get(time.monotonic() + 1)

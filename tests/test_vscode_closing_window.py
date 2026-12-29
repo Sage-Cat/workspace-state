@@ -94,13 +94,13 @@ class VscodeClosingWindowTests(unittest.TestCase):
         self.addCleanup(companion.stop)
         return companion
 
-    def capture(self, **kwargs):
+    def capture(self, wanted):
         def identify(live, state, deadline):
             if state["instance"] == STAYS:
                 return self.shell["windows"][0]
             raise vscode.CompanionNotReady("its native window is already gone")
         with patch.object(vscode._LiveWindows, "_identify", identify):
-            return vscode.capture_vscode(self.shell, include_native_ids=True, **kwargs)["windows"]
+            return vscode.capture_vscode(self.shell, frozenset({wanted}))["windows"]
 
     def test_scoped_capture_does_not_wait_for_an_unrelated_closing_window(self):
         for behavior in ("drops", "unread", "silent"):
@@ -108,7 +108,7 @@ class VscodeClosingWindowTests(unittest.TestCase):
                 stays = self.companion(STAYS, "answers")
                 closes = self.companion(CLOSES, behavior, gone_after=2)
                 try:
-                    windows = self.capture(native_window_ids=frozenset({1}))
+                    windows = self.capture(1)
                     self.assertEqual([window["_native_id"] for window in windows], [1])
                     self.assertEqual(closes.requests, 1)
                 finally:
@@ -127,19 +127,14 @@ class VscodeClosingWindowTests(unittest.TestCase):
         timer = threading.Timer(.1, server.close)
         timer.start()
         self.addCleanup(timer.join)
-        windows = self.capture(native_window_ids=frozenset({1}))
+        windows = self.capture(1)
         self.assertEqual([window["_native_id"] for window in windows], [1])
-
-    def test_full_checkpoint_also_waits_for_the_closing_window(self):
-        self.companion(STAYS, "answers")
-        self.companion(CLOSES, "drops", gone_after=2)
-        self.assertEqual([window["_native_id"] for window in self.capture()], [1])
 
     def test_scoped_capture_isolates_an_unrelated_live_busy_companion(self):
         self.shell["windows"].append({"id": 2, "app_id": "code", "workspace": 1})
         self.companion(STAYS, "answers")
         busy = self.companion(CLOSES, "silent")
-        windows = self.capture(native_window_ids=frozenset({1}))
+        windows = self.capture(1)
         self.assertEqual([window["_native_id"] for window in windows], [1])
         self.assertEqual(busy.requests, 1)
 
@@ -148,14 +143,8 @@ class VscodeClosingWindowTests(unittest.TestCase):
         self.companion(STAYS, "answers")
         busy = self.companion(CLOSES, "silent")
         with self.assertRaises(vscode.CompanionBusy):
-            self.capture(native_window_ids=frozenset({2}))
+            self.capture(2)
         self.assertGreater(busy.requests, 1)
-
-    def test_nonstrict_global_discovery_still_refuses_busy_companion(self):
-        self.companion(STAYS, "answers")
-        self.companion(CLOSES, "silent")
-        with self.assertRaises(vscode.CompanionBusy):
-            vscode._LiveWindows().get(time.monotonic() + 2, strict=False)
 
     def test_launch_wait_skips_an_unrelated_busy_companion(self):
         # One extension host pegged by another extension must not hide the
@@ -163,19 +152,16 @@ class VscodeClosingWindowTests(unittest.TestCase):
         self.companion(STAYS, "answers")
         busy = self.companion(CLOSES, "silent")
         with patch.object(vscode._LiveWindows, "_identify", lambda live, state, deadline: self.shell["windows"][0]):
-            windows = vscode._LiveWindows().get(time.monotonic() + 2, strict=False, skip_busy=True)
+            windows = vscode._LiveWindows().get(time.monotonic() + 2)
         self.assertEqual([window["instance"] for window in windows], [STAYS])
         self.assertEqual(busy.requests, 1)
-        for options in ({"strict": True}, {"strict": False, "native_window_ids": frozenset({1})}):
-            with self.subTest(options=options), self.assertRaises(ValueError):
-                vscode._LiveWindows().get(time.monotonic() + 2, skip_busy=True, **options)
 
     def test_scoped_capture_does_not_ignore_unsafe_endpoint(self):
         self.companion(STAYS, "answers")
         unsafe = self.companion(CLOSES, "answers")
         unsafe.path.chmod(0o644)
         with self.assertRaisesRegex(CommandError, "Unsafe VS Code companion endpoint permissions"):
-            self.capture(native_window_ids=frozenset({1}))
+            self.capture(1)
 
     def test_scoped_capture_rejects_reused_native_id(self):
         self.shell["windows"][0]["pid"] = 100
@@ -186,13 +172,13 @@ class VscodeClosingWindowTests(unittest.TestCase):
 
         with patch.object(vscode._LiveWindows, "_identify", identify):
             with self.assertRaisesRegex(CommandError, "native windows changed"):
-                vscode.capture_vscode(self.shell, native_window_ids=frozenset({1}))
+                vscode.capture_vscode(self.shell, frozenset({1}))
 
     def test_scoped_capture_rejects_changed_epoch(self):
         self.shell["enable_epoch"] = "new"
         self.companion(STAYS, "answers")
         with self.assertRaisesRegex(CommandError, "native window identity changed"):
-            vscode.capture_vscode({**self.shell, "enable_epoch": "prior"}, native_window_ids=frozenset({1}))
+            vscode.capture_vscode({**self.shell, "enable_epoch": "prior"}, frozenset({1}))
 
     def test_window_that_never_answers_still_fails_the_capture(self):
         self.companion(CLOSES, "answers")
@@ -202,7 +188,7 @@ class VscodeClosingWindowTests(unittest.TestCase):
                 try:
                     started = time.monotonic()
                     with self.assertRaises(vscode.CompanionBusy):
-                        self.capture(native_window_ids=frozenset({1}))
+                        self.capture(1)
                     self.assertLess(time.monotonic() - started, 4)
                     self.assertGreater(stays.requests, 1)
                 finally:
@@ -213,24 +199,14 @@ class VscodeClosingWindowTests(unittest.TestCase):
         native = self.shell["windows"][0]
         states = [{"instance": name, "endpoint": self.root / f"{name}.sock"} for name in (CLOSES, STAYS)]
         for error in (FileNotFoundError(2, "gone"), ConnectionRefusedError(111, "refused")):
-            for strict in (True, False):
-                with self.subTest(error=error, strict=strict):
+            for wanted in (None, frozenset({1})):
+                with self.subTest(error=error, wanted=wanted):
                     live = vscode._LiveWindows()
                     live.ids[STAYS] = 1
                     with patch.object(vscode, "_states", return_value=states), patch.object(
                             vscode, "_request", side_effect=error):
-                        result = live.get(time.monotonic() + 5, strict=strict)
+                        result = live.get(time.monotonic() + 5, native_window_ids=wanted)
                     self.assertEqual([item["shell"] for item in result], [native])
-
-    def test_native_window_without_its_companion_is_not_taken_as_closed(self):
-        self.shell["windows"].append({"id": 2, "app_id": "code", "workspace": 0})
-        states = [{"instance": name, "endpoint": self.root / f"{name}.sock"} for name in (CLOSES, STAYS)]
-        live = vscode._LiveWindows()
-        live.ids[STAYS] = 1
-        with patch.object(vscode, "_states", return_value=states), patch.object(
-                vscode, "_request", side_effect=FileNotFoundError(2, "gone")):
-            with self.assertRaises(vscode.CompanionNotReady):
-                live.get(time.monotonic() + 5)
 
     def test_missing_companion_and_fatal_errors_are_not_waited_for(self):
         for error in (vscode.CompanionNotReady("not ready for every open window"),
@@ -238,7 +214,7 @@ class VscodeClosingWindowTests(unittest.TestCase):
             with self.subTest(error=error), patch.object(
                     vscode._LiveWindows, "get", side_effect=error) as get:
                 with self.assertRaises(CommandError) as raised:
-                    vscode.capture_vscode(self.shell)
+                    vscode.capture_vscode(self.shell, frozenset({1}))
                 self.assertIs(raised.exception, error)
                 get.assert_called_once()
 

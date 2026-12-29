@@ -207,16 +207,15 @@ class RowTests(FakeDesktopMixin, unittest.TestCase):
             opened = self.show(20 + self.launch.call_count, "kitty")
             self.tokens[opened["pid"]] = workspace_launch
 
-    def rows(self, *groups, **kwargs):
+    def rows(self, *groups):
         items = [{"dashboard": {**SCOPE, "group": group}, "placement": layout()} for group in groups]
-        return kitty.rows(dashboard_record(*items), **kwargs)
+        return kitty.rows(dashboard_record(*items))
 
-    def test_rows_announce_label_identity_and_place_and_filter_by_workspace(self):
+    def test_rows_announce_label_and_identity(self):
         self.assertEqual(kitty.rows(None), [])
         row, = self.rows("project")
         self.assertEqual((row.identifier, row.label), ("kitty:1", "Kitty project"))
         self.assertEqual(set(row.app_ids), kitty.ALIASES)
-        self.assertEqual(self.rows("project", workspace="Games"), [])
 
     def test_launch_once_without_native_logout_restore_or_task_replay_and_move_once(self):
         windows, notes = self.restore(self.rows("project"))

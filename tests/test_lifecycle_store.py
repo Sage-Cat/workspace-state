@@ -33,6 +33,19 @@ class StoreTests(TestCase):
             {workspace or self.one: (snapshot(**fields), windows or {}, list(services))}))
         return self.store.read(workspace or self.one)["checkpoint"]
 
+    def test_a_new_terminal_learns_the_session_names_of_every_current_save(self):
+        self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root), "XDG_DATA_HOME": str(self.root / "data")}))
+        self.assertEqual(set(), lifecycle_store.saved_sessions())  # Not configured.
+        self.store = Store()
+        self.save(sessions=[{"name": "old", "windows": []}])
+        self.save(sessions=[{"name": "draft", "windows": []}])
+        self.save(self.two, sessions=[{"name": "notes", "windows": []}])
+        with patch.object(lifecycle_store, "configured", return_value=True), \
+                patch.object(lifecycle_store, "load_config") as config:
+            config.return_value.workspaces = {"writing": self.one, "research": self.two,
+                                              "empty": Workspace("empty", "Empty")}
+            self.assertEqual({"draft", "notes"}, lifecycle_store.saved_sessions())
+
     # Saves
 
     def test_a_save_writes_the_open_workspaces_and_leaves_a_parked_one_alone(self):
@@ -239,7 +252,6 @@ headless=true
         with self.assertRaises(StateError):
             load_config(cfg)
 
-
     def test_keys_of_the_previous_release_are_ignored(self):
         cfg = self.root / "lifecycle.toml"
         cfg.write_text('version=1\n[workspaces.writing]\nname="Writing"\nclose_safe_apps=["slack"]\n'
@@ -258,7 +270,6 @@ headless=true
                 path.write_text(prefix + 'external_app_ids=' + value + '\n')
                 with self.assertRaisesRegex(StateError, "external native application IDs"):
                     load_config(path)
-
 
     def test_external_stop_configuration_rejects_unknown_alias_relative_argv_and_duplicates(self):
         with TemporaryDirectory() as temp:

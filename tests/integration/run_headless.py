@@ -23,7 +23,7 @@ UUID = 'gnome-winctl-v3@sagecat.local'
 APP_ID = 'org.sagecat.WorkspaceIntegration'
 TITLE = 'Workspace integration fixture'
 STATES = ('normal', 'maximized', 'fullscreen', 'minimized')
-SCENARIOS = ('placement', 'lifecycle', 'switch', 'apps')
+SCENARIOS = ('placement', 'lifecycle', 'apps')
 # One saved window per line: workspace, monitor, state.
 SAVED = (
     (0, 0, 'normal'), (0, 1, 'maximized'), (0, 2, 'fullscreen'),
@@ -448,8 +448,7 @@ def main() -> int:
     parser.add_argument('--run', action='store_true', help='explicitly run the isolated headless desktop')
     parser.add_argument('--scenario', choices=SCENARIOS, default='placement',
                         help='placement: the window mover alone; lifecycle: power-off, login and switches of whole '
-                             'workspaces; switch: the older off and on of one workspace; '
-                             'apps: Chrome, VSCodium, Nemo and a terminal with disposable profiles')
+                             'workspaces; apps: Chrome, VSCodium, Nemo and a terminal with disposable profiles')
     parser.add_argument('--winctl-source', type=Path, default=Path(__file__).resolve().parents[3] / 'gnome-winctl')
     parser.add_argument('--wsctl-source', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--output', type=Path, required=True)

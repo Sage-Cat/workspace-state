@@ -9,8 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from workspace_state import (gnome_session, lifecycle_hud, lifecycle_shutdown, lifecycle_store, login_status, operations,
-                             startup)
+from workspace_state import (
+    gnome_session, lifecycle_hud, lifecycle_shutdown, lifecycle_store, login_status, operations,
+)
 
 SESSION = "a" * 16
 # The fields that the HUD requires.
@@ -48,7 +49,8 @@ class ReportTests(unittest.TestCase):
         value = self.document()
         self.assertEqual(("startup", True, "running", "running"), (
             value["mode"], value["show_startup_hud"], value["operation_state"], value["overall_state"]))
-        self.assertTrue(operations.OperationContext.from_dict(value["operation_context"]).matches(value))
+        context = operations.OperationContext.from_dict(value["operation_context"])
+        self.assertEqual((context.login_generation, context.operation_id), (value["session_id"], value["operation_id"]))
         self.assertEqual(0o600, stat.S_IMODE(login_status.status_path().stat().st_mode))
         report.update("main", done=1)
         report.update("main", done=1, state="ready", message="Open")
@@ -144,12 +146,6 @@ class ReportTests(unittest.TestCase):
             report.end("Finished")
             lifecycle_hud.SwitchReport(None).end("Finished")
         self.assertFalse(login_status.status_path().exists())
-
-    def test_terminals_are_not_held_without_a_legacy_restore(self):
-        login_status.runtime_root().mkdir(mode=0o700, exist_ok=True)
-        (login_status.runtime_root() / "login-generation").write_text(SESSION + "\n")
-        with patch.object(startup, "_unit_may_run", return_value=False):
-            self.assertFalse(startup.terminals_pending())
 
 
 class ServiceTests(unittest.TestCase):

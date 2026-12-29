@@ -1,15 +1,10 @@
 """A Chrome capture finds the GNOME window of every Chrome window once; synthetic data only."""
-import json
-import shutil
-import tempfile
 import unittest
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import patch
 
 from workspace_state import browser
 
-SCOPE = {"boot_id": "boot-a", "login_generation": "login-a", "login_key": "key-a"}
 NAMES = ["Life", "Work", "Study"]
 
 
@@ -28,17 +23,6 @@ def native(native_id, title, workspace=0, *, suffix=browser.CHROME_TITLE_SUFFIX,
 
 
 class CaptureTests(unittest.TestCase):
-    def setUp(self):
-        self.directory = Path(tempfile.mkdtemp(prefix="wsctl-pairs-"))
-        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
-        self.scope = dict(SCOPE)
-        self.real_scope = browser._login_scope
-        for item in (patch.object(browser, "runtime_dir", return_value=self.directory),
-                     patch.object(browser, "_login_scope", side_effect=lambda: self.scope and dict(self.scope)),
-                     patch.object(browser, "capture_shell", side_effect=AssertionError("GNOME is read once"))):
-            item.start()
-            self.addCleanup(item.stop)
-
     def capture(self, answers, natives):
         """Capture with one answer per Chrome profile: its windows, or an error."""
         actions = []
@@ -52,8 +36,7 @@ class CaptureTests(unittest.TestCase):
 
         with patch.object(browser, "_host_paths", return_value=list(answers)), \
                 patch.object(browser, "_request_path", side_effect=request):
-            result = browser.capture_browser(shell={"windows": deepcopy(natives)}, names=NAMES,
-                                             include_native_ids=True)
+            result = browser.capture_browser({"windows": deepcopy(natives)}, NAMES)
         self.assertEqual(actions, ["capture"] * len(answers))
         return result
 
@@ -61,10 +44,6 @@ class CaptureTests(unittest.TestCase):
         """The GNOME number of every Chrome window that the capture reports."""
         result = self.capture({"Default": windows}, natives)
         return {window["id"]: window["_native_id"] for window in result["profiles"][0]["windows"]}
-
-    def stored(self):
-        return {(pair["window"], pair["native"]) for pair in
-                json.loads((self.directory / browser.NATIVE_PAIR_FILE).read_text())["pairs"]}
 
     def test_a_window_takes_the_place_of_the_gnome_window_with_its_title(self):
         intent = {"connector": "HDMI-2", "serial": "saved-display"}
@@ -89,33 +68,6 @@ class CaptureTests(unittest.TestCase):
         windows = [chrome_window(number, "New Tab") for number in (14, 9, 21)]
         self.assertEqual(self.found(windows, [native(8, "New Tab"), native(3, "New Tab"), native(5, "New Tab")]),
                          {"window-9": 3, "window-14": 5, "window-21": 8})
-
-    def test_what_a_title_told_earlier_beats_the_order(self):
-        self.found([chrome_window(11, "Mail"), chrome_window(12, "Docs")], [native(1, "Docs"), native(2, "Mail")])
-        same = [chrome_window(11, "New Tab"), chrome_window(12, "New Tab")]
-        shown = [native(1, "New Tab"), native(2, "New Tab")]
-        self.assertEqual(self.found(same, shown), {"window-11": 2, "window-12": 1})
-        for change in ({"login_generation": "login-b"}, {"login_key": "key-b"}):
-            with self.subTest(change=change):
-                self.scope = {**SCOPE, **change}
-                self.assertEqual(self.found(same, shown), {"window-11": 1, "window-12": 2})
-                self.scope = dict(SCOPE)
-                self.found([chrome_window(11, "Mail"), chrome_window(12, "Docs")],
-                           [native(1, "Docs"), native(2, "Mail")])
-
-    def test_a_title_now_corrects_what_was_remembered(self):
-        browser._remember_native_pairs({("Default", 11): 1, ("Default", 12): 2})
-        self.assertEqual(self.found([chrome_window(11, "Mail"), chrome_window(12, "Docs")],
-                                    [native(1, "Docs"), native(2, "Mail")]), {"window-11": 2, "window-12": 1})
-        self.assertEqual(self.stored(), {(11, 2), (12, 1)})
-
-    def test_only_a_title_is_remembered_and_closed_windows_are_forgotten(self):
-        browser._remember_native_pairs({("Default", 5): 50, ("Default", 6): 3})
-        self.found([chrome_window(11, "Mail"), chrome_window(12, "New Tab"), chrome_window(13, "New Tab")],
-                   [native(1, "Mail"), native(2, "New Tab"), native(3, "New Tab")])
-        self.assertEqual(self.stored(), {(6, 3), (11, 1)})
-        browser._remember_native_pairs({("Default", 20): 9})  # A restore adds the window that it opened.
-        self.assertEqual(self.stored(), {(6, 3), (11, 1), (20, 9)})
 
     def test_a_title_that_just_changed_leaves_the_order(self):
         windows = [chrome_window(11, "Mail"), chrome_window(12, ""), chrome_window(13, "(1) Chat"),
@@ -148,31 +100,6 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([(profile["profile"], len(profile["windows"])) for profile in result["profiles"]],
                          [("Default", 1)])
         self.assertEqual(result["errors"], ["no answer"])
-
-    def test_the_older_save_keeps_no_gnome_numbers(self):
-        with patch.object(browser, "_host_paths", return_value=["Default"]), \
-                patch.object(browser, "_request_path", return_value={
-                    "profile": "Default", "windows": [chrome_window(11, "Mail")]}):
-            result = browser.capture_browser(shell={"windows": [native(1, "Mail")]}, names=NAMES)
-        self.assertNotIn("_native_id", result["profiles"][0]["windows"][0])
-
-    def test_a_damaged_or_unscoped_memory_is_no_memory(self):
-        windows, shown = [chrome_window(11, "A"), chrome_window(12, "A")], [native(1, "A"), native(2, "A")]
-        (self.directory / browser.NATIVE_PAIR_FILE).write_text("not json")
-        self.assertEqual(self.found(windows, shown), {"window-11": 1, "window-12": 2})
-        self.scope = None
-        self.assertEqual(self.found(windows, shown), {"window-11": 1, "window-12": 2})
-
-    def test_the_login_scope_needs_a_published_login_key(self):
-        from workspace_state import cli, startup
-        with patch.object(cli, "_login_generation_file", return_value="login-a"), \
-                patch.object(cli, "_boot_id", return_value="boot-a"):
-            with patch.object(startup, "login_key_file", return_value=None):
-                self.assertIsNone(self.real_scope())
-            with patch.object(startup, "login_key_file", return_value="key-a"):
-                self.assertEqual(self.real_scope(), SCOPE)
-                with patch.object(cli, "_boot_id", return_value="current-boot"):
-                    self.assertIsNone(self.real_scope())
 
 
 if __name__ == "__main__":

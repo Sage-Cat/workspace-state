@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import argparse
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import call, patch
 
 import synthetic_drives
 from fake_desktop import FakeDesktopMixin, GAMES, STUDY, placement as layout
-from workspace_state import file_manager, providers, steps
+from workspace_state import file_manager, steps
 from workspace_state.util import CommandError
 
 
@@ -57,7 +56,7 @@ class FileManagerTests(unittest.TestCase):
     def test_capture_with_no_nemo_does_not_call_bridge(self):
         shell = {"available": True, "windows": [], "workspaces": []}
         with patch.object(file_manager, "_bridge") as bridge:
-            self.assertEqual(file_manager.capture_file_manager(shell)["windows"], [])
+            self.assertEqual(file_manager.capture_file_manager(shell, frozenset({10}))["windows"], [])
             bridge.assert_not_called()
 
     def test_capture_fails_for_ambiguous_or_incomplete_windows(self):
@@ -73,11 +72,11 @@ class FileManagerTests(unittest.TestCase):
                        "complete": True, "shell": shell["windows"][0], "pid": 42}]
         with patch.object(file_manager._LiveWindows, "get", return_value=incomplete), \
              self.assertRaises(CommandError):
-            file_manager.capture_file_manager(shell)
+            file_manager.capture_file_manager(shell, frozenset({10, 11}))
 
         with patch.object(file_manager._LiveWindows, "get", side_effect=CommandError("ambiguous")), \
              self.assertRaisesRegex(CommandError, "ambiguous"):
-            file_manager.capture_file_manager({**shell, "windows": [shell["windows"][0]]})
+            file_manager.capture_file_manager(shell, frozenset({10}))
 
     def test_a_leftover_marker_tab_is_not_saved_and_stops_no_save(self):
         shell = {"available": True, "workspaces": [{"index": 0, "name": "Work"}],
@@ -86,7 +85,7 @@ class FileManagerTests(unittest.TestCase):
         shown = [{"id": 10, "locations": ["file:///tmp/notes", marker], "active_tab": 1, "complete": True,
                   "shell": shell["windows"][0], "pid": 42}]
         with patch.object(file_manager._LiveWindows, "get", return_value=shown):
-            window, = file_manager.capture_file_manager(shell)["windows"]
+            window, = file_manager.capture_file_manager(shell, frozenset({10}))["windows"]
         self.assertEqual((window["locations"], window["active_tab"]), (["file:///tmp/notes"], 0))
 
 
@@ -102,7 +101,7 @@ class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
         self.enterContext(patch.object(file_manager, "_marker_directory", return_value=self.markers))
         self.enterContext(patch.object(file_manager, "capture_shell", side_effect=lambda: self.shell))
         self.enterContext(patch.object(file_manager._LiveWindows, "get",
-                                       side_effect=lambda **_: list(self.items)))
+                                       side_effect=lambda: list(self.items)))
         self.check = self.enterContext(patch.object(file_manager, "_check_folder"))
         self.bridge = self.enterContext(patch.object(file_manager, "_bridge", return_value=True))
         self.launch = self.enterContext(patch.object(file_manager, "launch_graphical_service",
@@ -118,8 +117,8 @@ class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
         if self.opens and not any(uri.endswith("/never") for uri in locations):
             self.nemo(20 + len(self.launches), *locations)
 
-    def rows(self, *windows, **kwargs):
-        return file_manager.rows(record(*windows), **kwargs)
+    def rows(self, *windows):
+        return file_manager.rows(record(*windows))
 
     def study(self, *names, **extra):
         return saved("file:///tmp/" + names[0], placement=layout(), **extra)
@@ -128,13 +127,11 @@ class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(file_manager.rows(None), [])
         self.assertEqual(file_manager.rows(record()), [])
 
-    def test_rows_announce_label_identity_and_place_and_filter_by_workspace(self):
+    def test_rows_announce_label_identity_and_place(self):
         first, second = self.rows(self.study("notes"), saved("file:///tmp/other"))
         self.assertEqual((first.identifier, first.label), ("nemo:1", "Files notes"))
         self.assertEqual(set(first.app_ids), file_manager.ALIASES)
         self.assertEqual(second.placement["workspace_name"], "Work")
-        self.assertEqual([row.identifier for row in self.rows(self.study("notes"), saved(), workspace="Work")],
-                         ["nemo:2"])
         self.launch.assert_not_called()
 
     def test_a_missing_window_is_started_once_with_a_marker_tab_and_moved_once(self):
@@ -206,15 +203,6 @@ class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
             _, notes = self.restore(self.rows(value))
         self.assertEqual(notes, ["Files notes did not open: its drive is not mounted"])
         self.launch.assert_not_called()
-
-    def test_older_command_counts_windows_and_dry_run_has_no_effects(self):
-        args = argparse.Namespace(workspace=None, dry_run=True, no_place=False)
-        snapshot = {"file_manager": record(self.study("notes"))}
-        self.assertEqual(providers.BY_NAME["file-manager"].restore(snapshot, args, Mock(), {}), 1)
-        self.launch.assert_not_called()
-        args.dry_run = False
-        self.assertEqual(providers.BY_NAME["file-manager"].restore(snapshot, args, Mock(), {}), 1)
-        self.assertEqual(self.moves, [(21, STUDY)])
 
 
 if __name__ == "__main__":

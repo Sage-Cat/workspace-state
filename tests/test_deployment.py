@@ -1,4 +1,3 @@
-import argparse
 import errno
 import json
 import tomllib
@@ -655,32 +654,74 @@ uuid = "input-source-popup-guard@sagecat.local"
         self.assertEqual(path.read_text(), original.replace('input-source-popup-guard@sagecat.local" #', 'input-source-popup-guard-v2@sagecat.local" #'))
         self.assertEqual(path.with_name(path.name + '.before-input-guard-v2').read_text(), original)
 
-    def test_inventory_migration_adds_the_checkpoint_source_once_and_keeps_everything_else(self):
+    OLDER_SOURCES = """# my heading
+schema_version = 1
+
+[[sources]]
+id = "coordinator" # mine
+label = "My words"
+kind = "systemd"
+unit = "wsctl-gnome-session.service"
+ownership = "first-party"
+source_ref = "~/custom/path"
+# a note between the entries
+
+[[sources]]
+id = "startup"
+kind = "systemd"
+unit = "wsctl-login-finalize.service"
+expected = "on-demand"
+ownership = "first-party"
+source_ref = "x"
+
+[[sources]]
+id = "workspace-checkpoint"
+kind = "systemd"
+unit = "wsctl-checkpoint.service"
+ownership = "first-party"
+source_ref = "x"
+
+[[sources]]
+id = "other"
+kind = "systemd"
+unit = "other.service"
+ownership = "first-party"
+source_ref = "~/other" # kept
+"""
+
+    def test_inventory_migration_names_the_lifecycle_units_and_keeps_everything_else(self):
         path = self.root / 'inventory.toml'
-        original = ('# my heading\nschema_version = 1\n\n[[sources]]\nid = "startup" # mine\nkind = "systemd"\n'
-                    'unit = "wsctl-login-finalize.service"\nownership = "first-party"\nsource_ref = "~/custom/path"\n'
-                    'custom = "kept"')
-        path.write_text(original)
+        path.write_text(self.OLDER_SOURCES)
         path.chmod(0o600)
         self.assertTrue(release.migrate_inventory(path))
         migrated = path.read_text()
-        self.assertTrue(migrated.startswith(original + '\n'))
+        self.assertTrue(migrated.startswith('# my heading\nschema_version = 1\n\n[[sources]]\n'))
+        self.assertIn('# a note between the entries\n', migrated)
+        self.assertTrue(migrated.endswith(self.OLDER_SOURCES[self.OLDER_SOURCES.index('[[sources]]\nid = "other"'):]))
         sources = tomllib.loads(migrated)['sources']
-        self.assertEqual([entry['id'] for entry in sources], ['startup', 'workspace-checkpoint'])
-        self.assertEqual(sources[1]['unit'], 'wsctl-checkpoint.service')
+        self.assertEqual([(entry['id'], entry['unit']) for entry in sources], [
+            ('workspace-final-save', 'wsctl-lifecycle-shutdown.service'),
+            ('workspace-restore', 'wsctl-lifecycle-restore.service'),
+            ('workspace-save', 'wsctl-lifecycle-checkpoint.service'), ('other', 'other.service')])
+        self.assertEqual({entry.get('expected') for entry in sources[:3]}, {'on-demand'})
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(path.with_name(path.name + '.before-checkpoint-source').read_text(), original)
+        self.assertEqual(path.with_name(path.name + '.before-lifecycle-sources').read_text(), self.OLDER_SOURCES)
         self.assertFalse(release.migrate_inventory(path))
         self.assertEqual(path.read_text(), migrated)
 
-    def test_the_checkpoint_source_is_not_added_twice_under_another_id_or_to_a_custom_inventory(self):
-        known = ('[[sources]]\nid = "my-own-name"\nkind = "systemd"\nunit = "wsctl-checkpoint.service"\n'
-                 'ownership = "first-party"\nsource_ref = "x"\n[[sources]]\nid = "s"\nkind = "systemd"\n'
-                 'unit = "wsctl-login-finalize.service"\nownership = "first-party"\nsource_ref = "x"\n')
-        self.assertEqual(release._with_checkpoint_source(known), known)
-        custom = '[[sources]]\nid = "mine"\nkind = "systemd"\nunit = "other.service"\nownership = "first-party"\nsource_ref = "x"\n'
-        self.assertEqual(release._with_checkpoint_source(custom), custom)
-        self.assertEqual(release._with_checkpoint_source(''), '')
+    def test_an_older_entry_goes_when_its_successor_is_already_listed(self):
+        # The previous release lists its checkpoint again after a rollback.
+        migrated = release._with_lifecycle_sources(self.OLDER_SOURCES)
+        older = self.OLDER_SOURCES[self.OLDER_SOURCES.index('[[sources]]\nid = "workspace-checkpoint"'):
+                                   self.OLDER_SOURCES.index('[[sources]]\nid = "other"')]
+        again = release._with_lifecycle_sources(migrated + '\n' + older)
+        self.assertEqual(tomllib.loads(again), tomllib.loads(migrated))
+
+    def test_a_custom_entry_and_an_empty_inventory_stay_as_they_are(self):
+        custom = ('[[sources]]\nid = "mine"\nkind = "systemd"\nunit = "wsctl-checkpoint.service"\n'
+                  'ownership = "third-party"\nsource_ref = "x"\n')
+        self.assertEqual(release._with_lifecycle_sources(custom), custom)
+        self.assertEqual(release._with_lifecycle_sources(''), '')
 
     def test_the_release_path_applies_both_inventory_migrations(self):
         self.scheduling_fixture()
@@ -696,7 +737,7 @@ uuid = "input-source-popup-guard@sagecat.local"
         release.install(self.stage()['revision'], self.locations)
         sources = tomllib.loads(inventory.read_text())['sources']
         self.assertIn('input-source-popup-guard-v2@sagecat.local', {entry.get('uuid') for entry in sources})
-        self.assertIn('wsctl-checkpoint.service', {entry.get('unit') for entry in sources})
+        self.assertIn('wsctl-lifecycle-restore.service', {entry.get('unit') for entry in sources})
 
     def test_both_inventory_backups_hold_the_original_when_both_migrations_apply(self):
         path = self.root / 'inventory.toml'
@@ -705,13 +746,15 @@ uuid = "input-source-popup-guard@sagecat.local"
                     'unit = "wsctl-login-finalize.service"\nownership = "first-party"\nsource_ref = "x"\n')
         path.write_text(original)
         self.assertTrue(release.migrate_inventory(path))
-        for suffix in ('.before-input-guard-v2', '.before-checkpoint-source'):
+        for suffix in ('.before-input-guard-v2', '.before-lifecycle-sources'):
             self.assertEqual(path.with_name(path.name + suffix).read_text(), original)
-        self.assertIn('wsctl-checkpoint.service', path.read_text())
+        self.assertIn('wsctl-lifecycle-restore.service', path.read_text())
 
-    def test_the_shipped_inventory_already_has_the_checkpoint_source(self):
+    def test_the_shipped_inventory_already_names_the_lifecycle_units(self):
         shipped = (Path(__file__).resolve().parents[1] / 'config/owned-systems.toml').read_text()
-        self.assertEqual(release._with_checkpoint_source(shipped), shipped)
+        self.assertEqual(release._with_lifecycle_sources(shipped), shipped)
+        self.assertEqual(release._with_lifecycle_sources(self.OLDER_SOURCES).count('expected = "on-demand"'),
+                         len(tomllib.loads(shipped)['sources']) and 3)
 
     def test_inventory_migration_repairs_partial_migration_and_preserves_custom_paths(self):
         old_path = '~/.local/share/gnome-shell/extensions/input-source-popup-guard@sagecat.local'
@@ -798,6 +841,24 @@ uuid = "input-source-popup-guard@sagecat.local"
         self.assertFalse(custom.is_symlink())
         self.assertEqual(custom.read_text(), 'user original')
 
+    def test_an_older_copy_of_wsctl_does_not_come_back_with_a_removed_command(self):
+        name = 'wsctl-old-command'
+        command = self.locations.prefix / 'bin' / name
+        command.parent.mkdir(parents=True)
+        command.symlink_to('/an/older/checkout/bin/' + name)
+        (self.source / 'bin' / name).write_text('managed command')
+        first = self.stage()
+        initial = release.install(first['revision'], self.locations)
+        self.assertIn(str(command), initial['originals'])
+        (self.source / 'bin' / name).unlink()
+        second = self.stage()
+        newer = release.install(second['revision'], self.locations)
+        self.assertFalse(command.is_symlink() or command.exists())
+        self.assertNotIn(str(command), newer['bindings'])
+        rolled = release.rollback(self.locations)
+        self.assertEqual(command.read_text(), 'managed command')
+        self.assertEqual(rolled['originals'], initial['originals'])
+
     def test_real_container_replaces_only_alias_and_keeps_checkout_unchanged(self):
         original = self.tool.read_text()
         container = self.locations.data / 'stable-unpacked'
@@ -813,10 +874,13 @@ uuid = "input-source-popup-guard@sagecat.local"
         self.assertFalse(self.tool.is_symlink())
 
     def test_coordinator_receipt_requires_private_file_exact_boot_and_process_start(self):
-        with patch.object(release.Locations, 'environment', return_value=self.locations), patch.object(release, '_boot_id', return_value='this-boot'), patch.object(release, '_process_start', return_value='123'), patch.object(release, 'build_fingerprint', return_value={'revision': 'loaded-coordinator'}):
-            release.record_coordinator_build('generation-one')
-            path = self.locations.runtime / 'workspace-state/coordinator-build.json'
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        # Only the coordinator of an older release writes this receipt.
+        path = self.locations.runtime / 'workspace-state/coordinator-build.json'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({'schema_version': 1, 'boot_id': 'this-boot', 'pid': 4242, 'start_tick': '123',
+                                    'login_key': 'generation-one', 'build': {'revision': 'loaded-coordinator'}}))
+        path.chmod(0o600)
+        with patch.object(release, '_boot_id', return_value='this-boot'), patch.object(release, '_process_start', return_value='123'):
             self.assertEqual(release._coordinator_state(path)['build']['revision'], 'loaded-coordinator')
             with patch.object(release, '_process_start', return_value='456'):
                 self.assertIn('expired', release._coordinator_state(path)['unavailable'])

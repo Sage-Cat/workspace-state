@@ -200,11 +200,8 @@ export function hudControl(requestJson) {
         fixture.baseline = Main.modalCount;
         GLib.mkdir_with_parents(directory, 0o700);
         // The HUD resolves its own session id from the private bus's
-        // org.gnome.SessionManager owner. The session id and the login key
-        // differ here, as they can in a real login.
+        // org.gnome.SessionManager owner.
         fixture.sessionId = request.sessionId;
-        GLib.file_set_contents(GLib.build_filenamev([directory, 'login-generation']), fixture.sessionId);
-        GLib.file_set_contents(GLib.build_filenamev([directory, 'login-key']), LOGIN_KEY);
     } else if (request.action === 'publish') {
         const now = new Date().toISOString();
         // Startup is the only presented mode; any other mode is written

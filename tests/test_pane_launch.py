@@ -35,51 +35,31 @@ class PaneLaunchTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(restore._pane_tmux_command(pane(**extra)), ["exec /bin/zsh"])
 
-    def test_dashboards_and_conversations_never_get_a_tab_id(self):
-        uuid = "00000000-0000-4000-8000-000000000001"
-        with patch.object(agent_deck, "dashboard_command", return_value=["agent-deck"]):
+    def test_a_dashboard_never_gets_a_tab_id_and_leaves_a_shell(self):
+        with patch.object(agent_deck, "dashboard_command", return_value=["agent-deck", "-p", "a b"]):
             self.assertEqual(restore._pane_tmux_command(pane(agent_deck=dict(SCOPE), tab_id=TAB)),
-                             ["agent-deck; exec /bin/zsh"])
-        command = restore._pane_tmux_command(pane(codex={"session_id": uuid}, tab_id=TAB))
-        self.assertEqual(len(command), 1)
-        self.assertNotIn("WSCTL_TAB_ID", command[0])
-        self.assertIn(uuid, command[0])
+                             ["agent-deck -p 'a b'; exec /bin/zsh"])
 
-    def test_creation_commands_pass_the_argv_and_never_set_the_id_on_the_session(self):
-        tab = pane(1, tab_id=TAB)
-        with patch.object(restore, "run", return_value="%9\n") as run:
-            restore._split_saved_pane("%1", tab, dry_run=False, placeholder="x")
-            restore._create_window("work", {"index": 4, "name": "w", "panes": [pane(0, tab_id=TAB)]}, dry_run=True)
-        split = run.call_args.args[0]
-        self.assertEqual(split[-3:], ["env", f"WSCTL_TAB_ID={TAB}", "/bin/zsh"])
-        self.assertNotIn("-e", split)
-        with patch.object(restore, "run", side_effect=["@4\n", "%10\n", "", ""]) as run, patch.object(
-                restore, "_create_window_panes"), patch.object(restore, "_finish_created_window_name"):
-            restore._create_window("work", {"index": 4, "name": "w", "panes": [pane(0, tab_id=TAB)]}, dry_run=False)
-        created = run.call_args_list[0].args[0]
-        self.assertEqual(created[:5], ["tmux", "new-window", "-d", "-t", "=work:4"])
-        self.assertEqual(created[-3:], ["env", f"WSCTL_TAB_ID={TAB}", "/bin/zsh"])
-        self.assertNotIn("-e", created)
-
-    def test_new_session_for_the_first_window_passes_the_argv_without_dash_e(self):
-        saved = {"name": "work", "windows": [window(2, "w", pane(0, tab_id=TAB))]}
-        calls = []
-        with patch.object(restore, "_tmux_exists", return_value=False), patch.object(
-                restore, "_tagged_restore_session", return_value=None), patch.object(
-                restore.tmux_server, "new_session", side_effect=calls.append), patch.object(
-                restore, "run", side_effect=lambda argv: "2\n" if "#{window_index}" in argv else "@1\n"), patch.object(
-                restore, "_create_window_panes"), patch.object(
-                restore, "_finish_created_window_name"):
-            restore.recreate_tmux(saved)
-        arguments = calls[0]
-        self.assertEqual(arguments[-3:], ["env", f"WSCTL_TAB_ID={TAB}", "/bin/zsh"])
-        self.assertNotIn("-e", arguments)
+    def test_tmux_commands_pass_the_argv_and_never_set_the_id_on_the_session(self):
+        saved = {"name": "work", "windows": [window(2, "w", pane(0, tab_id=TAB), pane(1, tab_id=TAB)),
+                                              window(4, "x", pane(0, tab_id=TAB))]}
+        answers = {"#{window_id} #{window_index}": "@1 0\n"}
+        with patch.object(restore.tmux_server, "new_session") as session, patch.object(
+                restore, "run", side_effect=lambda argv: answers.get(argv[-1], "@4\n")) as run, patch.object(
+                restore, "restore_pane_names"), patch.object(restore, "_finish_created_window_name"):
+            restore.create_session(saved)
+        commands = [call.args[0] for call in run.call_args_list]
+        creating = [session.call_args.args[0]] + [argv for argv in commands if argv[1] in {"new-window", "split-window"}]
+        self.assertEqual(len(creating), 3)
+        for argv in creating:
+            self.assertEqual(argv[-3:], ["env", f"WSCTL_TAB_ID={TAB}", "/bin/zsh"])
+            self.assertNotIn("-e", argv)
+        self.assertIn(["tmux", "move-window", "-s", "@1", "-t", "=work:2"], commands)
 
     def test_a_missing_agent_deck_executable_leaves_a_shell_not_a_failed_session(self):
         recipe = pane(agent_deck=dict(SCOPE))
         with patch.object(agent_deck, "dashboard_command", side_effect=agent_deck.AgentDeckError("missing")):
             self.assertEqual(restore._pane_tmux_command(recipe), ["exec /bin/zsh"])
-            self.assertEqual(restore._pane_command(recipe), ["/bin/zsh"])
 
     def test_a_dashboard_pane_starts_in_home_and_others_keep_their_directory(self):
         self.assertEqual(restore._pane_cwd(pane(agent_deck=dict(SCOPE))), "/home/example")

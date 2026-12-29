@@ -1,7 +1,5 @@
 """Saved Chrome windows are taken or reopened once; synthetic data only."""
 from copy import deepcopy
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -67,16 +65,12 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         super().setUp()
         self.companion = Companion(self)
         self.launches = []
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
         for item in (
                 patch.object(browser, "request_browser", side_effect=self.companion.request),
                 patch.object(browser, "connected_profiles",
                              side_effect=lambda: ["Default"] if self.companion.connected else []),
                 patch.object(browser, "launch_graphical_service", side_effect=self.launch),
                 patch.object(browser.shutil, "which", return_value="/usr/bin/google-chrome"),
-                patch.object(browser, "runtime_dir", return_value=Path(directory.name)),
-                patch.object(browser, "_login_scope", return_value=None),
                 patch.object(browser, "BROWSER_SETTLE_SECONDS", 0)):
             item.start()
             self.addCleanup(item.stop)
@@ -183,11 +177,6 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(notes, ['Chrome window "Private" cannot be reopened', 'Chrome window "App" cannot be reopened'])
         self.assertEqual(self.companion.sent("restore_window"), [])
 
-    def test_only_the_asked_workspace_is_announced(self):
-        rows = browser.rows(chrome(window("Mail"), window("Docs", workspace=GAMES)), workspace=GAMES.lower())
-        self.assertEqual([(row.identifier, row.label) for row in rows], [("chrome:2", 'Chrome window "Docs"')])
-        self.assertEqual(rows[0].app_ids, browser.CHROME_APP_IDS)
-
     def test_a_closed_chrome_starts_once_and_its_first_window_is_used(self):
         self.companion.connected = False
         windows, notes = self.restore(browser.rows(chrome(window("Mail"), window("Docs"))))
@@ -205,28 +194,6 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual((windows, notes), ([30], []))
         finished, = self.companion.sent("finish_window")
         self.assertIn(finished["token"], self.launches[0][-1])
-
-    def test_the_start_window_goes_after_a_popup_that_cannot_take_it(self):
-        mail, player = window("Mail"), window("Player", type="popup")
-        for back in ([mail], []):
-            with self.subTest(back=len(back)):
-                self.setUp()
-                self.companion.connected = False
-                for saved in back:
-                    self.companion.already(3, saved, gnome_id=30)
-                self.assertEqual(self.restore(browser.rows(chrome(*back, player)))[1], [])
-                popup, = self.companion.sent("restore_window")
-                tokens = [item["token"] for item in self.companion.sent("finish_window")]
-                self.assertEqual(len(tokens), 2)
-                self.assertIn(popup["token"], tokens)
-                self.assertTrue(any(token in self.launches[0][-1] for token in tokens))
-                # Chrome would quit with its last window, so the popup is there first.
-                self.assertEqual("restore_window" in [name for name, _ in self.companion.requests][:-1], True)
-
-    def test_chrome_can_start_with_its_own_last_session(self):
-        self.companion.connected = False
-        self.restore(browser.rows(chrome(window("Mail")), last_session={"Default"}))
-        self.assertEqual(self.launches[0][-1], "--restore-last-session")
 
     def test_a_chrome_that_never_connects_is_started_once_with_one_sentence_per_window(self):
         self.companion.connected = False

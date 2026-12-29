@@ -161,18 +161,15 @@ class NemoBridgeTests(unittest.TestCase):
         self.assertIn(f"[wsctl-nemo:{lease}:", window.title)
         self.assertTrue(obj.release(lease)); self.assertEqual(window.title, "Files")
 
-
     def test_release_does_not_overwrite_navigation_title(self):
         obj = bridge.NemoBridge(); window = Window(); add_window(obj, window, [])
         lease = "b" * 32; obj.identify(lease); window.set_title("Changed by navigation")
         self.assertTrue(obj.release(lease)); self.assertEqual(window.title, "Changed by navigation")
 
-
     def test_conflicting_lease_is_refused(self):
         obj = bridge.NemoBridge(); window = Window(); add_window(obj, window, [])
         self.assertTrue(obj.identify("c" * 32)["ok"])
         self.assertEqual(obj.identify("d" * 32), {"ok": False, "error": "lease-conflict"})
-
 
     def test_close_requires_exact_complete_location_list(self):
         obj = bridge.NemoBridge(); window = Window()

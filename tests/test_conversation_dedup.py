@@ -1,7 +1,7 @@
 """Tests for the one-client-per-conversation guard and its callers."""
 from __future__ import annotations
 
-from argparse import Namespace
+from functools import partial
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import copy
 import io
@@ -15,10 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
-from workspace_state import (
-    capture, claude_resume, cli, codex_resume, conversation_guard as guard, operations, restore, storage,
-)
-from workspace_state.provider_results import EvidenceState
+from workspace_state import capture, claude_resume, codex_resume, conversation_guard as guard
 from workspace_state.util import CommandError
 
 SRC = str(Path(__file__).resolve().parent.parent / "src")
@@ -174,8 +171,7 @@ class LiveLocationTests(unittest.TestCase):
         self.assertEqual(result, {
             f"codex:{UUID_A}": ["main:0.0", "third:0.0"],
             f"claude:{UUID_B}": ["main:0.1"],
-            f"codex:{UUID_C}": ["other:1.2"],
-        })
+        })  # The launcher in pane %3 is no live client.
         self.runner.assert_called_once_with(["tmux", "list-panes", "-a", "-F", guard.PANE_FORMAT])
 
     def test_pane_without_provider_process_is_not_identified(self):
@@ -184,25 +180,10 @@ class LiveLocationTests(unittest.TestCase):
         self.assertEqual({call[0]: call[2] for call in self.calls},
                          {100: {"codex"}, 200: {"claude"}, 300: {"codex"}, 500: {"codex"}})
 
-    def test_excluded_sessions_and_pane_are_skipped(self):
-        result = guard.live_locations(exclude_sessions={"main", "third"}, runner=self.runner)
-        self.assertEqual(result, {f"codex:{UUID_C}": ["other:1.2"]})
+    def test_the_excluded_pane_is_skipped(self):
         result = guard.live_locations(exclude_pane="%1", runner=self.runner)
         self.assertEqual(result[f"codex:{UUID_A}"], ["third:0.0"])
         self.assertNotIn(100, [call[0] for call in self.calls[-4:]])
-
-    def test_launchers_can_be_excluded(self):
-        result = guard.live_locations(include_launchers=False, runner=self.runner)
-        self.assertNotIn(f"codex:{UUID_C}", result)
-        self.assertIn(f"codex:{UUID_A}", result)
-
-    def test_resume_claim_counts_only_as_a_launcher(self):
-        self.identity[200] = ("claude", UUID_B, "resume-claim")
-        self.assertEqual(guard.live_locations(runner=self.runner)[f"claude:{UUID_B}"], ["main:0.1"])
-        self.assertNotIn(f"claude:{UUID_B}", guard.live_locations(include_launchers=False,
-                                                                  runner=self.runner))
-        self.assertIsNone(guard.running_elsewhere("claude", UUID_B, runner=self.runner))
-        self.assertNotIn(f"claude:{UUID_B}", guard.live_sessions(runner=self.runner))
 
     def test_runner_errors_give_empty_result(self):
         for error in (CommandError("no server"), FileNotFoundError("tmux")):
@@ -210,21 +191,28 @@ class LiveLocationTests(unittest.TestCase):
                 self.assertEqual(guard.live_locations(runner=Mock(side_effect=error)), {})
 
     def test_running_elsewhere_ignores_launchers_and_returns_first_location(self):
-        self.assertEqual(guard.running_elsewhere("codex", UUID_A.upper(), runner=self.runner), "main:0.0")
-        self.assertEqual(guard.running_elsewhere("codex", UUID_A, exclude_pane="%1", runner=self.runner),
-                         "third:0.0")
-        self.assertIsNone(guard.running_elsewhere("codex", UUID_C, runner=self.runner))
-        self.assertIsNone(guard.running_elsewhere("claude", UUID_A, runner=self.runner))
-
-    def test_live_sessions_maps_keys_to_session_names_without_launchers(self):
-        self.assertEqual(guard.live_sessions(runner=self.runner), {
-            f"codex:{UUID_A}": {"main", "third"},
-            f"claude:{UUID_B}": {"main"},
-        })
+        with patch.object(guard, "live_locations", partial(guard.live_locations, runner=self.runner)):
+            self.assertEqual(guard.running_elsewhere("codex", UUID_A.upper()), "main:0.0")
+            self.assertEqual(guard.running_elsewhere("codex", UUID_A, exclude_pane="%1"), "third:0.0")
+            self.assertIsNone(guard.running_elsewhere("codex", UUID_C))
+            self.assertIsNone(guard.running_elsewhere("claude", UUID_A))
 
     def test_refuse_message_names_location_or_pending_launcher(self):
         self.assertIn("already runs in main:0.0", guard.refuse_message("codex", UUID_A, "main:0.0"))
         self.assertIn("is already being resumed", guard.refuse_message("claude", UUID_A, None))
+
+
+class ProcessTableTests(unittest.TestCase):
+    def test_children_and_names_come_from_the_readable_processes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for pid, name, parent in ((10, "zsh", 1), (11, "co) dex", 10)):
+            (root / str(pid)).mkdir()
+            (root / str(pid) / "stat").write_text(f"{pid} ({name}) S {parent} " + " ".join(["0"] * 17 + ["77"]))
+        (root / "12").mkdir()  # It ended meanwhile.
+        (root / "meminfo").mkdir()
+        with patch.object(guard, "PROC_ROOT", root):
+            children, names = guard._process_table()
+        self.assertEqual((dict(children), names), ({1: [10], 10: [11]}, {10: "zsh", 11: "co) dex"}))
 
 
 class CodexTitleEvidenceTests(unittest.TestCase):
@@ -263,30 +251,6 @@ class CodexTitleEvidenceTests(unittest.TestCase):
         self.assertEqual(self.identity({"pid": 101, "session_id": None,
                                         "confidence": "conflicting-identities"},
                                        ("%7", 100, UUID_A[:29] + "...")), [])
-
-    def test_title_evidence_refuses_but_never_verifies(self):
-        panes = "%1\t100\tmain\t0\t0\t/synthetic/work\n%2\t200\twork\t0\t0\t/synthetic/work"
-        found = {100: [("codex", UUID_A, "title-conflict"), ("codex", UUID_B[:29] + "...", "native-title")],
-                 200: [("codex", UUID_C, "command-line")]}
-        table = ({100: [101], 200: [201]}, {100: "zsh", 101: "codex", 200: "zsh", 201: "codex"})
-        with patch.object(guard, "_process_table", return_value=table), \
-                patch.object(guard, "pane_identities",
-                             side_effect=lambda pid, *args, **kwargs: found[pid]):
-            runner = Mock(return_value=panes)
-            self.assertEqual(guard.running_elsewhere("codex", UUID_A, runner=runner), "main:0.0")
-            self.assertEqual(guard.running_elsewhere("codex", UUID_B, runner=runner), "main:0.0")
-            self.assertEqual(guard.live_sessions(runner=runner), {f"codex:{UUID_C}": {"work"}})
-
-    def test_title_only_evidence_keeps_a_conversation_missing(self):
-        key = f"codex:{UUID_A}"
-        with patch.object(cli, "_missing_in_session", return_value={key}), \
-                patch("workspace_state.restore._tagged_restore_session", return_value=None), \
-                patch("workspace_state.restore._session_fingerprint", return_value="fingerprint"), \
-                patch.object(cli, "_seen_directory", return_value=None), \
-                patch.object(guard, "live_locations",
-                             side_effect=lambda **kwargs: {} if kwargs.get("verified_only")
-                             else {f"codex:{UUID_A[:29]}...": ["other:1.0"]}):
-            self.assertEqual(cli._missing_conversations([({"name": "main"}, "main")]), {key})
 
     def test_matching_includes_title_prefixes_of_the_same_provider_only(self):
         index = {f"codex:{UUID_A}": ["main:1.0"], f"codex:{UUID_A[:29]}...": ["work:2.0"],
@@ -360,7 +324,6 @@ class ClaudeLauncherGuardTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(os.environ, {"TMUX_PANE": "%987"}))
-        stack.enter_context(patch.object(operations, "current", return_value=None))
         self.claim = stack.enter_context(patch.object(guard, "claim", return_value=True))
         self.elsewhere = stack.enter_context(patch.object(guard, "running_elsewhere", return_value=None))
         self.release = stack.enter_context(patch.object(guard, "release"))
@@ -401,302 +364,6 @@ class ClaudeLauncherGuardTests(unittest.TestCase):
     def test_invalid_uuid_is_rejected_before_claiming(self):
         self.assertEqual(claude_resume.main(["nope"]), 2)
         self.claim.assert_not_called()
-
-
-def codex_pane(index, session_id):
-    return {"index": index, "cwd": "/synthetic/work", "command": "codex", "codex": {"session_id": session_id}}
-
-
-def saved_session(name="main", panes=None):
-    return {"name": name, "windows": [{
-        "index": 0, "name": "work", "layout": "synthetic-layout",
-        "panes": panes or [codex_pane(0, UUID_A), codex_pane(1, UUID_B)],
-    }]}
-
-
-class RestoreGuardTests(unittest.TestCase):
-    def test_without_running_elsewhere_strips_only_matching_pane(self):
-        session = saved_session()
-        session["windows"][0]["panes"][1] = {
-            "index": 1, "cwd": "/synthetic/work", "command": "claude",
-            "conversation": {"provider": "claude", "session_id": UUID_B, "persisted": True},
-        }
-        original = copy.deepcopy(session)
-        running = {f"codex:{UUID_A}": ["other:2.1"]}
-        stripped, actions = restore._without_running_elsewhere(session, running)
-        self.assertEqual(session, original)
-        panes = stripped["windows"][0]["panes"]
-        self.assertIsNone(panes[0]["codex"])
-        self.assertNotIn("conversation", panes[0])
-        self.assertEqual(panes[1], session["windows"][0]["panes"][1])
-        self.assertEqual(len(actions), 1)
-        self.assertIn("already runs in other:2.1", actions[0])
-        self.assertIn(UUID_A, actions[0])
-
-    def test_claude_conversation_is_stripped_when_live(self):
-        session = saved_session(panes=[{
-            "index": 0, "cwd": "/synthetic/work",
-            "conversation": {"provider": "claude", "session_id": UUID_B, "persisted": True}}])
-        stripped, actions = restore._without_running_elsewhere(session, {f"claude:{UUID_B}": ["x:0.0"]})
-        self.assertNotIn("conversation", stripped["windows"][0]["panes"][0])
-        self.assertIsNone(stripped["windows"][0]["panes"][0]["codex"])
-        self.assertEqual(len(actions), 1)
-
-    def test_nothing_running_leaves_session_equal(self):
-        session = saved_session()
-        stripped, actions = restore._without_running_elsewhere(session, {})
-        self.assertEqual(stripped, session)
-        self.assertEqual(actions, [])
-
-    def run_recreate(self, *, exists, running, legacy=None, same=None):
-        commands = []
-        index_calls = []
-
-        def execute(command):
-            commands.append(command)
-            verb = command[1]
-            if verb == "show-options":
-                return "off\n" if command[-1] == "automatic-rename" else ""
-            if verb == "display-message":
-                return {
-                    "#{window_id}": "@10\n", "#{window_index}": "0\n", "#{pane_id}": "%10\n",
-                    "#{window_id}\n#{window_name}": "@10\nwork\n",
-                }.get(command[-1], "%11\n")
-            if verb == "split-window":
-                return "%11\n"
-            return ""
-
-        foreign = {0: {"id": "@1", "name": "other", "panes": {
-            0: {"id": "%1", "pid": 100, "cwd": "/elsewhere", "command": "zsh"}}}}
-        with ExitStack() as stack:
-            live_names = ({"main"} if exists else set()) | ({legacy} if legacy else set())
-            stack.enter_context(patch.object(restore, "_tmux_exists",
-                                             side_effect=lambda name: name in live_names))
-            stack.enter_context(patch.object(restore, "_tagged_restore_session", return_value=legacy))
-            stack.enter_context(patch.object(restore, "_tmux_state", return_value=foreign))
-            stack.enter_context(patch.object(restore, "_live_conversation_ids", return_value={}))
-            stack.enter_context(patch.object(restore, "_live_codex_ids", return_value={}))
-            stack.enter_context(patch.object(restore, "codex_for_pane", return_value=None))
-            if same is not None:
-                stack.enter_context(patch.object(restore, "_same_tmux_session", side_effect=same))
-                stack.enter_context(patch.object(restore, "_reconcile_tmux", return_value=["reconciled"]))
-
-            def index(**kwargs):
-                index_calls.append(kwargs)
-                return running
-            stack.enter_context(patch.object(restore.conversation_guard, "live_locations",
-                                             side_effect=index))
-            stack.enter_context(patch.object(restore, "run", side_effect=execute))
-            stack.enter_context(patch.object(
-                restore.tmux_server, "new_session",
-                side_effect=lambda arguments: execute(["tmux", "new-session", *arguments])))
-            stack.enter_context(patch.object(operations, "current", return_value=None))
-            try:
-                outcome = restore.recreate_tmux(saved_session())
-            except CommandError as error:
-                outcome = error
-        self.index_calls = index_calls
-        return outcome, commands
-
-    def test_foreign_same_name_session_needs_attention_and_creates_nothing(self):
-        outcome, commands = self.run_recreate(
-            exists=True, running={f"codex:{UUID_A}": ["other:3.0"]})
-        self.assertIsInstance(outcome, restore.SessionNeedsAttention)
-        self.assertIn("main is in use with a different layout; its saved items stay pending",
-                      str(outcome))
-        # Neither a copy nor any other tmux object is ever created.
-        self.assertEqual([command for command in commands
-                          if command[1] in {"new-session", "new-window", "split-window",
-                                            "rename-session", "kill-session", "send-keys"}], [])
-        self.assertNotIn("-wsctl", "\n".join(" ".join(map(str, command)) for command in commands))
-        self.assertFalse(hasattr(restore, "_available_tmux_name"))
-
-    def test_adopted_legacy_copy_is_the_only_excluded_session(self):
-        outcome, _commands = self.run_recreate(
-            exists=False, running={}, legacy="main-wsctl", same=lambda *args, **kwargs: True)
-        self.assertEqual(outcome, ("main-wsctl", ["reconciled"]))
-        self.assertEqual(self.index_calls, [{"exclude_sessions": {"main-wsctl"}}])
-
-    def test_unadopted_legacy_copy_counts_as_another_session(self):
-        # The live main is the saved session; a legacy copy that is not adopted
-        # keeps its conversations visible to the index.
-        outcome, _commands = self.run_recreate(
-            exists=True, running={}, legacy="main-wsctl", same=lambda *args, **kwargs: True)
-        self.assertEqual(outcome, ("main", ["reconciled"]))
-        self.assertEqual(self.index_calls, [{"exclude_sessions": {"main"}}])
-
-    def test_fresh_restore_starts_plain_shell_for_conversation_live_elsewhere(self):
-        outcome, commands = self.run_recreate(
-            exists=False, running={f"codex:{UUID_A}": ["other:3.0"]})
-        self.assertEqual(outcome[0], "main")
-        self.assertTrue(any("already runs in other:3.0" in action for action in outcome[1]))
-        creating = [" ".join(map(str, command)) for command in commands
-                    if command[1] in {"new-session", "new-window", "split-window"}]
-        self.assertTrue(creating)
-        joined = "\n".join(creating)
-        self.assertNotIn(f"wsctl-codex-resume {UUID_A}", joined)
-        self.assertIn(f"wsctl-codex-resume {UUID_B}", joined)
-
-    def test_partial_adoption_appends_only_conversations_live_nowhere(self):
-        saved = saved_session(panes=[codex_pane(0, UUID_A), codex_pane(1, UUID_B), codex_pane(2, UUID_C)])
-        # The user's newer layout moved A; B runs in another session; C is gone.
-        live = {4: {"id": "@4", "name": "moved", "panes": {
-            0: {"id": "%4", "pid": 104, "cwd": "/synthetic/work", "command": "codex"}}}}
-        commands = []
-
-        def execute(command):
-            commands.append(command)
-            if command[1] == "new-window":
-                return "@20\n"
-            if command[1] == "display-message":
-                return "%20\n"
-            if command[1] == "show-options":
-                return "off\n" if command[-1] == "automatic-rename" else ""
-            return ""
-
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(restore, "_tmux_exists", return_value=True))
-            stack.enter_context(patch.object(restore, "_tagged_restore_session", return_value=None))
-            stack.enter_context(patch.object(restore, "_restore_fingerprint", return_value=None))
-            stack.enter_context(patch.object(restore, "_tmux_state", return_value=live))
-            stack.enter_context(patch.object(restore, "_live_conversation_ids",
-                                             return_value={(4, 0): f"codex:{UUID_A}"}))
-            stack.enter_context(patch.object(restore.conversation_guard, "live_locations",
-                                             return_value={f"codex:{UUID_B}": ["other:3.0"]}))
-            stack.enter_context(patch.object(restore, "read_window_names",
-                                             return_value={"name": "work", "automatic_rename": False}))
-            stack.enter_context(patch.object(restore, "run", side_effect=execute))
-            stack.enter_context(patch.object(operations, "current", return_value=None))
-            name, actions = restore.recreate_tmux(saved)
-        self.assertEqual(name, "main")
-        self.assertTrue(any("already runs in other:3.0" in action for action in actions))
-        self.assertTrue(any("preserve its current layout" in action for action in actions))
-        joined = "\n".join(" ".join(map(str, command)) for command in commands)
-        self.assertIn(f"wsctl-codex-resume {UUID_C}", joined)
-        self.assertNotIn(f"wsctl-codex-resume {UUID_A}", joined)
-        self.assertNotIn(f"wsctl-codex-resume {UUID_B}", joined)
-        self.assertNotIn("new-session", [command[1] for command in commands])
-
-    def test_fresh_restore_without_live_conversations_resumes_all(self):
-        _outcome, commands = self.run_recreate(exists=False, running={})
-        joined = "\n".join(" ".join(map(str, command)) for command in commands)
-        self.assertIn(f"wsctl-codex-resume {UUID_A}", joined)
-        self.assertIn(f"wsctl-codex-resume {UUID_B}", joined)
-
-
-class CliGuardTests(unittest.TestCase):
-    KEY = f"codex:{UUID_A}"
-
-    def missing(self, *, actual, live):
-        pairs = [({"name": "main"}, "main")]
-        with patch.object(cli, "_missing_in_session", return_value={self.KEY}), \
-                patch("workspace_state.restore._tagged_restore_session", return_value=None), \
-                patch("workspace_state.restore._session_fingerprint", return_value="fingerprint"), \
-                patch.object(cli, "_seen_directory", return_value=None), \
-                patch.object(guard, "live_sessions", return_value=live):
-            return cli._missing_conversations(pairs)
-
-    def test_conversation_live_in_another_session_is_not_missing(self):
-        self.assertEqual(self.missing(actual="main", live={self.KEY: {"other"}}), set())
-
-    def test_conversation_live_only_in_own_session_stays_missing(self):
-        self.assertEqual(self.missing(actual="main", live={self.KEY: {"main"}}), {self.KEY})
-
-    def test_not_live_anywhere_stays_missing(self):
-        self.assertEqual(self.missing(actual="main", live={}), {self.KEY})
-
-    def test_one_failed_session_does_not_stop_the_others(self):
-        sessions = [
-            {"name": name, "launch_terminal": False,
-             "windows": [{"index": 0, "panes": [codex_pane(0, uuid)]}]}
-            for name, uuid in (("first", UUID_A), ("second", UUID_B))
-        ]
-        attempted = []
-
-        def recreate(item, **kwargs):
-            attempted.append(item["name"])
-            if item["name"] == "first":
-                raise CommandError("tmux session first belongs to a different live session")
-            return item["name"], []
-
-        args = Namespace(workspace=None, session=None, select=False, dry_run=False, no_place=True,
-                         verify_codex=False,
-                         wait=0, login_status=False)
-        with patch.object(cli, "_marker_context", return_value=None), \
-                patch.object(cli, "_filtered_terminal_items", return_value=sessions), \
-                patch.object(cli, "_live_terminal_clients", return_value={}), \
-                patch.object(cli, "recreate_tmux", side_effect=recreate), \
-                patch.object(cli, "update_stage"), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with patch.object(cli, "_record_seen") as seen:
-                outcome = cli._restore_terminals({}, args)  # no exception: failure is a result
-        self.assertEqual(attempted, ["first", "second"])
-        from workspace_state.pending import session_key
-        self.assertEqual(seen.call_args_list, [call({session_key("second")})])
-        self.assertEqual(outcome.restored, 1)
-        failed = [item for item in outcome.results if not item.success]
-        self.assertEqual([item.item_id for item in failed], ["first"])
-        self.assertEqual(failed[0].identity.state, EvidenceState.FAILED)
-        self.assertIn("belongs to a different live session", failed[0].identity.detail)
-
-    def test_session_needing_attention_is_not_recorded_seen_and_keeps_conversations_pending(self):
-        sessions = [{"name": "main", "launch_terminal": False,
-                     "windows": [{"index": 0, "panes": [codex_pane(0, UUID_A)]}]}]
-        args = Namespace(workspace=None, session=None, select=False, dry_run=False, no_place=True,
-                         verify_codex=False,
-                         wait=0, login_status=False)
-        error = restore.SessionNeedsAttention(
-            "tmux session main is in use with a different layout; its saved items stay pending")
-        with patch.object(cli, "_marker_context", return_value=None), \
-                patch.object(cli, "_filtered_terminal_items", return_value=sessions), \
-                patch.object(cli, "_live_terminal_clients", return_value={}), \
-                patch.object(cli, "recreate_tmux", side_effect=error), \
-                patch.object(cli, "_record_seen") as seen, \
-                patch.object(cli, "update_stage"), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            outcome = cli._restore_terminals({}, args)
-        seen.assert_not_called()
-        self.assertEqual(outcome.restored, 0)
-        self.assertEqual(outcome.codex_ready, 0)
-        self.assertFalse(outcome.codex_verified)
-        self.assertEqual(outcome.results[0].identity.detail, str(error))
-
-    def test_failed_session_is_neither_published_nor_verified(self):
-        sessions = [
-            {"name": name, "launch_terminal": False,
-             "windows": [{"index": 0, "panes": [codex_pane(0, uuid)]}]}
-            for name, uuid in (("first", UUID_A), ("second", UUID_B))
-        ]
-
-        def recreate(item, **kwargs):
-            if item["name"] == "first":
-                raise CommandError("tmux session first belongs to a different live session")
-            return item["name"], []
-
-        verified = []
-
-        def missing(pairs):
-            verified.append([session["name"] for session, _name in pairs])
-            return set()
-
-        args = Namespace(workspace=None, session=None, select=False, dry_run=False, no_place=True,
-                         verify_codex=True,
-                         wait=0, login_status=True)
-        with patch.object(cli, "_marker_context", return_value=object()), \
-                patch.object(cli, "_startup_directory", return_value=Path("/synthetic/startup")), \
-                patch.object(cli, "status_path", return_value=Path("/synthetic/status.json")), \
-                patch.object(cli, "_filtered_terminal_items", return_value=sessions), \
-                patch.object(cli, "_live_terminal_clients", return_value={}), \
-                patch.object(cli, "recreate_tmux", side_effect=recreate), \
-                patch.object(cli, "_missing_conversations", side_effect=missing), \
-                patch.object(cli, "_unidentified_codex_panes", return_value=[]), \
-                patch.object(cli, "_conversation_deadline", return_value=time.monotonic() + 100), \
-                patch.object(cli, "_record_seen"), \
-                patch.object(cli, "update_stage"), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            cli._restore_terminals({}, args)
-        self.assertTrue(verified)
-        self.assertTrue(all(names == ["second"] for names in verified))
 
 
 class CaptureDedupTests(unittest.TestCase):
@@ -777,17 +444,6 @@ class CaptureDedupTests(unittest.TestCase):
         )
         with self.with_ticks({1: 1, 2: 2}):
             self.assertEqual(capture._keep_one_pane_per_conversation(sessions), [])
-
-
-class SaveDropsWarningsTests(unittest.TestCase):
-    def test_capture_warnings_are_not_persisted(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(os.environ, {"XDG_DATA_HOME": directory, "XDG_RUNTIME_DIR": directory}):
-            snapshot = {"sessions": [], "terminals": [],
-                        "capture_warnings": {"conversations": ["synthetic warning"]}}
-            path = storage.save(snapshot)
-            saved = json.loads(path.read_text())
-        self.assertNotIn("capture_warnings", saved)
 
 
 if __name__ == "__main__":

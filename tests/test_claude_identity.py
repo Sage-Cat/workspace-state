@@ -212,7 +212,6 @@ class ClaudeIdentityTests(unittest.TestCase):
             self.assertFalse(claude_identity.resumed_session(
                 789, FIRST, "%3", proc_root=self.proc))
 
-
     BOOT = "boot-aaaa"
 
     def _resume_client(self, argv=None, *, claim=True, boot=None, mode=0o600, **overrides):

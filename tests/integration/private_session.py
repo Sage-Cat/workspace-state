@@ -9,7 +9,6 @@ import signal
 import subprocess
 import sys
 import time
-import uuid
 
 WORKSPACES = ['Integration One', 'Integration Two', 'Integration Three']
 SESSION_STATE = ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'Job', 'graphical-session.target']
@@ -133,14 +132,7 @@ class Session:
         hook.mkdir()
         (hook / 'sitecustomize.py').write_text('from private_session import bridge_systemd\nbridge_systemd()\n')
         self.environment = dict(os.environ, PYTHONPATH=f'{hook}:{Path(__file__).parent}')
-        self.new_login()
-
-    def new_login(self) -> None:
-        runtime = self.root / 'runtime/workspace-state'
-        runtime.mkdir(exist_ok=True, mode=0o700)
-        # A distinct key: merging the two identifiers would change a directory or a scope.
-        for name in ('login-generation', 'login-key'):
-            (runtime / name).write_text(uuid.uuid4().hex[:16] + '\n')
+        (root / 'runtime/workspace-state').mkdir(exist_ok=True, mode=0o700)
 
     def start(self, *arguments) -> subprocess.Popen:
         with (self.output / 'wsctl.log').open('a') as log:
@@ -239,7 +231,7 @@ class Session:
             client.communicate('')
 
     def power_cycle(self, login: subprocess.Popen | None = None) -> dict:
-        """The final save, the end of every app, and the runtime of a new login. `login` is one still under way."""
+        """The final save, the end of every app, and a new GNOME Shell. `login` is one still under way."""
         with self.session_ending():
             saved = self.lifecycle('checkpoint', '--final')
             if login:  # It begins no step any more, and systemd ends it with the session.
@@ -247,7 +239,6 @@ class Session:
                 self.finish(login, code=-signal.SIGTERM)
             self.kill_apps()
         self.control('new-shell')
-        self.new_login()
         return saved
 
     def watched(self, process, code=0) -> tuple[dict, dict]:

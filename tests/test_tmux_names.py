@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from workspace_state import capture, restore, storage, tmux_names
+from workspace_state import capture, storage, tmux_names
 from workspace_state.util import CommandError
 
 
@@ -141,23 +141,6 @@ class TmuxNamesTests(unittest.TestCase):
         ]), patch.object(tmux_names, "run"):
             tmux_names.restore_pane_names("%9", "@4", {"label": "saved", "title": "old app title"})
 
-    def test_finish_window_dry_run_does_not_change_names_or_selection(self):
-        with patch.object(restore, "restore_pane_names") as names, patch.object(restore, "run") as run:
-            restore._finish_window("@1", {"panes": [{"index": 0, "label": "saved", "active": True}]}, {0: "%1"}, dry_run=True)
-        names.assert_not_called()
-        run.assert_not_called()
-
-    def test_ambiguous_extra_panes_are_rejected_before_any_mutation(self):
-        saved = {"windows": [{"index": 0, "name": "DEBUG_WINDOW", "panes": [
-            {"index": 0, "label": "saved one"}, {"index": 1, "label": "saved two"},
-        ]}]}
-        state = {0: {"id": "@1", "name": "DEBUG_WINDOW", "panes": {0: {}, 1: {}, 2: {}}}}
-        with patch.object(restore, "run") as run, patch.object(restore, "restore_pane_names") as names:
-            with self.assertRaisesRegex(CommandError, "additional live panes"):
-                restore._reconcile_tmux("session", saved, state, dry_run=False)
-        run.assert_not_called()
-        names.assert_not_called()
-
     def test_snapshot_validation_checks_optional_pane_names(self):
         pane = {"index": 0, "cwd": "/tmp", "command": "sh"}
         snapshot = {"sessions": [{"name": "s", "windows": [{"index": 0, "name": "w", "layout": "l", "panes": [pane]}]}]}
@@ -170,27 +153,18 @@ class TmuxNamesTests(unittest.TestCase):
 
     def test_capture_records_name_error_without_dropping_pane(self):
         pane_row = ["s", "0", "@2", "layout", "1", "0", "%1", "11", "/tmp", "bash", "1", "@2"]
-        with patch.object(capture, "capture_shell", return_value={"available": True, "windows": [], "workspaces": []}), patch.object(
-            capture, "workspace_names", return_value=[],
-        ), patch.object(capture, "_rows", side_effect=[[], [pane_row]]), patch.object(
+        with patch.object(capture, "_rows", side_effect=[[], [pane_row]]), patch.object(
             capture, "_alacritty_ancestor", return_value=None,
         ), patch.object(capture, "codex_for_pane", return_value=None), patch.object(
             capture, "read_window_names", return_value={"name": "win", "automatic_rename": False},
         ), patch.object(capture, "tmux_runtime_identity", return_value=None), patch.object(
             capture, "read_pane_names", side_effect=CommandError("tmux unavailable"),
         ):
-            result = capture.capture()
+            result = capture.capture({"available": True, "windows": [], "workspaces": []}, [])
         pane = result["sessions"][0]["windows"][0]["panes"][0]
         self.assertNotIn("title", pane)
         self.assertNotIn("label", pane)
         self.assertIn("pane names for %1: tmux unavailable", result["capture_errors"]["tmux"])
-
-    def test_restore_uses_mapped_new_pane_id_instead_of_snapshot_id(self):
-        pane = {"index": 0, "id": "%old", "title": "title"}
-        window = {"index": 0, "panes": [pane]}
-        with patch.object(restore, "restore_pane_names") as restore_names:
-            restore._restore_window_pane_names("@7", window, {0: "%new"})
-        restore_names.assert_called_once_with("%new", "@7", pane)
 
 
 if __name__ == "__main__":

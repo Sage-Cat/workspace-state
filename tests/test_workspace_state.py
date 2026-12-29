@@ -9,38 +9,14 @@ import struct
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
-from argparse import Namespace
-from contextlib import redirect_stderr, redirect_stdout
-import io
 from pathlib import Path
 from unittest.mock import patch
 
-import clocks
-from workspace_state import cli as workspace_state_cli, operations
-from workspace_state.cli import main as cli_main
 from workspace_state.browser import profile_socket_path
-from workspace_state.cli import (
-    _browser_problems,
-    _unconfigure_tmux_file,
-    _publish_workspace_restored,
-    _restore_items,
-    _restore_terminals,
-    _select,
-    _startup_directory,
-    _wait_for_shell,
-    cmd_save,
-    cmd_startup,
-    parser,
-)
-from workspace_state.snapshot_view import _session_workspace, _workspace_groups
-from workspace_state.capture import ROLLOUT_RE, _open_rollout_sessions, _parse_proc_stat, _session_from_open_files
-from workspace_state.desktop import (
-    capture_shell,
-    desktop_readiness,
-    desktop_topology_signature,
-)
+from workspace_state.cli import parser
+from workspace_state.capture import ROLLOUT_RE, _open_rollout_sessions, _parse_proc_stat
+from workspace_state.desktop import capture_shell, desktop_topology_signature
 from workspace_state.native_host import (
     _acquire_profile_lock,
     _prepare_listener,
@@ -51,15 +27,8 @@ from workspace_state.native_host import (
     encode_native_message,
     serve,
 )
-from workspace_state.restore import (
-    _pane_shell_command,
-    _same_tmux_session,
-    _tmux_exists,
-    terminal_command,
-)
-from workspace_state.storage import load, path_for, save
+from workspace_state.restore import _tmux_exists, terminal_command
 from workspace_state.util import launch_graphical_service
-
 
 
 class GraphicalServiceTests(unittest.TestCase):
@@ -97,286 +66,6 @@ class GracefulGraphicalServiceTests(unittest.TestCase):
         self.assertIn("--property=TimeoutStopSec=10s", plain)
 
 
-class StorageTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.env = patch.dict(os.environ, {"XDG_DATA_HOME": self.temp.name})
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.temp.cleanup()
-
-    def test_round_trip_uses_one_canonical_state(self):
-        snapshot = {"name": "ignored", "created_at": "2026-08-04T20:00:00+03:00", "sessions": []}
-        save(snapshot)
-        self.assertEqual(load()["name"], "current")
-        self.assertEqual(path_for().name, "current.json")
-
-    def test_snapshot_permissions_are_private(self):
-        path = save({"name": "private", "sessions": []})
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-
-    def test_replacement_keeps_a_private_last_good_copy(self):
-        save({"created_at": "first", "sessions": []})
-        save({"created_at": "second", "sessions": []})
-        backup = Path(self.temp.name) / "workspace-state/recovery/current.last-good.json"
-        self.assertEqual(json.loads(backup.read_text())["created_at"], "first")
-        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-
-    def test_load_rejects_tmux_window_that_cannot_be_restored(self):
-        malformed = {
-            "sessions": [{"name": "work", "windows": [{
-                "index": 1, "name": "broken", "layout": "layout", "panes": [],
-            }]}],
-            "terminals": [{"session": "work"}],
-        }
-        with self.assertRaisesRegex(ValueError, "invalid window"):
-            save(malformed)
-
-    def test_load_rejects_malformed_browser_structure(self):
-        malformed = {
-            "sessions": [],
-            "terminals": [],
-            "browsers": {"google_chrome": {"profiles": [{
-                "profile": "Default", "windows": [{"tabs": "not-a-list"}],
-            }]}},
-        }
-        with self.assertRaisesRegex(ValueError, "invalid window"):
-            save(malformed)
-
-    def test_partial_snapshot_allows_unresolved_codex_identity(self):
-        partial = {
-            "sessions": [{"name": "work", "windows": [{
-                "index": 1,
-                "name": "codex",
-                "layout": "layout",
-                "panes": [{
-                    "index": 1,
-                    "cwd": "/tmp",
-                    "command": "codex",
-                    "codex": {"session_id": None, "confidence": "unknown"},
-                }],
-            }]}],
-            "terminals": [{"session": "work"}],
-        }
-        save(partial)
-        self.assertIsNone(load()["sessions"][0]["windows"][0]["panes"][0]["codex"]["session_id"])
-
-class GroupingTests(unittest.TestCase):
-    def test_workspace_name_from_placement(self):
-        session = {"placement": {"workspace": 2}}
-        self.assertEqual(_session_workspace(session, ["Life", "Work", "Study"]), "Study")
-
-    def test_unassigned_without_companion(self):
-        self.assertEqual(_session_workspace({"placement": None}, ["Life"]), "Unassigned")
-
-    def test_groups_terminal_counts_by_workspace(self):
-        snapshot = {
-            "version": 2,
-            "desktop": {"workspace_names": ["Life", "Work"]},
-            "terminals": [
-                {"session": "a", "placement": {"workspace": 0}},
-                {"session": "b", "placement": {"workspace": 0}},
-                {"session": "c", "placement": {"workspace": 1}},
-            ],
-            "sessions": [
-                {"name": "a", "windows": [{"panes": [{"codex": {"session_id": "one"}}]}]},
-                {"name": "b", "windows": [{"panes": [{"codex": {"session_id": "two"}}]}]},
-                {"name": "c", "windows": [{"panes": [{"codex": {"session_id": "three"}}]}]},
-            ],
-        }
-        groups = _workspace_groups(snapshot)
-        self.assertEqual(len(groups["Life"]["terminals"]), 2)
-        self.assertEqual(len(groups["Life"]["session_names"]), 2)
-        self.assertEqual(len(groups["Life"]["codex_ids"]), 2)
-        self.assertEqual(len(groups["Work"]["terminals"]), 1)
-
-    def test_restore_keeps_two_terminals_for_same_tmux_session(self):
-        snapshot = {
-            "version": 2,
-            "terminals": [
-                {"session": "a", "placement": {"workspace": 0}},
-                {"session": "a", "placement": {"workspace": 1}},
-            ],
-            "sessions": [{"name": "a", "windows": []}],
-        }
-        items = _restore_items(snapshot)
-        self.assertEqual([item["placement"]["workspace"] for item in items], [0, 1])
-
-    def test_restore_adds_saved_workspace_name_to_legacy_placement(self):
-        snapshot = {
-            "version": 2,
-            "desktop": {"workspace_names": ["Life", "Work"]},
-            "terminals": [{"session": "a", "placement": {"workspace": 1}}],
-            "sessions": [{"name": "a", "windows": []}],
-        }
-        self.assertEqual(_restore_items(snapshot)[0]["placement"]["workspace_name"], "Work")
-
-    def test_detached_tmux_session_is_not_marked_for_terminal_launch(self):
-        snapshot = {
-            "terminals": [{"session": "attached", "placement": None}],
-            "sessions": [
-                {"name": "attached", "windows": []},
-                {"name": "detached", "windows": []},
-            ],
-        }
-        items = {item["name"]: item for item in _restore_items(snapshot)}
-        self.assertTrue(items["attached"]["launch_terminal"])
-        self.assertFalse(items["detached"]["launch_terminal"])
-
-    def test_select_refuses_noninteractive_fallback(self):
-        with (
-            patch("workspace_state.cli.shutil.which", return_value="/usr/bin/fzf"),
-            patch("workspace_state.cli.sys.stdin.isatty", return_value=False),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "interactive terminal"):
-                _select([{"name": "a", "placement": None}], ["Life"])
-
-    def test_partial_save_keeps_the_last_good_terminal_recipe(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.dict(os.environ, {"XDG_DATA_HOME": directory}):
-                old = {"name": "current", "created_at": "old", "desktop": {"shell_companion": True},
-                       "terminals": [], "sessions": [{"name": "work", "windows": []}]}
-                save(old)
-                partial = {
-                    "name": "current",
-                    "created_at": "new",
-                    "desktop": {"shell_companion": False},
-                    "terminals": [],
-                    "sessions": [],
-                }
-                errors = io.StringIO()
-                with patch("workspace_state.cli._capture_all", return_value=partial), \
-                     redirect_stdout(io.StringIO()), redirect_stderr(errors):
-                    self.assertEqual(cmd_save(Namespace(allow_partial=False)), 3)
-                saved = load()
-                self.assertEqual(saved["sessions"], old["sessions"])
-                self.assertEqual(saved["desktop"], old["desktop"])
-                self.assertEqual(saved["category_provenance"]["terminals"]["state"], "retained")
-                self.assertIn("retained the last-good terminals checkpoint", errors.getvalue())
-
-    def test_cli_has_no_snapshot_name_parameters(self):
-        self.assertEqual(parser().parse_args(["save"]).command, "save")
-        self.assertIsNone(parser().parse_args(["restore"]).category)
-        self.assertEqual(parser().parse_args(["restore", "terminals"]).category, "terminals")
-        self.assertEqual(parser().parse_args(["restore", "browsers"]).category, "browsers")
-        with patch("sys.stderr"):
-            with self.assertRaises(SystemExit):
-                parser().parse_args(["save", "evening"])
-
-    def test_groups_chrome_windows_and_tabs_by_workspace(self):
-        snapshot = {
-            "desktop": {"workspace_names": ["Life", "Work"]},
-            "sessions": [],
-            "terminals": [],
-            "chrome": {"profiles": [{
-                "profile": "Default",
-                "windows": [{"id": "window-1", "workspace": "Work", "tabs": [{}, {}]}],
-            }]},
-        }
-        groups = _workspace_groups(snapshot)
-        self.assertEqual(len(groups["Work"]["chrome_windows"]), 1)
-        self.assertEqual(groups["Work"]["chrome_tabs"], 2)
-
-    def test_partial_browser_profile_capture_is_rejected(self):
-        previous = {
-            "sessions": [],
-            "browsers": {"google_chrome": {"profiles": [
-                {"profile": "Default", "windows": []},
-                {"profile": "Work", "windows": []},
-            ]}},
-        }
-        captured = {
-            "sessions": [],
-            "browsers": {"google_chrome": {
-                "available": True,
-                "profiles": [{"profile": "Default", "windows": []}],
-            }},
-        }
-        self.assertIn("Work", "; ".join(_browser_problems(captured, previous)))
-
-    def test_startup_has_no_resurrect_wait_and_leaves_tmux_to_wsctl(self):
-        args = Namespace(
-            category="terminals", workspace=None, session=None, select=False,
-            dry_run=False, no_place=False, force=False, wait=0,
-            verify_codex=True,
-        )
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_RUNTIME_DIR": directory}, clear=False,
-        ), patch("workspace_state.cli._boot_id", return_value="test-boot"), patch(
-            "workspace_state.cli._wait_for_shell",
-        ), patch(
-            "workspace_state.cli._startup_workspace_names", return_value=set(),
-        ), patch("workspace_state.cli.load", return_value={"sessions": []}), patch(
-            "workspace_state.cli._restore", return_value={"terminals": 1, "browsers": 0},
-        ) as restore, patch("workspace_state.cli.update_stage") as update:
-            self.assertEqual(cmd_startup(args), 0)
-        self.assertFalse(hasattr(workspace_state_cli, "_wait_for_tmux_restore"))
-        for retired in ("repair_processes", "adopt_restored"):
-            self.assertFalse(hasattr(restore.call_args.args[1], retired))
-        tmux_stages = [call.args[:2] for call in update.call_args_list if call.args[0] == "tmux"]
-        self.assertEqual(tmux_stages, [("tmux", "skipped")])
-        self.assertNotIn("resurrect", repr(update.call_args_list).lower())
-
-    def test_category_failure_stays_visible_without_blocking_cloud_handoff(self):
-        args = Namespace(
-            category="vscode", workspace=None, session=None, select=False,
-            dry_run=False, no_place=False, force=False, wait=0,
-            verify_codex=True,
-        )
-        snapshot = {"created_at": "saved", "sessions": []}
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_RUNTIME_DIR": directory}, clear=False,
-        ), patch("workspace_state.cli._boot_id", return_value="test-boot"), patch("workspace_state.cli._wait_for_shell"), patch(
-            "workspace_state.cli._startup_workspace_names", return_value=set(),
-        ), patch("workspace_state.cli.load", return_value=snapshot), patch(
-            "workspace_state.cli._restore", side_effect=RuntimeError("display missing"),
-        ), patch(
-            "workspace_state.cli._publish_workspace_restored",
-        ) as publish, patch("workspace_state.cli.update_stage") as update:
-            self.assertEqual(cmd_startup(args), 0)  # the failed category is a result
-        # A single category never starts the target that loads the cloud drives.
-        publish.assert_not_called()
-        self.assertIn(
-            ("vscode", "failed", "display missing"),
-            [call.args[:3] for call in update.call_args_list],
-        )
-
-    def test_startup_journal_is_scoped_to_the_current_login(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_RUNTIME_DIR": directory}, clear=False,
-        ), patch("workspace_state.cli._boot_id", return_value="test-boot"):
-            runtime = Path(directory) / "workspace-state"
-            runtime.mkdir()
-            (runtime / "login-generation").write_text("0123456789abcdef\n")
-
-            self.assertEqual(
-                _startup_directory(),
-                runtime / "startup-test-boot-0123456789abcdef",
-            )
-
-    def test_workspace_target_is_started_without_any_marker(self):
-        completed = subprocess.CompletedProcess([], 0, "", "")
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"XDG_RUNTIME_DIR": directory}, clear=False,
-        ), patch("workspace_state.cli._boot_id", return_value="test-boot"), patch(
-            "workspace_state.cli.subprocess.run", return_value=completed,
-        ) as run:
-            _publish_workspace_restored()
-
-        run.assert_called_once_with(
-            [
-                "/usr/bin/systemctl", "--user", "start", "--no-block",
-                "wsctl-workspace-restored.target",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-
-
 class MonitorIdentityTests(unittest.TestCase):
     def test_capture_shell_uses_gnome_winctl_json_contract(self):
         payload = {
@@ -390,55 +79,6 @@ class MonitorIdentityTests(unittest.TestCase):
         self.assertTrue(result["available"])
         self.assertEqual(result["monitors"][0]["identity"]["serial"], "ABC")
         command.assert_called_once_with(["gnome-winctl", "state", "--json"])
-
-    def test_desktop_readiness_waits_for_physical_display_recovery(self):
-        shell = {
-            "available": True,
-            "capabilities": ["list_monitors", "list_workspaces"],
-            "monitors": [{"index": 0}],
-            "workspaces": [{"index": 0, "name": "Life"}],
-            "monitor_policy": {
-                "display_identity_ready": True,
-                "display_identity_cache_valid": True,
-                "display_identity_refreshing": False,
-                "display_identity_retry_pending": False,
-                "recovery_active": True,
-                "screen_unavailable": False,
-            },
-        }
-        ready, reason = desktop_readiness(shell, {"list_monitors", "list_workspaces"})
-        self.assertFalse(ready)
-        self.assertIn("recovery", reason)
-        shell["monitor_policy"]["recovery_active"] = False
-        self.assertTrue(desktop_readiness(shell, {"list_monitors", "list_workspaces"})[0])
-
-    def test_startup_wait_resets_when_display_topology_changes(self):
-        def state(connector, recovery=False):
-            return {
-                "available": True,
-                "capabilities": ["list_monitors", "list_workspaces"],
-                "monitors": [{"index": 0, "connector": connector}],
-                "workspaces": [{"index": 0, "name": "Life"}],
-                "monitor_policy": {
-                    "display_identity_ready": True,
-                    "display_identity_cache_valid": True,
-                    "display_identity_refreshing": False,
-                    "display_identity_retry_pending": False,
-                    "recovery_active": recovery,
-                    "screen_unavailable": False,
-                },
-            }
-
-        samples = [state("DP-1", True), state("DP-1"), state("HDMI-1"), state("HDMI-1")]
-        with patch("workspace_state.cli.capture_shell", side_effect=samples), patch(
-            "workspace_state.cli.time", clocks.clock(monotonic=[0.0, 0.0, 1.0, 2.0, 4.0])
-        ):
-            _wait_for_shell(
-                10,
-                {"list_monitors", "list_workspaces"},
-                {"Life"},
-                stable_for=1,
-            )
 
     def test_topology_signature_includes_workspace_names(self):
         first = {
@@ -622,89 +262,6 @@ class ProcessTests(unittest.TestCase):
         name = "rollout-2026-08-04T20-00-00-11111111-1111-4111-8111-111111111111.jsonl"
         self.assertEqual(ROLLOUT_RE.fullmatch(name).group(1), "11111111-1111-4111-8111-111111111111")
 
-    def test_open_subagent_rollout_resolves_to_root_session(self):
-        root_id = "11111111-1111-4111-8111-111111111111"
-        child_id = "22222222-2222-4222-8222-222222222222"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sessions = root / "sessions/2026/08/04"
-            sessions.mkdir(parents=True)
-            child = sessions / f"rollout-2026-08-04T20-01-00-{child_id}.jsonl"
-            child.write_text(json.dumps({
-                "type": "session_meta",
-                "payload": {
-                    "id": child_id,
-                    "session_id": root_id,
-                    "source": {"subagent": {"thread_spawn": {
-                        "parent_thread_id": root_id,
-                        "depth": 1,
-                    }}},
-                },
-            }) + "\n")
-            descriptors = root / "proc/123/fd"
-            descriptors.mkdir(parents=True)
-            (descriptors / "3").symlink_to(child)
-
-            self.assertEqual(
-                _session_from_open_files(123, proc_root=root / "proc"),
-                root_id,
-            )
-
-    def test_parent_and_subagent_descriptors_resolve_to_same_root(self):
-        root_id = "11111111-1111-4111-8111-111111111111"
-        child_id = "22222222-2222-4222-8222-222222222222"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sessions = root / "sessions/2026/08/04"
-            sessions.mkdir(parents=True)
-            parent = sessions / f"rollout-2026-08-04T20-00-00-{root_id}.jsonl"
-            child = sessions / f"rollout-2026-08-04T20-01-00-{child_id}.jsonl"
-            parent.write_text(json.dumps({
-                "type": "session_meta",
-                "payload": {"id": root_id, "session_id": root_id, "source": "cli"},
-            }) + "\n")
-            child.write_text(json.dumps({
-                "type": "session_meta",
-                "payload": {
-                    "id": child_id,
-                    "session_id": root_id,
-                    "source": {"subagent": {"thread_spawn": {
-                        "parent_thread_id": root_id,
-                        "depth": 1,
-                    }}},
-                },
-            }) + "\n")
-            descriptors = root / "proc/123/fd"
-            descriptors.mkdir(parents=True)
-            (descriptors / "3").symlink_to(child)
-            (descriptors / "4").symlink_to(parent)
-
-            self.assertEqual(
-                _session_from_open_files(123, proc_root=root / "proc"),
-                root_id,
-            )
-
-    def test_conflicting_open_rollouts_are_not_guessed(self):
-        first_id = "11111111-1111-4111-8111-111111111111"
-        second_id = "22222222-2222-4222-8222-222222222222"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sessions = root / "sessions/2026/08/04"
-            sessions.mkdir(parents=True)
-            first = sessions / f"rollout-2026-08-04T20-00-00-{first_id}.jsonl"
-            second = sessions / f"rollout-2026-08-04T20-01-00-{second_id}.jsonl"
-            for path, session_id in ((first, first_id), (second, second_id)):
-                path.write_text(json.dumps({
-                    "type": "session_meta",
-                    "payload": {"id": session_id, "session_id": session_id, "source": "cli"},
-                }) + "\n")
-            descriptors = root / "proc/123/fd"
-            descriptors.mkdir(parents=True)
-            (descriptors / "3").symlink_to(first)
-            (descriptors / "4").symlink_to(second)
-
-            self.assertIsNone(_session_from_open_files(123, proc_root=root / "proc"))
-
     def _side_chat_process(self, root: Path, *, with_parent: bool) -> Path:
         root_id = "11111111-1111-4111-8111-111111111111"
         side_id = "33333333-3333-4333-8333-333333333333"
@@ -741,91 +298,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(_open_rollout_sessions(123, proc_root=proc), set())
 
 
-class RetiredStartupShimTests(unittest.TestCase):
-    """The launcher and worker no longer start anything.
-
-    An older session agent still running during an upgrade reads exit 1 as
-    "restore directly" and exit 0 as "worker scheduled"; only 1 is safe.
-    """
-
-    def test_shims_do_nothing_and_exit_one(self):
-        bin_dir = Path(__file__).parents[1] / "bin"
-        with tempfile.TemporaryDirectory() as directory:
-            environment = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": directory,
-                           "HOME": directory}
-            for name, arguments in (("wsctl-startup-launch", ()),
-                                    ("wsctl-startup-worker", ("/tmp/startup.log",))):
-                with self.subTest(name=name, arguments=arguments):
-                    result = subprocess.run([bin_dir / name, *arguments], env=environment,
-                                            capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, 1)
-                    self.assertEqual((result.stdout, result.stderr), ("", ""))
-            self.assertEqual(list(Path(directory).iterdir()), [])
-
-    def test_worker_shim_still_reports_the_failure_of_an_older_release_unit(self):
-        source = Path(__file__).parents[1] / "bin/wsctl-startup-worker"
-        with tempfile.TemporaryDirectory() as directory:
-            bin_dir = Path(directory)
-            shim = bin_dir / "wsctl-startup-worker"
-            shim.write_text(source.read_text())
-            shim.chmod(0o755)
-            python = bin_dir / "wsctl-python"
-            python.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" > "$0.args"\n')
-            python.chmod(0o755)
-            result = subprocess.run([shim, "--service-result"], env={"PATH": "/usr/bin:/bin"},
-                                    capture_output=True, timeout=10)
-            self.assertEqual(result.returncode, 0)
-            self.assertEqual((bin_dir / "wsctl-python.args").read_text().strip(),
-                             "workspace_state.startup worker-exit")
-
-    def test_shims_stay_installed_and_removable(self):
-        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
-        for name in ("wsctl-startup-launch", "wsctl-startup-worker"):
-            self.assertIn(f'bin/{name}" "$(PREFIX)/bin/{name}"', makefile)
-            self.assertIn(f'"$(PREFIX)/bin/{name}"', makefile)
-
-
 class RestoreTests(unittest.TestCase):
-
-    def test_slow_codex_verification_does_not_block_remaining_startup(self):
-        snapshot = {"sessions": [{
-            "name": "work",
-            "windows": [{
-                "index": 1,
-                "name": "codex",
-                "panes": [{
-                    "index": 1,
-                    "codex": {"session_id": "saved-id"},
-                }],
-            }],
-        }], "terminals": []}
-        args = Namespace(
-            workspace=None, session=None, select=False, dry_run=False,
-            no_place=False,
-            verify_codex=True, wait=120, login_status=True,
-        )
-        with patch(
-            "workspace_state.cli._live_terminal_clients", return_value={},
-        ), patch(
-            "workspace_state.cli.recreate_tmux", return_value=("work", []),
-        ), patch(
-            "workspace_state.cli.missing_codex_ids", return_value={"saved-id"},
-        ), patch(
-            "workspace_state.cli.time", clocks.clock(monotonic=[100.0, 115.0], sleep=False),
-        ), patch(
-            "workspace_state.cli._conversation_deadline", return_value=115.0,
-        ), patch("workspace_state.cli.update_stage") as update:
-            outcome = _restore_terminals(snapshot, args)
-
-        self.assertEqual(outcome.restored, 1)
-        self.assertEqual(outcome.codex_ready, 0)
-        self.assertEqual(outcome.codex_total, 1)
-        self.assertFalse(outcome.codex_verified)
-        self.assertIn(
-            "degraded",
-            [invocation.args[1] for invocation in update.call_args_list],
-        )
-
     def test_exact_numeric_tmux_session_target_has_colon(self):
         completed = type("Completed", (), {"returncode": 0})()
         with patch("workspace_state.restore.subprocess.run", return_value=completed) as mocked:
@@ -835,177 +308,32 @@ class RestoreTests(unittest.TestCase):
     def test_terminal_attach_uses_exact_numeric_session_target(self):
         self.assertIn("=1:", terminal_command("1"))
 
-    def test_codex_failure_falls_back_to_shell(self):
-        pane = {"codex": {"session_id": "11111111-1111-4111-8111-111111111111"}}
-        with patch.dict(os.environ, {"SHELL": "/usr/bin/zsh"}), patch(
-            "workspace_state.operations.current", return_value=None,
-        ):
-            command = _pane_shell_command(pane)
-        self.assertEqual(
-            command,
-            "wsctl-codex-resume 11111111-1111-4111-8111-111111111111; exec /usr/bin/zsh",
-        )
 
-    def test_saved_codex_session_requires_live_identity_match(self):
-        session = {
-            "windows": [{
-                "index": 1,
-                "name": "codex",
-                "panes": [{"index": 1, "codex": {"session_id": "saved-id"}}],
-            }],
-        }
-        state = {1: {"name": "codex", "panes": {1: {}}}}
-        with patch("workspace_state.restore._live_codex_ids", return_value={}):
-            self.assertFalse(_same_tmux_session(session, state))
-        with patch("workspace_state.restore._live_codex_ids", return_value={(1, 1): "saved-id"}):
-            self.assertTrue(_same_tmux_session(session, state))
+class RemovedCommandTests(unittest.TestCase):
+    """The commands before the workspace lifecycle are gone, with their units and wrappers."""
 
-    def test_live_codex_identity_survives_tmux_automatic_rename(self):
-        session = {"windows": [{
-            "index": 1,
-            "name": "codex",
-            "panes": [{"index": 1, "codex": {"session_id": "saved-id"}}],
-        }]}
-        state = {1: {"name": "sh", "panes": {1: {}}}}
-        with patch(
-            "workspace_state.restore._live_codex_ids",
-            return_value={(1, 1): "saved-id"},
-        ):
-            self.assertTrue(_same_tmux_session(session, state))
+    PROJECT = Path(__file__).resolve().parents[1]
+    COMMANDS = {"save", "restore", "show", "forget", "workspace", "startup", "tmux"}
 
-    def test_private_restore_fingerprint_adopts_partial_codex_session(self):
-        session = {"windows": [{
-            "index": 1,
-            "name": "codex",
-            "panes": [{"index": 1, "codex": {"session_id": "saved-id"}}],
-        }]}
-        state = {1: {"name": "codex", "panes": {1: {}}}}
-        with patch("workspace_state.restore._live_codex_ids", return_value={}):
-            self.assertTrue(_same_tmux_session(session, state, trusted_recipe=True))
+    def test_wsctl_knows_only_the_lifecycle_alerts_and_deployment(self):
+        self.assertEqual(parser().parse_args(["lifecycle", "list"]).command, "lifecycle")
+        for command in self.COMMANDS:
+            with self.subTest(command=command), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser().parse_args([command])
 
-    def test_swapped_codex_conversations_are_not_the_same_session(self):
-        session = {"windows": [{
-            "index": 1,
-            "name": "codex",
-            "panes": [
-                {"index": 1, "codex": {"session_id": "one"}},
-                {"index": 2, "codex": {"session_id": "two"}},
-            ],
-        }]}
-        state = {1: {"name": "codex", "panes": {1: {}, 2: {}}}}
-        with patch("workspace_state.restore._live_codex_ids", return_value={
-            (1, 1): "two", (1, 2): "one",
-        }):
-            self.assertFalse(_same_tmux_session(session, state))
+    def test_nothing_that_is_installed_calls_or_waits_for_them(self):
+        files = [path for name in ("bin", "systemd", "config", "completions", "applications")
+                 for path in (self.PROJECT / name).iterdir() if path.is_file()]
+        self.assertGreater(len(files), 20)
+        for path in files:
+            text = path.read_text()
+            for unit in ("wsctl-gnome-session", "wsctl-login-finalize", "wsctl-shutdown-finalize", "wsctl-tmux-shutdown",
+                         "wsctl-checkpoint.", "wsctl-workspace-restored", "wsctl-startup", "wsctl-continuum"):
+                self.assertNotIn(unit, path.name + text, path.name)
+            self.assertNotRegex(text, rf"\bwsctl ({'|'.join(sorted(self.COMMANDS))})\b", path.name)
 
 
-class TmuxCompatibilityHookTests(unittest.TestCase):
-    """wsctl alone owns tmux; hooks of older configurations are harmless shims."""
-
-    def test_tmux_mapping_is_removed_without_touching_other_configuration(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "tmux.conf"
-            config.write_text(
-                "set -g mouse on\n"
-                "# Keep restored Codex panes alive as shells when a resume exits.\n"
-                "set -g @resurrect-processes '\"wsctl-codex->wsctl-codex-resume *\"'\n"
-                "set -g status on\n"
-            )
-
-            self.assertTrue(_unconfigure_tmux_file(config))
-            self.assertFalse(_unconfigure_tmux_file(config))
-
-            self.assertEqual(
-                config.read_text(),
-                "set -g mouse on\nset -g status on\n",
-            )
-
-    def test_configure_never_writes_the_tmux_configuration(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "tmux.conf"
-            with patch("workspace_state.cli.subprocess.run") as run:
-                self.assertEqual(cli_main(["tmux", "configure", "--config", str(config)]), 0)
-            self.assertFalse(config.exists())
-            run.assert_not_called()
-
-    def test_restore_hooks_do_nothing_and_succeed(self):
-        for hook in (["begin", "123"], ["restore"], ["restore", "--wait", "5"], ["end"],
-                     ["save-allowed"], ["contract", "/nonexistent/state"]):
-            with self.subTest(hook=hook), patch(
-                "workspace_state.cli._auto_checkpoint",
-            ) as checkpoint, patch("workspace_state.cli.cmd_startup") as startup, patch(
-                "workspace_state.cli.subprocess.run",
-            ) as run:
-                self.assertEqual(cli_main(["tmux", *hook]), 0)
-                checkpoint.assert_not_called()
-                startup.assert_not_called()
-                run.assert_not_called()
-
-    def test_save_hook_runs_only_the_terminal_checkpoint(self):
-        for arguments in ([], ["/nonexistent/tmux_resurrect_1.txt"]):
-            with self.subTest(arguments=arguments), patch(
-                "workspace_state.cli._auto_checkpoint", return_value=(0, True),
-            ) as checkpoint, patch("workspace_state.cli.subprocess.run") as run:
-                self.assertEqual(cli_main(["tmux", "save", *arguments]), 0)
-                checkpoint.assert_called_once_with(("terminals",))
-                run.assert_not_called()
-
-    def test_save_hook_never_reports_a_checkpoint_failure(self):
-        with patch(
-            "workspace_state.cli._auto_checkpoint", side_effect=RuntimeError("capture crashed"),
-        ):
-            self.assertEqual(cli_main(["tmux", "save"]), 0)
-
-    def test_hooks_exit_zero_with_a_damaged_operation_context(self):
-        with patch.dict(os.environ, {operations.CONTEXT_ENV: "{not json"}, clear=False):
-            for hook in (["restore"], ["begin", "1"], ["end"], ["save-allowed"]):
-                with self.subTest(hook=hook):
-                    self.assertEqual(cli_main(["tmux", *hook]), 0)
-
-    def test_hooks_ignore_an_inherited_operation_context(self):
-        context = operations.OperationContext(
-            boot_id="b", login_generation="g", operation_id="o", mode="startup",
-            attempt=1, deadline=time.monotonic() + 60,
-        )
-        with patch("workspace_state.operations.current", return_value=context), patch(
-            "workspace_state.operations.context_from_status", side_effect=RuntimeError("expired"),
-        ) as verify:
-            self.assertEqual(cli_main(["tmux", "restore"]), 0)
-        verify.assert_not_called()
-
-    def _wrapper_run(self, name, *arguments):
-        import shutil
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            wrapper = root / name
-            shutil.copy2(Path(__file__).parents[1] / "bin" / name, wrapper)
-            log = root / "calls.log"
-            command = root / "wsctl"
-            command.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_LOG"\nexit "${TEST_STATUS:-0}"\n')
-            command.chmod(0o755)
-            plugin = root / "plugins/tmux-resurrect/scripts"
-            plugin.mkdir(parents=True)
-            for script in ("save.sh", "restore.sh"):
-                (plugin / script).write_text('#!/bin/sh\necho resurrect >> "$TEST_LOG"\n')
-                (plugin / script).chmod(0o755)
-            for status in ("0", "2"):
-                log.unlink(missing_ok=True)
-                result = subprocess.run(
-                    [wrapper, *arguments], capture_output=True, text=True, check=False,
-                    env={**os.environ, "TEST_LOG": str(log), "TEST_STATUS": status,
-                         "TMUX_PLUGIN_MANAGER_PATH": str(root / "plugins")},
-                )
-                self.assertEqual(result.returncode, 0)
-                yield log.read_text() if log.exists() else ""
-
-    def test_save_wrapper_runs_only_the_terminal_checkpoint(self):
-        for calls in self._wrapper_run("wsctl-continuum-save", "ignored"):
-            self.assertEqual(calls, "tmux save\n")
-
-    def test_restore_wrapper_does_nothing(self):
-        for calls in self._wrapper_run("wsctl-continuum-restore"):
-            self.assertEqual(calls, "")
-
+class ResumeWrapperTests(unittest.TestCase):
     def test_codex_restore_wrapper_returns_to_existing_shell_without_nesting(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1044,12 +372,6 @@ class TmuxCompatibilityHookTests(unittest.TestCase):
                 "resume",
                 "--no-alt-screen", "11111111-1111-4111-8111-111111111111",
             ])
-
-
-def tearDownModule():
-    # Startup code binds the operation context itself; it must not outlive this module.
-    from workspace_state import operations
-    operations.bind(None)
 
 
 if __name__ == "__main__":

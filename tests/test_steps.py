@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import threading
 import unittest
 from unittest.mock import patch
 
 from workspace_state import desktop, steps
-from workspace_state.provider_results import ProviderRestoreError
 from workspace_state.util import CommandError
 
 PLACE = {"workspace_name": "Study", "workspace": 1, "monitor_identity": {"connector": "DP-1", "product": "Left"},
@@ -115,43 +113,12 @@ class MoveTests(unittest.TestCase):
 
 
 class RowTests(unittest.TestCase):
-    def rows(self, *numbers):
-        def opens(number):
-            def step(desk):
-                if number is None:
-                    raise steps.NotDone("Viber did not open")
-                return number
-            return step
-        return [steps.Row(f"row-{index}", "Notes", ("notes",), PLACE, opens(number)) for index, number in enumerate(numbers)]
-
-    def test_one_problem_does_not_stop_the_other_windows(self):
-        with patch.object(desktop, "place", return_value={"status": "applied"}) as place, \
-                patch.object(desktop, "announced", return_value=nullcontext()) as announced, \
-                self.assertRaisesRegex(ProviderRestoreError, "^Viber did not open$") as raised:
-            steps.restore_rows("notes", self.rows(3, None, 5))
-        # Without this the window mover shows a new window on the workspace in front of the user.
-        self.assertEqual([[{"key": f"row-{index}", "app_ids": ["notes"], "workspace": "Study"} for index in range(3)]],
-                         [call.args[0] for call in announced.call_args_list])
-        self.assertEqual({"row-0", "row-2"}, {call.kwargs["key"] for call in place.call_args_list})
-        self.assertEqual([3, 5], sorted(call.args[0] for call in place.call_args_list))
-        self.assertEqual(2, sum(result.success for result in raised.exception.results))
-
     def test_a_failed_start_becomes_one_sentence(self):
         def step(desk):
             raise CommandError("no such unit")
         row = steps.Row("row-1", "Viber", ("viber",), PLACE, step)
         with self.assertRaisesRegex(steps.NotDone, "^Viber did not open: no such unit$"):
             steps.restore(row, steps.Desktop())
-
-    def test_a_dry_run_opens_nothing(self):
-        with patch.object(desktop, "place") as place:
-            self.assertEqual(2, steps.restore_rows("notes", self.rows(3, 5), dry_run=True))
-        place.assert_not_called()
-
-    def test_windows_can_stay_where_the_app_opened_them(self):
-        with patch.object(desktop, "place") as place:
-            self.assertEqual(1, steps.restore_rows("notes", self.rows(3), place=False))
-        place.assert_not_called()
 
 
 if __name__ == "__main__":

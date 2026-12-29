@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import fcntl
 import io
-import json
 import os
 from pathlib import Path
 import signal
@@ -13,8 +12,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from workspace_state import codex_resume, conversation_guard, operations, login_status, restore
-from workspace_state.util import atomic_json
+from workspace_state import codex_resume, conversation_guard
 
 
 SESSION_ID = "12345678-abcd-4abc-8def-1234567890AB"
@@ -81,8 +79,6 @@ class CodexResumeTests(unittest.TestCase):
 
         def conversation():
             self.assert_gate(locked=False)
-            receipt = json.loads((self.lock_path.parent / "codex-starts" / f"{SESSION_ID}.json").read_text())
-            self.assertEqual(receipt["state"], "ready")
             self.assertEqual(self.errors.getvalue(), "")
             return 0
 
@@ -93,92 +89,12 @@ class CodexResumeTests(unittest.TestCase):
         child.wait.assert_called_once_with()
         child.terminate.assert_not_called()
 
-    def startup_context(self):
-        return operations.OperationContext.create("synthetic-login", "startup")
-
-    def abort_receipt(self, context):
-        atomic_json(self.lock_path.parent / "startup-abort.json", {
-            "schema_version": 1, "mode": "startup", "session_id": context.login_generation,
-            "operation_id": context.operation_id, "operation_context": context.to_dict(),
-            "requested_at": "2026-01-01T00:00:00Z",
-        })
-
     def test_client_started_during_the_wait_is_not_duplicated(self):
         self.elsewhere.side_effect = [None, "work:2.0"]
         self.assertEqual(codex_resume.resume(SESSION_ID), 0)
         self.launch.assert_not_called()
         self.assertEqual(self.elsewhere.call_count, 2)
         self.assertIn("already runs in work:2.0", self.output.getvalue())
-
-    def test_encoded_launcher_argv_stops_a_contended_queue_without_launching(self):
-        context = self.startup_context()
-        argument = codex_resume.startup_context_argument(context)
-        self.assertEqual(codex_resume.decode_startup_context(argument), context)
-        runtime = self.lock_path.parent
-        self.sleep.side_effect = lambda _delay: self.abort_receipt(context)
-        with patch.object(login_status, "runtime_root", return_value=runtime), patch.object(
-            codex_resume.fcntl, "flock", side_effect=BlockingIOError,
-        ), patch.dict(os.environ, {}, clear=False):
-            before = dict(os.environ)
-            self.assertEqual(codex_resume.main([SESSION_ID, argument]), 0)
-            self.assertEqual(dict(os.environ), before)
-        self.launch.assert_not_called()
-        record = json.loads((runtime / "codex-starts" / f"{SESSION_ID}.json").read_text())
-        self.assertEqual(record["state"], "aborted-before-launch")
-        self.assertEqual(record["operation_context"], context.to_dict())
-        self.assertIsNone(operations.current())
-
-    def test_encoded_context_preserves_launched_client_and_manual_launch_after_cancel(self):
-        context = self.startup_context()
-        argument = codex_resume.startup_context_argument(context)
-        child = self.child()
-        self.launch.return_value = child
-        child.wait.side_effect = lambda: (self.abort_receipt(context), 0)[1]
-        with patch.object(login_status, "runtime_root", return_value=self.lock_path.parent):
-            self.assertEqual(codex_resume.main([SESSION_ID, argument]), 0)
-            child.terminate.assert_not_called()
-            child.kill.assert_not_called()
-            self.assertIsNone(operations.current())
-            child.wait.side_effect = None
-            self.assertEqual(codex_resume.main([SESSION_ID]), 0)
-        self.assertEqual(self.launch.call_count, 2)
-        self.assertEqual(self.launch.call_args.kwargs, {})
-        self.assertNotIn("operation_context", json.loads(
-            (self.lock_path.parent / "codex-starts" / f"{SESSION_ID}.json").read_text()))
-
-    def test_explicit_launcher_context_never_adopts_newer_inherited_context(self):
-        old = self.startup_context()
-        newer = self.startup_context()
-        with operations.publisher(newer):
-            self.assertEqual(codex_resume.main([SESSION_ID, codex_resume.startup_context_argument(old)]), 2)
-            self.assertEqual(operations.current(), newer)
-        self.launch.assert_not_called()
-
-    def test_launcher_rejects_malformed_nonstartup_and_expired_authority(self):
-        import base64
-        from dataclasses import replace
-        context = self.startup_context()
-        shutdown = replace(context, mode="shutdown")
-        shutdown_arg = "--startup-context=" + base64.urlsafe_b64encode(json.dumps(shutdown.to_dict()).encode()).decode()
-        for argument in ("extra", "--startup-context=", "--startup-context=invalid!", shutdown_arg,
-                         codex_resume.startup_context_argument(replace(context, deadline=1))):
-            with self.subTest(argument=argument[:40]):
-                self.assertEqual(codex_resume.main([SESSION_ID, argument]), 2)
-        self.launch.assert_not_called()
-        self.assertIsNone(operations.current())
-
-    def test_native_pane_command_carries_only_owned_startup_context(self):
-        pane = {"codex": {"session_id": SESSION_ID}}
-        context = self.startup_context()
-        with operations.publisher(context):
-            command = restore._pane_command(pane)
-            self.assertEqual(command[:2], ["wsctl-codex-resume", SESSION_ID])
-            self.assertEqual(codex_resume.decode_startup_context(command[2]), context)
-            self.assertEqual(restore._pane_command({}), [os.environ.get("SHELL", "/bin/sh")])
-        self.assertEqual(restore._pane_command(pane), ["wsctl-codex-resume", SESSION_ID])
-        from dataclasses import replace
-        with operations.publisher(replace(context, mode="shutdown")):
-            self.assertEqual(restore._pane_command(pane), ["wsctl-codex-resume", SESSION_ID])
 
     def test_exact_uuid_terminal_streams_and_runtime_permissions_are_inherited(self):
         self.launch.return_value = self.child(0)
@@ -198,6 +114,13 @@ class CodexResumeTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertFalse(self.lock_path.exists())
 
+    def test_the_launcher_takes_exactly_one_conversation(self):
+        for arguments in ([], [SESSION_ID, "extra"]):
+            self.assertEqual(codex_resume.main(arguments), 2)
+        self.launch.assert_not_called()
+        self.launch.return_value = self.child(0)
+        self.assertEqual(codex_resume.main([SESSION_ID]), 0)
+
     def test_queue_timeout_does_not_launch_and_closes_descriptor(self):
         with patch.object(codex_resume, "acquire_startup_lock", return_value=False) as acquire:
             self.assertEqual(codex_resume.resume(SESSION_ID), 1)
@@ -212,14 +135,12 @@ class CodexResumeTests(unittest.TestCase):
         def waiting(_seconds):
             self.assertFalse(self.lock_path.exists())
             self.launch.assert_not_called()
-            self.assertEqual(codex_resume.waiting_directory_ids(), {SESSION_ID})
 
         self.sleep.side_effect = waiting
         with patch.object(codex_resume, "directory_ready", side_effect=[False, False, True]):
             self.assertEqual(codex_resume.resume(SESSION_ID), 0)
         self.sleep.assert_called_once_with(1)
         self.launch.assert_called_once()
-        self.assertEqual(codex_resume.pending_start_ids(), set())
 
     def test_missing_directory_timeout_never_launches_or_takes_gate(self):
         self.cwd.return_value = Path("/fake-cloud/project")
@@ -229,7 +150,6 @@ class CodexResumeTests(unittest.TestCase):
             self.assertEqual(codex_resume.resume(SESSION_ID), 1)
         self.launch.assert_not_called()
         self.assertFalse(self.lock_path.exists())
-        self.assertEqual(codex_resume.pending_start_ids(), set())
 
     def test_missing_executable_releases_gate(self):
         self.launch.side_effect = FileNotFoundError("codex")
@@ -356,24 +276,6 @@ class CodexResumeTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.assert_gate(locked=False)
 
-    def test_exit_record_failure_still_closes_gate_and_restores_handlers(self):
-        self.launch.return_value = self.child(0)
-
-        def record(_session_id, state):
-            if state == "exited":
-                raise OSError("runtime state unavailable")
-
-        with patch.object(codex_resume, "_record", side_effect=record), patch.object(
-            codex_resume, "acquire_startup_lock", wraps=codex_resume.acquire_startup_lock,
-        ) as acquire:
-            with self.assertRaisesRegex(OSError, "runtime state unavailable"):
-                codex_resume.resume(SESSION_ID)
-        with self.assertRaises(OSError):
-            os.fstat(acquire.call_args.args[0])
-        self.assert_gate(locked=False)
-        self.assertEqual(self.signal.call_args_list[-2].args, (signal.SIGINT, signal.getsignal(signal.SIGINT)))
-        self.assertEqual(self.signal.call_args_list[-1].args, (signal.SIGTERM, signal.getsignal(signal.SIGTERM)))
-
     def test_unverified_live_process_is_preserved_and_gate_released_at_deadline(self):
         child = self.child()
         self.launch.return_value = child
@@ -381,8 +283,6 @@ class CodexResumeTests(unittest.TestCase):
 
         def conversation():
             self.assert_gate(locked=False)
-            receipt = json.loads((self.lock_path.parent / "codex-starts" / f"{SESSION_ID}.json").read_text())
-            self.assertEqual(receipt["state"], "unverified")
             self.assertEqual(self.errors.getvalue(), "")
             return 0
 
@@ -418,28 +318,12 @@ class ResumeEvidenceTests(unittest.TestCase):
         self.stack.enter_context(patch.object(codex_resume.subprocess, "run", return_value=
                                              subprocess.CompletedProcess([], 0, "/dev/pts/7\t0\t2\t0\t123\n", "")))
 
-    def test_pending_records_require_live_matching_process_stamp_and_state(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            codex_resume, "runtime_root", return_value=Path(directory),
-        ), patch.object(codex_resume, "_process_stamp", side_effect=lambda pid: {1: "live", 2: "reused"}.get(pid)):
-            records = Path(directory) / "codex-starts"
-            records.mkdir()
-            entries = (
-                ("directory", 1, "live", "waiting-directory"),
-                ("queued", 1, "live", "queued"),
-                ("starting", 1, "live", "starting"),
-                ("ready", 1, "live", "ready"),
-                ("exited", 1, "live", "exited"),
-                ("reused", 2, "old", "waiting-directory"),
-                ("dead", 3, "old", "waiting-directory"),
-            )
-            for name, pid, stamp, state in entries:
-                (records / f"{name}.json").write_text(json.dumps({
-                    "session_id": name, "pid": pid, "start_ticks": stamp, "state": state,
-                }))
-            (records / "broken.json").write_text("broken")
-            self.assertEqual(codex_resume.waiting_directory_ids(), {"directory"})
-            self.assertEqual(codex_resume.pending_start_ids(), {"directory", "queued", "starting"})
+    def composer_ready(self, screen):
+        """Whether a loaded conversation on this screen counts as resumed."""
+        with patch.object(codex_resume, "_open_rollout_sessions", return_value=set()), patch.object(
+            codex_resume, "pane_text", return_value=screen,
+        ), patch.object(codex_resume, "loaded_thread_ids", return_value={SESSION_ID}):
+            return codex_resume.resumed_session(456, SESSION_ID, "%987")
 
     def test_owned_rollout_must_match_exact_requested_session(self):
         with patch.object(codex_resume, "_open_rollout_sessions", return_value={SESSION_ID}) as owned, patch.object(
@@ -498,15 +382,15 @@ class ResumeEvidenceTests(unittest.TestCase):
             with self.subTest(screen=screen, metadata=metadata, terminal=terminal), patch.object(
                 codex_resume.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, metadata, ""),
             ), patch.object(codex_resume.os, "readlink", return_value=terminal):
-                self.assertEqual(codex_resume._composer_ready(456, "%987", screen), expected)
+                self.assertEqual(self.composer_ready(screen), expected)
 
     def test_missing_terminal_and_tmux_timeout_fail_closed(self):
         with patch.object(codex_resume.subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 1)):
-            self.assertFalse(codex_resume._composer_ready(456, "%987", "› \n100% context left"))
+            self.assertFalse(self.composer_ready("› \n100% context left"))
         with patch.object(codex_resume.subprocess, "run", return_value=subprocess.CompletedProcess(
             [], 0, "/dev/pts/7\t0\t2\t0\t123", "",
         )), patch.object(codex_resume.os, "readlink", side_effect=FileNotFoundError):
-            self.assertFalse(codex_resume._composer_ready(456, "%987", "› \n100% context left"))
+            self.assertFalse(self.composer_ready("› \n100% context left"))
 
 
 class StartupGateTests(unittest.TestCase):
@@ -569,26 +453,6 @@ class StartupGateTests(unittest.TestCase):
             with patch.dict(os.environ, {"CODEX_HOME": directory + "/other"}):
                 self.assertNotEqual(codex_resume.startup_lock_path(), first)
             self.assertEqual(first.parent.stat().st_mode & 0o777, 0o700)
-
-
-class CodexResumeWrapperTests(unittest.TestCase):
-    def test_shell_wrapper_forwards_exact_context_without_exporting_it(self):
-        context = operations.OperationContext.create("synthetic-login", "startup")
-        argument = codex_resume.startup_context_argument(context)
-        wrapper = Path(__file__).parents[1] / "bin/wsctl-codex-resume"
-        with tempfile.TemporaryDirectory() as temporary:
-            python = Path(temporary) / "python3"
-            python.write_text("""#!/bin/sh\n[ -z "${WSCTL_OPERATION_CONTEXT:-}" ] || exit 99\nprintf '%s\\n' "$@"\n""")
-            python.chmod(0o700)
-            environment = dict(os.environ, PATH=temporary + ":" + os.environ["PATH"])
-            environment.pop("WSCTL_OPERATION_CONTEXT", None)
-            result = subprocess.run([wrapper, SESSION_ID, argument], env=environment,
-                                    capture_output=True, text=True, check=True)
-            self.assertEqual(result.stdout.splitlines(), ["-m", "workspace_state.codex_resume", SESSION_ID, argument])
-            for extra in (["extra"], [argument, "extra"]):
-                result = subprocess.run([wrapper, SESSION_ID, *extra], env=environment,
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

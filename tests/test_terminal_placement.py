@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import argparse
 import unittest
 from unittest.mock import patch
 
 from fake_desktop import FakeDesktopMixin, GAMES, MAIN, STUDY, placement
-from workspace_state import agent_deck, restore, steps, tmux_server
+from workspace_state import agent_deck, restore, tmux_server
 from workspace_state.util import CommandError
 
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
@@ -32,7 +31,7 @@ class TerminalRowTests(FakeDesktopMixin, unittest.TestCase):
         self.enterContext(patch.object(agent_deck, "enabled", return_value=False))
         self.enterContext(patch.object(tmux_server, "server_running", return_value=False))
         self.enterContext(patch.object(restore, "_tmux_exists", side_effect=lambda name: name in self.live))
-        self.create = self.enterContext(patch.object(restore, "recreate_tmux", side_effect=self.recreate))
+        self.create = self.enterContext(patch.object(restore, "create_session", side_effect=self.recreate))
         self.enterContext(patch.object(restore, "attached_pids",
                                        side_effect=lambda name: frozenset(self.clients.get(name, ()))))
         self.enterContext(patch.object(restore, "workspace_launch_matches",
@@ -43,7 +42,6 @@ class TerminalRowTests(FakeDesktopMixin, unittest.TestCase):
         if value["name"] == "broken":
             raise CommandError("cannot create it")
         self.live.add(value["name"])
-        return value["name"], []
 
     def start(self, command, _purpose, *, workspace_launch):
         name = command[command.index("--title") + 1]
@@ -53,13 +51,12 @@ class TerminalRowTests(FakeDesktopMixin, unittest.TestCase):
             self.tokens[window["pid"]] = workspace_launch
             self.clients.setdefault(name, []).append(window["pid"])
 
-    def test_rows_announce_label_identity_and_place_and_filter_by_workspace(self):
+    def test_rows_announce_label_identity_and_place(self):
         snapshot = recipe(("work", STUDY), ("play", GAMES))
         first, second = restore.rows(snapshot)
         self.assertEqual((first.identifier, first.label), ("alacritty:1", "Terminal work"))
         self.assertIn("alacritty", first.app_ids)
         self.assertEqual(second.placement["workspace_name"], GAMES)
-        self.assertEqual([row.identifier for row in restore.rows(snapshot, workspace=GAMES)], ["alacritty:2"])
         self.launch.assert_not_called()
 
     def test_a_missing_session_is_created_once_and_each_window_opened_and_moved_once(self):
@@ -116,17 +113,3 @@ class AttachedClientTests(unittest.TestCase):
                 patch.object(restore, "_alacritty_ancestor", side_effect={11: 5, 12: None}.get):
             self.assertEqual(restore.attached_pids("1"), {5})
         self.assertEqual(run.call_args.args[0][:4], ["tmux", "list-clients", "-t", "=1:"])
-
-
-class WindowWitnessTests(unittest.TestCase):
-    def test_only_identity_and_workspace_are_compared_so_a_tmux_title_change_is_no_change(self):
-        from workspace_state.workspace_switch import _witness
-        window = {"pid": 10, "workspace": 2, "title": "main", "monitor": 0,
-                  "geometry": {"x": 0}, "state": "normal"}
-        before = _witness({7: window})
-        self.assertEqual(before, {"7": {"pid": 10, "workspace": 2}})
-        changed = dict(window, title="renamed", monitor=1, geometry={"x": 5}, state="maximized")
-        self.assertEqual(_witness({7: changed}), before)
-        self.assertNotEqual(_witness({7: dict(window, workspace=3)}), before)
-        self.assertNotEqual(_witness({7: dict(window, pid=11)}), before)
-        self.assertNotEqual(_witness({8: window}), before)

@@ -11,14 +11,13 @@ from workspace_state.util import CommandError
 capture = importlib.import_module("workspace_state.capture")
 
 
+SHELL = {"available": True, "windows": [], "workspaces": [], "monitors": []}
+
+
 class CaptureFixture:
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.object(capture, "capture_shell", return_value={
-            "available": True, "windows": [], "workspaces": [], "monitors": [],
-        }))
-        self.stack.enter_context(patch.object(capture, "workspace_names", return_value=[]))
         self.stack.enter_context(patch.object(capture, "codex_for_pane", return_value=None))
         self.identity = {"server_pid": "99", "server_start_tick": "100",
                          "session_id": "$4", "boot_id": "11111111-1111-4111-8111-111111111111"}
@@ -36,10 +35,9 @@ class CaptureFixture:
         ]]))
 
 
-
 class TmuxCaptureMetadataTests(CaptureFixture, unittest.TestCase):
     def test_delimited_inventory_excludes_names_and_capture_preserves_policies(self):
-        snapshot = capture.capture()
+        snapshot = capture.capture(SHELL, [])
         storage.validate(snapshot)
         self.assertEqual(snapshot["capture_errors"]["tmux"], [])
         session = snapshot["sessions"][0]
@@ -55,13 +53,13 @@ class TmuxCaptureMetadataTests(CaptureFixture, unittest.TestCase):
 
     def test_lost_window_name_is_a_capture_error_instead_of_guessed_name(self):
         self.window_probe.side_effect = CommandError("window disappeared")
-        snapshot = capture.capture()
+        snapshot = capture.capture(SHELL, [])
         self.assertEqual(snapshot["sessions"][0]["windows"], [])
         self.assertTrue(all("window names for @7: window disappeared" == error
                             for error in snapshot["capture_errors"]["tmux"]))
 
     def test_optional_metadata_is_validated_without_breaking_legacy_recipes(self):
-        snapshot = capture.capture()
+        snapshot = capture.capture(SHELL, [])
         session = snapshot["sessions"][0]
         window = session["windows"][0]
         for key, invalid, message in (("automatic_rename", "off", "automatic_rename"),
@@ -100,7 +98,7 @@ class TabIdentityCaptureTests(CaptureFixture, unittest.TestCase):
         self.stack.enter_context(patch.object(
             capture, "_process_identity",
             side_effect=lambda pid, _root: Process(start_ticks.get(pid, pid))))
-        return capture.capture()["sessions"][0]["windows"][0]["panes"]
+        return capture.capture(SHELL, [])["sessions"][0]["windows"][0]["panes"]
 
     def test_pane_records_the_tab_id_its_shell_published(self):
         panes = self.captured({"%10": self.TAB})

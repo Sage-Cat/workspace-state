@@ -93,15 +93,17 @@ class DropinTests(unittest.TestCase):
         synthetic_drives.install(self, text)
         return host_config.install_dropins(self.ROOT / "systemd", self.dest)
 
-    def test_each_started_drive_gets_a_restore_gate_and_its_own_unmount(self):
+    def test_each_started_drive_gets_its_own_unmount_and_loses_the_gate_of_an_older_release(self):
+        old = self.dest / "example-drive-a.service.d/50-workspace-restore.conf"
+        old.parent.mkdir()
+        old.write_text("[Unit]\nAfter=wsctl-workspace-restored.target\n")
         units = self.install(synthetic_drives.toml()
                              + '\n[[drives]]\nstage = "vm-desktop"\nlabel = "VM"\nunit = "example-vm.service"\n'
                              'mountpoint = "/home/example/Drives/vm/Desktop"\nstart = false\n')
         self.assertEqual(units, ["example-drive-a.service", "example-drive-b.service", "example-drive-c.service"])
-        gate = (self.ROOT / "systemd/post-workspace-drive.conf").read_text()
         for stage, _label, unit, mountpoint in synthetic_drives.DRIVES:
             directory = self.dest / f"{unit}.d"
-            self.assertEqual((directory / "50-workspace-restore.conf").read_text(), gate)
+            self.assertFalse((directory / "50-workspace-restore.conf").exists())
             self.assertIn(f"ExecStop=-/usr/bin/fusermount3 -uz {mountpoint}\n",
                           (directory / "60-shutdown-unmount.conf").read_text())
         self.assertFalse((self.dest / "example-vm.service.d").exists())
@@ -120,7 +122,7 @@ class DropinTests(unittest.TestCase):
         self.assertEqual(self.install(synthetic_drives.toml(synthetic_drives.DRIVES[:1])), ["example-drive-a.service"])
         self.assertFalse((self.dest / "example-drive-c.service.d").exists())
         self.assertTrue(other.exists())
-        self.assertFalse((self.dest / "example-drive-b.service.d/50-workspace-restore.conf").exists())
+        self.assertFalse((self.dest / "example-drive-b.service.d/60-shutdown-unmount.conf").exists())
 
     def test_an_invalid_file_installs_nothing_and_says_why(self):
         synthetic_drives.install(self, "[[drives]]\nstage = 1\n")
@@ -175,6 +177,7 @@ class StorageRootTests(unittest.TestCase):
         self.assertEqual(host_config.storage_root(home / "Drives/cloud", home), home / "Drives")
         self.assertEqual(host_config.storage_root(Path("/mnt/cloud"), home), Path("/mnt/cloud"))
         self.assertEqual(host_config.storage_root(Path("/srv/data/cloud"), home), Path("/srv/data"))
+
 
     def test_ordinary_folders_are_not_storage_when_a_drive_sits_in_the_home_directory(self):
         synthetic_drives.install(self, synthetic_drives.toml((("drive-a", "A", "example-a.service", str(Path.home() / "cloud")),)))
@@ -233,16 +236,6 @@ class WarmupScriptTests(unittest.TestCase):
 
 
 class StorageGateTests(unittest.TestCase):
-    def test_storage_paths_need_a_configured_drive_for_the_gates(self):
-        synthetic_drives.install(self)
-        record = {"windows": [{"locations": ["file:///home/example/Drives/drive-b/x"]}]}
-        self.assertTrue(file_manager.needs_storage(record))
-        self.assertFalse(file_manager.needs_storage({"windows": [{"locations": ["file:///home/example/Documents"]}]}))
-
-    def test_without_a_configuration_no_path_is_storage_backed(self):
-        synthetic_drives.install(self, False)
-        self.assertFalse(file_manager.needs_storage({"windows": [{"locations": ["file:///home/example/Drives/x"]}]}))
-
     def test_an_unmanaged_sibling_of_a_configured_drive_is_refused(self):
         synthetic_drives.install(self)
         with self.assertRaisesRegex(file_manager.CommandError, "unmanaged"):

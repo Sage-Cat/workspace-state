@@ -35,26 +35,22 @@ class ShutdownClientTests(unittest.TestCase):
         self.loop = FakeLoop()
         self.system = MagicMock()
         self.system.call_sync.side_effect = FakeLogind(30_000_000).call_sync
-        self.client = lifecycle_shutdown.LifecycleShutdownClient(
+        self.client = gnome_session.GnomeSessionClient(
             self.connection, self.loop, Path("/tools"),
             delay_inhibitor=self.inhibitor, system_connection=self.system,
         )
 
-    def test_register_only_final_save_no_legacy_hud_or_login(self):
-        with patch.object(gnome_session, "initialize_login_status") as initialize, \
-             patch.object(gnome_session, "claim_startup_hud") as claim, \
-             patch.object(gnome_session.GnomeSessionClient, "start_restore") as restore:
+    def test_register_subscribes_to_the_end_of_the_session_and_starts_nothing(self):
+        with patch("workspace_state.gnome_session.subprocess.Popen") as spawn:
             self.client.register()
             self.assertTrue(self.inhibitor.active)
             self.assertEqual(self.client.client_path, "/org/gnome/SessionManager/Client1")
             call = self.connection.call_sync.call_args
             self.assertEqual(call.args[3], "RegisterClient")
-            self.assertEqual(call.args[4].unpack()[0], lifecycle_shutdown.APP_ID)
+            self.assertEqual(call.args[4].unpack()[0], gnome_session.APP_ID)
             self.assertEqual(self.connection.signal_subscribe.call_args.args[1], gnome_session.CLIENT_INTERFACE)
             self.assertEqual(self.system.signal_subscribe.call_args.args[2], "PrepareForShutdown")
-            initialize.assert_not_called()
-            claim.assert_not_called()
-            restore.assert_not_called()
+            spawn.assert_not_called()
             self.client.unregister()
         self.assertFalse(self.inhibitor.active)
 
@@ -77,17 +73,11 @@ class ShutdownClientTests(unittest.TestCase):
         with patch.object(lifecycle_shutdown.GLib, "MainLoop", return_value=loop), \
                 patch.object(lifecycle_shutdown.Gio, "bus_get_sync"), \
                 patch.object(lifecycle_shutdown.session, "DelayInhibitor"), \
-                patch.object(lifecycle_shutdown, "LifecycleShutdownClient", return_value=client), \
+                patch.object(lifecycle_shutdown.session, "GnomeSessionClient", return_value=client), \
                 patch.object(lifecycle_shutdown.GLib, "unix_signal_add", side_effect=lambda _priority, sig, _callback: events.append(sig)), \
                 patch.object(lifecycle_shutdown, "_notify_ready", side_effect=lambda: events.append("ready")):
             self.assertEqual(lifecycle_shutdown._run_client(), 0)
         self.assertEqual(events, ["register", signal.SIGTERM, signal.SIGINT, "ready", "run", "unregister"])
-
-    def test_legacy_and_new_final_commands_are_distinct(self):
-        legacy = gnome_session.GnomeSessionClient(self.connection, self.loop, Path("/tools"))
-        self.assertEqual(legacy._final_save_command(), ["/tools/wsctl", "save", "--auto", "--final"])
-        self.assertEqual(self.client._final_save_command(),
-                         ["/tools/wsctl", "lifecycle", "checkpoint", "--auto", "--final"])
 
     def test_one_final_save_and_bounded_process_group_then_positive_response(self):
         self.client.register()
@@ -97,8 +87,7 @@ class ShutdownClientTests(unittest.TestCase):
              patch.object(GLib, "child_watch_add") as watcher, \
              patch.object(GLib, "timeout_add", side_effect=[100, 101]) as timer, \
              patch.object(GLib, "source_remove"), \
-             patch("workspace_state.gnome_session.os.killpg") as kill, \
-             patch.dict(os.environ, {operations.CONTEXT_ENV: "old-startup-authority"}):
+             patch("workspace_state.gnome_session.os.killpg") as kill:
             self.client.handle_signal("QueryEndSession")
             self.client.handle_prepare_for_shutdown(True)
             self.client.handle_prepare_for_shutdown(True)
@@ -106,7 +95,6 @@ class ShutdownClientTests(unittest.TestCase):
             spawn.assert_called_once()
             self.assertEqual(spawn.call_args.args[0], self.client._final_save_command())
             self.assertTrue(spawn.call_args.kwargs["start_new_session"])
-            self.assertNotIn(operations.CONTEXT_ENV, spawn.call_args.kwargs["env"])
             self.assertEqual(watcher.call_args.args[1], process.pid)
             self.assertEqual(timer.call_args.args[0], 20000)
             self.assertFalse(self.loop.stopped)
@@ -157,9 +145,9 @@ class GuardTests(unittest.TestCase):
 
     def test_client_refuses_competing_coordinator_lock(self):
         with tempfile.TemporaryDirectory() as directory:
-            status = Path(directory) / "status.json"
-            with patch.object(gnome_session, "status_path", return_value=status):
-                with operations.coordinator_lock(status.parent / "coordinator.lock"):
+            root = Path(directory)
+            with patch.object(lifecycle_shutdown, "runtime_root", return_value=root):
+                with operations.coordinator_lock(root / "coordinator.lock"):
                     self.assertEqual(lifecycle_shutdown.main([]), 2)
                     self.run_client.assert_not_called()
                 self.assertEqual(lifecycle_shutdown.main([]), 0)
@@ -178,7 +166,7 @@ class UnitTests(unittest.TestCase):
             self.assertIn("Conflicts=shutdown.target", data)
             if name.endswith(".service"):
                 self.assertIn("workspace_state.lifecycle_shutdown --check", data)
-                self.assertNotIn("wsctl save ", data)
+                self.assertNotIn("wsctl save", data)
                 self.assertNotIn(" enable ", data)
         self.assertIn("wsctl lifecycle login", units[SERVICE_NAMES[0]])
         self.assertIn("wsctl lifecycle checkpoint --auto", units[SERVICE_NAMES[1]])

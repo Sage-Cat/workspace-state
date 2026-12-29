@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fake_desktop import FakeDesktopMixin, GAMES, MAIN, STUDY, placement
-from workspace_state import discord_tray, providers, social_apps as social, steps, storage, util
+from workspace_state import discord_tray, social_apps as social, steps, storage, util
 from workspace_state.util import CommandError
 
 # The real check; SocialAppTests replaces it so fixture PIDs never read host processes.
@@ -96,18 +96,6 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(([], ["Slack is already open on Games"]),
                          self.run_rows(records(slack=[placement()]), steps.Desktop(others={GAMES})))
         self.assertEqual(([], []), (self.launches, self.moves))
-
-    def test_rows_of_one_workspace(self):
-        saved = records(slack=[placement(GAMES)], viber=[placement(STUDY)])
-        self.assertEqual(["viber:1"], [row.identifier for row in social.rows(saved, workspace=STUDY)])
-
-    def test_the_older_restore_command_uses_the_same_rows(self):
-        self.show(7, "slack")
-        arguments = type("Arguments", (), {"workspace": None, "dry_run": False, "no_place": False})
-        reports = []
-        count = providers.BY_NAME["social-apps"].restore(
-            {"social_apps": records(slack=[placement()])}, arguments, lambda *report: reports.append(report), {})
-        self.assertEqual((1, "ready"), (count, reports[-1][0]))
 
     # snapd
 
@@ -195,41 +183,28 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
     def test_capture_tells_windowed_background_and_stopped_apps(self):
         self.shell["windows"] = [visible(), visible("discord", 2, state="minimized")]
         with patch.object(social, "running_apps", return_value={"telegram"}):
-            saved = social.capture_social_apps(self.shell)
+            saved = social.capture_social_apps(self.shell, frozenset(item["id"] for item in self.shell["windows"]))
         self.assertEqual("windowed", saved["slack"]["mode"])
         self.assertEqual(STUDY, saved["slack"]["windows"][0]["workspace_name"])
-        self.assertEqual({"running": True, "mode": "background", "windows": []}, saved["discord"])
+        self.assertEqual(["minimized"], [item["state"] for item in saved["discord"]["windows"]])
         self.assertEqual(("background", "stopped"), (saved["telegram"]["mode"], saved["viber"]["mode"]))
-
-    def test_a_scoped_capture_ignores_other_windows_but_counts_them(self):
-        zero = {"x": 0, "y": 0, "width": 0, "height": 0}
-        self.shell["windows"] = [visible("slack", 11), visible("slack", 12, workspace=2),
-                                 visible("discord", 13, workspace=2, geometry=zero, geometry_relative=zero)]
-        capture = providers.BY_NAME["social-apps"].capture
-        saved = capture(self.shell, {"include_native_ids": True}, {"native_window_ids": frozenset({11})})
-        self.assertEqual([11], [item["_native_id"] for item in saved["slack"]["windows"]])
-        self.assertEqual((2, 1), (saved["slack"]["_native_window_count"], saved["discord"]["_native_window_count"]))
-        self.assertEqual("stopped", saved["discord"]["mode"])
-        with self.assertRaisesRegex(ValueError, "Invalid social app window geometry: discord"):
-            capture(self.shell, {"include_native_ids": True}, {})
 
     def test_an_updater_is_not_saved_as_the_app(self):
         self.shell["windows"] = [visible("discord", 19, title="Discord Updater"), visible("steam", 20, title="Steam"),
                                  visible("steam", 21, title="Steam")]
         with patch.object(social, "_steam_updater", side_effect=lambda window: window["id"] == 20):
-            saved = social.capture_social_apps(self.shell, include_native_ids=True,
-                                               native_window_ids=frozenset({19, 20, 21}))
+            saved = social.capture_social_apps(self.shell, frozenset({19, 20, 21}))
         self.assertEqual(([], [21]), tuple([item["_native_id"] for item in saved[app]["windows"]]
                                            for app in ("discord", "steam")))
 
     def test_capture_records_steam_titles(self):
         self.shell["windows"] = [visible("steam", 1, title="Steam"), visible("steam", 2, title="Alice")]
-        saved = social.capture_social_apps(self.shell)["steam"]["windows"]
+        saved = social.capture_social_apps(self.shell, frozenset({1, 2}))["steam"]["windows"]
         self.assertEqual([(True, "Steam"), (None, "Alice")], [(item.get("steam_main"), item["steam_title"]) for item in saved])
 
     def test_an_unavailable_shell_is_not_recorded_as_everything_stopped(self):
         with self.assertRaises(CommandError):
-            social.capture_social_apps({"available": False})
+            social.capture_social_apps({"available": False}, frozenset())
 
     def test_trilium_is_a_default_app_that_old_saves_need_not_mention(self):
         social.validate_social_apps(records())

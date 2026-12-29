@@ -34,31 +34,18 @@ class IsolationGuardTests(unittest.TestCase):
             with self.subTest(name=name, value=value):
                 self.assertIn("scripts/run-tests.py", _isolation.isolation_message(environment))
 
-    def test_stand_in_objects_never_name_runtime_directories(self):
-        from workspace_state import startup, util
-        from unittest.mock import MagicMock
-        for boot, generation in ((MagicMock(), "a"), ("a", MagicMock()), ("a/b", "c"), ("", "c")):
-            with self.subTest(boot=boot, generation=generation):
-                with self.assertRaises(TypeError):
-                    startup.startup_directory(util.Path("/nonexistent-runtime"), boot, generation)
-        with self.assertRaises(TypeError):
-            startup.startup_directory(MagicMock(), "a", "b")
-        with patch.dict("os.environ", {"XDG_RUNTIME_DIR": "/tmp/x"}):
-            self.assertEqual(str(startup.runtime_identity()[0]), "/tmp/x/workspace-state")
-
     def test_an_empty_xdg_variable_means_unset(self):
-        from workspace_state import login_status, util
-        with patch.dict("os.environ", {"XDG_STATE_HOME": "", "XDG_DATA_HOME": ""}):
-            self.assertEqual(login_status.state_root(), util.Path.home() / ".local/state/workspace-state")
+        from workspace_state import host_config, util
+        with patch.dict("os.environ", {"XDG_CONFIG_HOME": "", "XDG_DATA_HOME": ""}):
+            self.assertEqual(host_config.config_path(), util.Path.home() / ".config/workspace-state/host.toml")
             self.assertEqual(util.data_home(), util.Path.home() / ".local/share/workspace-state")
 
     def test_a_missing_runtime_directory_never_falls_back_to_the_live_one(self):
-        from workspace_state import alerts, browser, file_manager, login_status, startup, util, vscode
+        from workspace_state import alerts, browser, file_manager, login_status, util, vscode
         for value in ({}, {"XDG_RUNTIME_DIR": ""}):
             with patch.dict("os.environ", value, clear=True):
                 for function in (util.runtime_home, browser.runtime_dir, login_status.runtime_root,
-                                 alerts.snapshot_path, file_manager._marker_directory,
-                                 startup.runtime_identity, vscode.runtime_root):
+                                 alerts.snapshot_path, file_manager._marker_directory, vscode.runtime_root):
                     with self.subTest(value=value, function=function.__name__):
                         with self.assertRaises(RuntimeError):
                             function()
