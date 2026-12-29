@@ -1086,7 +1086,8 @@ def _with_lifecycle_sources(original: str) -> str:
         if entry.get('ownership') != 'first-party' or entry.get('unit') not in _LIFECYCLE_SOURCES:
             continue
         identifier, label, unit, module = _LIFECYCLE_SOURCES[entry['unit']]
-        rest = re.sub(r'^(?:\[\[sources\]\]|[A-Za-z_]+\s*=.*)\n?', '', block, flags=re.MULTILINE)
+        rest = re.sub(r'^(?:\[\[sources\]\]|(?:id|label|kind|unit|expected|ownership|source_ref)\s*=.*)\n?', '',
+                      block, flags=re.MULTILINE)
         blocks[index] = rest.lstrip('\n') if unit in listed else (
             f'[[sources]]\nid = "{identifier}"\nlabel = "{label}"\nkind = "systemd"\nunit = "{unit}"\n'
             'expected = "on-demand"\nownership = "first-party"\n'
