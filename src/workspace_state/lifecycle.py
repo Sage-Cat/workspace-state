@@ -176,18 +176,20 @@ class Controller:
         if not shell["available"]:
             raise Critical("GNOME Shell does not respond")
         opened = self.store.opened()
-        previous, services = {}, {}
-        for workspace in workspaces:
+        previous, recorded = {}, {}
+        for key, workspace in self.config.workspaces.items():  # A window may have come from any open workspace.
             try:
-                state = self.store.read(workspace)
-                recorded = set(state["services"])
-                previous[workspace.id] = (self.store.recipe(workspace, state["checkpoint"]),
-                                          opened[workspace.id].windows) if state["checkpoint"] else ({}, {})
+                if key in opened:
+                    state = self.store.read(workspace)
+                    recorded[key] = state["services"]
+                    if state["checkpoint"]:
+                        previous[key] = self.store.recipe(workspace, state["checkpoint"]), opened[key].windows
             except (OSError, RuntimeError, ValueError):
-                recorded = set()  # Nothing to fall back on.
-            services[workspace.id] = sorted(
-                identifier for identifier, state in runtime.states(workspace, self._applications(workspace)).items()
-                if state == "running" or state == "unknown" and identifier in recorded)
+                pass  # Nothing to fall back on.
+        services = {workspace.id: sorted(
+            identifier for identifier, state in runtime.states(workspace, self._applications(workspace)).items()
+            if state == "running" or state == "unknown" and identifier in recorded.get(workspace.id, ()))
+            for workspace in workspaces}
         saved = lifecycle_save.save(shell, workspaces, previous, check, final=final)
         check()
         errors = self.store.save({workspace: (saved[workspace.id].snapshot, saved[workspace.id].windows,

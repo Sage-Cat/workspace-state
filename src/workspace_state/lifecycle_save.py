@@ -280,7 +280,8 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
     apps = {window_id: app_of(window) for window_id, window in native.items()}
     places = {workspace.id: {window_id: key for window_id, key in apps.items()
                              if names[native[window_id]["workspace"]] == workspace.name
-                             and not native[window_id].get("sticky")} for workspace in workspaces}
+                             and not native[window_id].get("sticky")
+                             and not external(workspace, native[window_id])} for workspace in workspaces}
     read, empty, silent = _read_apps(shell, names, {
         window_id: key for windows in places.values() for window_id, key in windows.items()}, check)
     result = {}
@@ -288,25 +289,32 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
         windows = places[workspace.id]
         snapshot = _only(read, windows)
         reported = {record.get("_native_id") for _, record in records(snapshot)}
-        old, positions = previous.get(workspace.id, ({}, {}))
-        old, known = copy.deepcopy(old), {position: window_id for window_id, position in positions.items()}
         kept, unsaved, quit_apps, keep = Counter(), Counter(), Counter(), set()
-        for position, (key, record) in enumerate(records(old)):
-            window_id = known.get(position)
-            record["_native_id"] = None
-            if windows.get(window_id) == key and window_id not in reported:
-                record["_native_id"] = window_id
-                _place(key, record, native[window_id], names)
-                kept[key] += 1
-            elif final and window_id is not None and window_id not in native and key not in apps.values():
-                record["_native_id"] = -1 - position  # GNOME has no number for it any more.
-                quit_apps[key] += 1
-            keep.add(record["_native_id"])
-        keep.discard(None)
-        if keep:
-            _merge(snapshot, _only(old, keep))
+        # First its own save, then those of the workspaces that a window may have come from.
+        for origin in sorted(previous, key=lambda identifier: identifier != workspace.id):
+            old, positions = previous[origin]
+            if origin != workspace.id and not positions.keys() & windows.keys() - reported - keep:
+                continue
+            old, known = copy.deepcopy(old), {position: window_id for window_id, position in positions.items()}
+            taken = set()
+            for position, (key, record) in enumerate(records(old)):
+                window_id = known.get(position)
+                record["_native_id"] = None
+                if windows.get(window_id) == key and window_id not in reported | keep:
+                    record["_native_id"] = window_id
+                    _place(key, record, native[window_id], names)
+                    kept[key] += 1
+                elif (final and origin == workspace.id and window_id is not None and window_id not in native
+                      and key not in apps.values()):
+                    record["_native_id"] = -1 - position  # GNOME has no number for it any more.
+                    quit_apps[key] += 1
+                taken.add(record["_native_id"])
+            taken.discard(None)
+            if taken:
+                _merge(snapshot, _only(old, taken))
+            keep |= taken
         for window_id, key in windows.items():
-            if key and window_id not in reported | keep | empty and not external(workspace, native[window_id]):
+            if key and window_id not in reported | keep | empty:
                 unsaved[key] += 1
         for app, record in (snapshot.get("social_apps") or {}).items():
             # Tells an app with windows on several workspaces from one whose window has moved.
