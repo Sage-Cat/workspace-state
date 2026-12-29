@@ -544,6 +544,25 @@ class Controller:
                 "current_profile": self._current_profile({row["id"]: row["desired"] for row in rows}),
                 "last_save": self.store.last_save(), "workspaces": rows}
 
+    def windows(self, workspace_id: str | None = None, digest: str | None = None) -> dict:
+        """What the current saves hold, or one older save. Reads files only."""
+        rows = []
+        for workspace in [self.config.workspace(workspace_id)] if workspace_id else self.config.workspaces.values():
+            row = {"id": workspace.id, "name": workspace.name, "digest": digest, "saved_at": None,
+                   "windows": [], "error": None}
+            rows.append(row)
+            try:
+                state = {} if digest else self.store.read(workspace)
+                row["digest"] = digest or state["checkpoint"]
+                if row["digest"]:
+                    snapshot = self.store.recipe(workspace, row["digest"])
+                    row["windows"] = [{**window, "id": f"{workspace.id}/{window['id']}"}
+                                      for window in lifecycle_save.listed(snapshot)]
+                    row["saved_at"] = state.get("saved_at") or snapshot.get("created_at")
+            except (OSError, ValueError, RuntimeError) as error:
+                row["error"] = str(error)
+        return {"version": 1, "workspaces": rows}
+
     def _current_profile(self, desired: dict[str, str]) -> str | None:
         matches = [name for name, targets in self.config.profiles.items() if targets == desired]
         chosen = self.store.profile()
@@ -627,6 +646,26 @@ def _print(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _print_windows(workspaces: list[dict]) -> None:
+    """The saved windows as a table; titles come from web pages, so nothing unprintable goes to the terminal."""
+    def line(text: str) -> None:
+        print("".join(character if character.isprintable() else " " for character in text).rstrip())
+
+    for row in workspaces:
+        if row["error"] or not row["digest"]:
+            line(f"{row['name']}: {row['error'] or 'no save yet'}")
+            continue
+        saved_at = row["saved_at"] and datetime.fromisoformat(row["saved_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+        line(f"{row['name']}: saved {saved_at or 'earlier'}, windows: {len(row['windows'])}")
+        width = max((len(window["label"]) for window in row["windows"]), default=0)
+        for window in row["windows"]:
+            place, tabs = window["place"], window["content"].get("tabs")
+            identity = place.get("monitor")
+            monitor = desktop.monitor_label({"monitor_identity": identity}) if identity else "no saved monitor"
+            line("  ".join(("", window["label"].ljust(width), ", ".join(filter(None, (
+                monitor, place.get("state"), f"tabs: {len(tabs)}" if tabs else None))))))
+
+
 def cmd_lifecycle(args: argparse.Namespace) -> int:
     command = args.lifecycle_command
     path = state_store.config_path()
@@ -637,7 +676,7 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         return 0
     try:
         config = state_store.load_config()
-        if not config.enabled and command not in {"list", "doctor", "history", "migrate"}:
+        if not config.enabled and command not in {"list", "doctor", "history", "windows", "migrate"}:
             raise StateError("workspace lifecycle is disabled in lifecycle.toml")
     except StateError as error:
         if command == "login":
@@ -655,6 +694,9 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         elif command == "history":
             result = {"workspace": args.workspace,
                       "generations": controller.store.history(config.workspace(args.workspace))}
+        elif command == "windows":
+            result = controller.windows(args.workspace, args.digest)
+            code = 1 if any(row["error"] for row in result["workspaces"]) else 0
         elif command == "migrate":
             result = controller.migrate(source=args.source or state_store.data_home(), apply=args.apply)
         elif command == "launch":
@@ -681,7 +723,10 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
                     raise StateError(f"unknown profile {profile!r}")
                 result = controller.apply(config.profiles[profile] if profile else dict(args.targets), profile)
             code = EXIT_CODES[result["state"]]
-    _print(result)
+    if command == "windows" and not args.json:
+        _print_windows(result["workspaces"])
+    else:
+        _print(result)
     return code
 
 
@@ -715,6 +760,10 @@ def add_parser(sub) -> None:
     migrate.add_argument("--source", type=Path)
     migrate.add_argument("--apply", action="store_true")
     commands.add_parser("history", help="list the kept saves of a workspace").add_argument("workspace")
+    windows = commands.add_parser("windows", help="show the windows that the saves hold; changes nothing")
+    windows.add_argument("workspace", nargs="?")
+    windows.add_argument("digest", nargs="?", help="an older save from `wsctl lifecycle history`")
+    windows.add_argument("--json", action="store_true", help="structured output with the whole content")
     recovery = commands.add_parser("recover", help="go back to an older save")
     recovery.add_argument("workspace")
     recovery.add_argument("digest")

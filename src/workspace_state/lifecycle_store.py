@@ -353,6 +353,8 @@ class Store:
 
     def recipe(self, workspace: Workspace, digest: str) -> dict:
         """The snapshot of one save."""
+        if not DIGEST.fullmatch(digest):
+            raise StateError("name a save by its digest from `wsctl lifecycle history`")
         try:
             document = _read_private(self._save_path(workspace, digest))
         except FileNotFoundError as error:
@@ -417,8 +419,6 @@ class Store:
 
     def select(self, workspace: Workspace, digest: str) -> None:
         """Make an older save the current one. A damaged state is put aside."""
-        if not DIGEST.fullmatch(digest):
-            raise StateError("name a save by its digest from `wsctl lifecycle history`")
         self.recipe(workspace, digest)
         with self.lock():
             try:

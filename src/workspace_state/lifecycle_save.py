@@ -21,6 +21,8 @@ from .lifecycle_store import Workspace
 Key = tuple[str, str]  # the part of a snapshot that holds an app's windows, and the app
 LABELS = {"terminals": "Alacritty", "browsers": "Chrome", "file_manager": "Files", "vscode": "VS Code",
           "kitty_dashboards": "Kitty"}
+# What a record says about the place of its window, or about the session that it was saved in.
+NOT_CONTENT = {*PLACEMENT_KEYS, "placement", "workspace_name", "workspace_index", "bounds", "id", "focused"}
 
 
 @dataclass
@@ -67,6 +69,26 @@ def rows(snapshot: dict[str, Any], together: Sequence[dict[str, Any]] = ()) -> I
             app, _, number = row.identifier.rpartition(":")
             key = (category, app if category == "social_apps" else "")
             yield positions[key][int(number) - 1], key, row
+
+
+def listed(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every saved window once, to be read: its name on the HUD, its place and what its app gets back."""
+    found = {position: row for position, _, row in rows(snapshot)}
+    profiles = iter(browser.browser_windows(workspace_switch.snapshot_view._browser_state(snapshot)))
+    numbers: Counter[str] = Counter()
+    result = []
+    for position, (key, record) in enumerate(records(snapshot)):
+        row, app = found.get(position), key[1] or key[0]
+        numbers[app] += 1
+        content = {name: value for name, value in record.items()
+                   if name not in NOT_CONTENT and not name.startswith("_")}
+        if key[0] == "browsers":
+            content["profile"] = next(profiles)[0].get("profile")
+        place = desktop.move_target(row.placement) if row and row.placement else {}
+        place.pop("workspace", None)
+        result.append({"id": f"{app}/{numbers[app]}", "app": app, "label": row.label if row else _label(key),
+                       "place": place, "content": content})
+    return result
 
 
 def app_of(window: dict[str, Any]) -> Key | None:
