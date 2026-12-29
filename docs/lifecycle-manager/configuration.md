@@ -72,6 +72,8 @@ wsctl lifecycle set professional background
 wsctl lifecycle profile gaming                # the same as apply --profile
 wsctl lifecycle checkpoint                    # save the open workspaces now
 wsctl lifecycle checkpoint --workspace professional
+wsctl lifecycle windows                       # the windows that the saves hold
+wsctl lifecycle windows professional --json
 wsctl lifecycle history professional
 wsctl lifecycle recover professional CHECKPOINT_DIGEST
 wsctl lifecycle launch professional stateless-helper
@@ -86,6 +88,22 @@ saves at once when the session ends. A save prints its `notes` and `error`.
 `valid` and `created_at`. `recover` makes an older save current and opens what is
 missing if the workspace is not parked. A damaged state is put aside as
 `damaged-*.json`.
+
+`windows` prints one line for each saved window: its name as on the HUD, its
+monitor, its state and the number of browser tabs. It reads the saves only, so it
+also works without a graphical session, and it changes nothing. It shows the
+current save of every workspace, or of one, and with a digest from `history` an
+older one. A save that is missing or damaged is named, and the exit code is 1.
+With `--json` each window has these fields; `version` is 1:
+
+| Field | Content |
+|---|---|
+| `id` | `WORKSPACE/APP/NUMBER`, its position in this save; another save may use it for another window |
+| `app`, `label` | the app, and the name that a yellow line would use |
+| `place` | `monitor`, `geometry` relative to the monitor and `state`, as the window mover gets them |
+| `content` | everything else that the save holds for the app, such as tabs, folders or the dashboard |
+
+The output holds page addresses and paths; do not publish it.
 
 JSON output is one document; diagnostics go to stderr. A procedure exits 0 when
 ready, 3 when a step was not done and 1 when it failed. Its result holds `state`,
