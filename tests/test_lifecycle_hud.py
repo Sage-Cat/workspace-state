@@ -75,7 +75,8 @@ class ReportTests(unittest.TestCase):
                     report.update(str(number), state=state, message="Text")
                 report.end("Finished", failed=failed)
                 self.assertEqual(expected, report.document()["state"])
-                self.assertEqual(report.document(), json.loads(lifecycle_hud.switch_path().read_text()))
+                written = json.loads(lifecycle_hud.switch_path().read_text())
+                self.assertEqual({**report.document(), "updated_at": written["updated_at"]}, written)
 
     def test_rows_that_did_not_finish_are_red_after_a_critical_error(self):
         report = self.login()
