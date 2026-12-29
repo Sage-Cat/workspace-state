@@ -110,10 +110,14 @@ def owner_conflicts(*, compact_workspaces: bool = False) -> list[str]:
                 found = "cannot be read"
             if found:
                 conflicts.append(f"{file.name} {found}")
-    enabled = _read_command(["/usr/bin/gnome-extensions", "list", "--enabled"]).splitlines()
-    if "another-window-session-manager@gmail.com" in enabled:
+    def extensions(state: str) -> list[str]:
+        return _read_command(["/usr/bin/gnome-extensions", "list", f"--{state}"]).splitlines()
+
+    if "another-window-session-manager@gmail.com" in extensions("enabled"):
         conflicts.append("Another Window Session Manager also restores windows")
-    if (compact_workspaces and "activity-workspaces@sagecat.local" in enabled and not _activity_workspaces_managed()):
+    # GNOME turns the overview off while the screen is locked; it then owns nothing.
+    if (compact_workspaces and "activity-workspaces@sagecat.local" in extensions("active")
+            and not _activity_workspaces_managed()):
         conflicts.append("Activity Workspaces owns the workspace row; turn on its managed mode")
     try:  # Without a tmux server there is nothing to ask, and none is started.
         tmux = subprocess.run(["tmux", "show-options", "-gqv", "@continuum-restore"],
