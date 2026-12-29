@@ -15,6 +15,7 @@ from workspace_state.util import CommandError
 
 # The real check; SocialAppTests replaces it so fixture PIDs never read host processes.
 STEAM_GAME = social._steam_game
+STEAM_UPDATER = social._steam_updater
 REAL_RUNNING_APPS = social.running_apps
 STEAM = social.App("steam", "Steam", ("steam",), ("steam_steam",), ("steam",))
 
@@ -41,8 +42,9 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
         self.tray = self.enterContext(patch.object(discord_tray, "show_window", return_value=False))
         # The host's own launchers must never decide a test's outcome.
         self.source = self.enterContext(patch.object(social, "_desktop_source", return_value=Path("/fixture.desktop")))
-        # Fixture PIDs may name any host process; only the dedicated test reads one.
+        # Fixture PIDs may name any host process; only the dedicated tests read one.
         self.enterContext(patch.object(social, "_steam_game", return_value=False))
+        self.enterContext(patch.object(social, "_steam_updater", return_value=False))
         self.enterContext(patch.object(social, "configured_apps", return_value=(*social.APPS, social.TRILIUM, STEAM)))
 
     def launch(self, command, purpose, **options):
@@ -240,11 +242,19 @@ class SocialAppTests(FakeDesktopMixin, unittest.TestCase):
                                    (9, ["/x/steamrt64/steam", "-child-update-ui-socket", "8"])):
                 (root / str(pid)).mkdir()
                 (root / str(pid) / "cmdline").write_bytes("\0".join(arguments).encode() + b"\0")
-            self.assertTrue(social._steam_updater({"pid": 7}, root))
-            self.assertFalse(social._steam_updater({"pid": 8}, root))
-            self.assertFalse(social._steam_updater({"pid": 9}, root))
-            for pid in (10, None, "7", True, 0):
-                self.assertFalse(social._steam_updater({"pid": pid}, root))
+            self.assertTrue(STEAM_UPDATER({"pid": 7}, root))
+            self.assertFalse(STEAM_UPDATER({"pid": 8}, root))
+            self.assertFalse(STEAM_UPDATER({"pid": 9}, root))
+            for pid in (None, "7", True, 0):
+                self.assertFalse(STEAM_UPDATER({"pid": pid}, root))
+
+    def test_a_steam_window_whose_process_has_ended_is_not_the_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "7").mkdir()
+            (root / "7" / "cmdline").write_bytes(b"")  # Ended, but its parent has not collected it yet.
+            self.assertTrue(STEAM_UPDATER({"pid": 7}, root))
+            self.assertTrue(STEAM_UPDATER({"pid": 8}, root))
 
     def test_steam_game_window_is_told_by_its_executable(self):
         steam = social.App("steam", "Steam", ("steam",), ("steam_steam",), ("steam", "steamwebhelper"))
