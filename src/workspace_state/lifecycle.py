@@ -202,6 +202,8 @@ class Controller:
             self.config.workspace(workspace_id)
         notes, failure = [], None
         try:
+            if final:  # Stays true if the power-off stops this save.
+                self.store.write_last_save([], "The power-off save did not finish")
             opened = self.store.opened()
             workspaces = [workspace for key, workspace in self.config.workspaces.items()
                           if key in opened and opened[key].state != "opening" and workspace_id in {None, key}]
