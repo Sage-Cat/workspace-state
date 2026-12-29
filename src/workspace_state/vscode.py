@@ -690,11 +690,12 @@ def capture_vscode(shell: dict, native_window_ids: frozenset[int]) -> dict:
     if {item["shell"]["id"] for item in captured} != {window["id"] for window in before}:
         raise CommandError("VS Code windows changed while capturing; checkpoint not replaced")
     workspaces = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
-    # Identification is temporary; original placement/title precedes any panel.
+    # Identification is temporary; original placement/title precedes any panel. The place is
+    # the one of this save: a window that waits for its move may still stand on another workspace.
     originals = {window["id"]: window for window in before}
     for live in captured:
         window = originals[live["shell"]["id"]]
-        if any(live["shell"].get(key) != window.get(key) for key in ("pid", "workspace")):
+        if live["shell"].get("pid") != window.get("pid"):
             raise CommandError("VS Code native window identity changed while capturing; checkpoint not replaced")
         item = _project(live)
         item["placement"] = {key: copy.deepcopy(window[key]) for key in PLACEMENT_KEYS if key in window}

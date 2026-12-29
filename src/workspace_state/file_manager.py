@@ -177,7 +177,8 @@ def capture_file_manager(shell: dict, native_window_ids: frozenset[int]) -> dict
     if not shell.get("available"):
         raise CommandError("Cannot capture default file manager: GNOME window state is unavailable")
     record = {"provider": "nemo", "desktop_id": "nemo.desktop", "windows": []}
-    expected = {window["id"] for window in matching_windows(shell)} & native_window_ids
+    placed = {window["id"]: window for window in matching_windows(shell)}
+    expected = placed.keys() & native_window_ids
     if not expected:
         return record
     names = {item["index"]: item["name"] for item in shell.get("workspaces", [])}
@@ -185,7 +186,8 @@ def capture_file_manager(shell: dict, native_window_ids: frozenset[int]) -> dict
     if {item["shell"]["id"] for item in windows} != expected:
         raise CommandError("Nemo windows changed while saving; retry the checkpoint")
     for item in windows:
-        window, locations = item["shell"], _saved_locations(item["locations"])
+        # Nemo tells the folders; the place is the one of this save, not where the window waits for it.
+        window, locations = placed[item["shell"]["id"]], _saved_locations(item["locations"])
         placement = {key: window.get(key) for key in PLACEMENT_KEYS}
         placement["workspace_name"] = names.get(window.get("workspace"))
         saved = {"locations": locations, "active_tab": min(item["active_tab"], len(locations) - 1),
