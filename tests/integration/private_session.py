@@ -71,7 +71,7 @@ def bridge_systemd() -> None:
             unit, weight = arguments[4], arguments[5].removeprefix('CPUWeight=')
             (root / 'cgroup' / APP_SLICE / unit / 'cpu.weight').write_text(weight + '\n')
             return answer(arguments)
-        if arguments == ['/usr/bin/gnome-extensions', 'list', '--enabled']:
+        if arguments[:2] == ['/usr/bin/gnome-extensions', 'list'] and arguments[2:] in (['--enabled'], ['--active']):
             return answer(arguments, 'gnome-winctl-v3@sagecat.local\n')
         if arguments[:1] == ['/usr/bin/systemd-run']:
             split = arguments.index('--')
