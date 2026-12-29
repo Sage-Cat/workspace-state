@@ -250,6 +250,36 @@ class ApplyTests(LifecycleMixin, unittest.TestCase):
             self.controller.apply({"study": "parked"})
         self.assertEqual({7}, self.end_app.call_args.args[2])
 
+    def test_a_small_window_on_another_workspace_protects_its_app(self):
+        """GNOME lists dialogs and tool windows apart from the others."""
+        self.show(7, "slack")
+        self.open_session(main="active", study="active")
+        self.stubborn = {7}
+        self.shell["other_windows"] = [
+            {"id": 20, "pid": 1, "workspace": self.index(MAIN), "sticky": False},
+            {"id": 21, "pid": 1, "workspace": self.index(STUDY), "sticky": False},
+            {"id": 22, "pid": 1, "workspace": self.index(MAIN), "sticky": True}]
+        self.controller.apply({"study": "parked"})
+        self.assertEqual([7, 20], [window["id"] for window in self.end_app.call_args.args[1]])
+
+    def test_a_window_that_opens_after_the_save_stays_open(self):
+        self.show(7, "slack")
+        self.open_session(study="active")
+        self.stubborn = {7}
+        save = self.store.save
+
+        def saved(workspaces):
+            self.show(8, "slack", title="New")
+            return save(workspaces)
+
+        with patch.object(self.store, "save", side_effect=saved):
+            report = self.controller.apply({"study": "parked"})
+        self.assertEqual({"Slack stays open: it opened after the save", "Slack stays open"},
+                         set(self.row(report, self.study)["notes"]))
+        self.assertEqual([7], self.closed)
+        self.assertEqual({7}, self.end_app.call_args.args[2])  # The new window protects its app.
+        self.assertIn(STUDY, self.names())
+
     def test_an_external_app_is_left_open_with_a_line(self):
         self.study = replace(self.study, external_app_ids=("viewer",))
         self.config.workspaces["study"] = self.study
@@ -530,6 +560,14 @@ class SaveTests(LifecycleMixin, unittest.TestCase):
         with patch.object(self.store, "save", side_effect=OSError("disk is full")):
             self.assertEqual("disk is full", self.controller.checkpoint(final=True)["error"])
         self.assertEqual("disk is full", self.store.last_save()["error"])
+
+    def test_a_final_save_that_is_stopped_is_red_at_the_next_login(self):
+        self.open_session(study="active")
+        with patch.object(self.store, "save", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.controller.checkpoint(final=True)
+        self.assertEqual("The power-off save did not finish", self.store.last_save()["error"])
+        self.controller.checkpoint(final=True)
+        self.assertIsNone(self.store.last_save()["error"])
 
     def test_the_periodic_save_gives_way_to_the_final_one(self):
         self.show(7, "slack", STUDY)

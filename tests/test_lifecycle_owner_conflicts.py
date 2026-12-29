@@ -38,6 +38,21 @@ class ActivityOwnerTests(TestCase):
                             self.assertIn("Activity Workspaces owns", compact[0])
                         self.assertEqual(lifecycle.owner_conflicts(), [])
 
+    def test_an_overview_that_gnome_turned_off_owns_nothing(self):
+        """The locked screen turns it off, and it stays in the list of enabled extensions."""
+        def read(argv):
+            if argv[0].endswith("systemctl"):
+                return "Id=a.service\nActiveState=inactive\nUnitFileState=linked\nJob=\n"
+            if argv[0].endswith("gnome-extensions"):
+                return "activity-workspaces@sagecat.local\n" if "--enabled" in argv else ""
+            raise StateError("no running service")
+
+        with TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"XDG_CONFIG_HOME": directory, "XDG_DATA_HOME": directory}
+        ), patch.object(lifecycle.subprocess, "run", return_value=Mock(returncode=1)), \
+                patch.object(lifecycle, "_read_command", side_effect=read):
+            self.assertEqual([], lifecycle.owner_conflicts(compact_workspaces=True))
+
     def test_every_competing_owner_is_named(self):
         with TemporaryDirectory() as directory, patch.dict(
             "os.environ", {"XDG_CONFIG_HOME": directory, "XDG_DATA_HOME": directory}

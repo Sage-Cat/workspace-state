@@ -54,12 +54,25 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         self.vscode.side_effect = CommandError("no answer")
         self.shell["windows"][0]["workspace"] = self.index(GAMES)
         self.shell["windows"][1]["monitor_identity"] = {"connector": "DP-1"}
-        self.assertEqual(["Study: VS Code: 1 window keeps the content of the previous save",
-                          "Games: VS Code: 1 window was not saved"], self.checkpoint())
-        self.assertEqual({"thesis": STUDY}, self.folders())
+        for _ in range(2):  # The second save takes the moved window from the workspace where it is now.
+            self.assertEqual(["Study: VS Code: 1 window keeps the content of the previous save",
+                              "Games: VS Code: 1 window keeps the content of the previous save"], self.checkpoint())
+            self.assertEqual({"thesis": STUDY}, self.folders())
+            self.assertEqual({"notes": GAMES}, self.folders(self.games))
         snapshot = self.store.recipe(self.study, self.store.read(self.study)["checkpoint"])
         self.assertEqual({"connector": "DP-1"}, snapshot["vscode"]["windows"][0]["placement"]["monitor_identity"])
         self.checkpoint()
+        self.assertEqual({"thesis": STUDY}, self.folders())
+
+    def test_a_window_that_moved_to_a_workspace_saved_alone_is_there_once(self):
+        self.two_editors()
+        self.shell["windows"][0]["workspace"] = self.index(GAMES)
+        self.checkpoint(workspace_id="games")
+        self.vscode.side_effect = CommandError("no answer")
+        self.checkpoint(workspace_id="games")
+        self.assertEqual({"notes": GAMES}, self.folders(self.games))
+        self.checkpoint()
+        self.assertEqual({"notes": GAMES}, self.folders(self.games))
         self.assertEqual({"thesis": STUDY}, self.folders())
 
     def test_an_app_that_never_ends_its_answer_is_not_waited_for(self):
@@ -134,6 +147,14 @@ class SaveContentTests(LifecycleMixin, unittest.TestCase):
         self.assertEqual([], self.store.last_save()["notes"])
         with patch.object(lifecycle_kitty, "capture", return_value=({"version": 1, "windows": []}, {11: "busy"})):
             self.assertEqual(["Study: Kitty: 1 window keeps the content of the previous save"], self.checkpoint())
+
+    def test_a_known_app_can_be_left_out_too(self):
+        self.config.workspaces["study"] = replace(self.study, external_app_ids=("slack",))
+        self.show(7, "slack")["app_id"] = "slack"
+        self.show(8, "viber")
+        self.open_session(study="active")
+        self.assertEqual({"viber": 1}, self.saved(self.study))
+        self.assertEqual([], self.store.last_save()["notes"])
 
     def test_a_minimized_window_is_saved_minimized(self):
         self.show(7, "slack", state="minimized")

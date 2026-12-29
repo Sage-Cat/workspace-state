@@ -88,6 +88,18 @@ class FileManagerTests(unittest.TestCase):
             window, = file_manager.capture_file_manager(shell, frozenset({10}))["windows"]
         self.assertEqual((window["locations"], window["active_tab"]), (["file:///tmp/notes"], 0))
 
+    def test_a_window_that_waits_for_its_place_is_saved_with_that_place(self):
+        settled = {**layout(), "workspace": 0, "id": 10, "app_id": "nemo", "pid": 42}
+        shell = {"available": True, "workspaces": [{"index": 0, "name": "Work"}], "windows": [settled]}
+        meanwhile = {**settled, "geometry": {"x": 5, "y": 6, "width": 70, "height": 80},
+                     "geometry_relative": {"x": 5, "y": 6, "width": 70, "height": 80}, "state": "maximized"}
+        shown = [{"id": 10, "locations": ["file:///tmp/notes"], "active_tab": 0, "complete": True,
+                  "shell": meanwhile, "pid": 42}]
+        with patch.object(file_manager._LiveWindows, "get", return_value=shown):
+            window, = file_manager.capture_file_manager(shell, frozenset({10}))["windows"]
+        self.assertEqual({key: window["placement"][key] for key in ("geometry", "geometry_relative", "state")},
+                         {key: settled[key] for key in ("geometry", "geometry_relative", "state")})
+
 
 class FileManagerRestoreTests(FakeDesktopMixin, unittest.TestCase):
     def setUp(self):

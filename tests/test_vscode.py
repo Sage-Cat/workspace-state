@@ -80,6 +80,15 @@ class VscodeTests(unittest.TestCase):
         self.assertEqual(saved["windows"][0]["product"], "codium")
         self.assertEqual(saved["windows"][0]["_native_id"], 3)
 
+    def test_a_window_that_waits_for_its_move_is_captured_where_it_will_be(self):
+        native = {**PLACEMENT, "id": 3, "pid": 123, "app_id": "code", "workspace": 0}
+        state = {**project(), "instance": "one", "shell": native}
+        shell = {"available": True, "windows": [{**native, "workspace": 1}],
+                 "workspaces": [{"index": 0, "name": "Work"}, {"index": 1, "name": "Study"}]}
+        with patch.object(vscode._LiveWindows, "get", return_value=[state]):
+            saved = vscode.capture_vscode(shell, frozenset({3}))
+        self.assertEqual("Study", saved["windows"][0]["placement"]["workspace_name"])
+
     def test_codium_refuses_an_alias_of_a_live_code_user_data_scope(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "profile"

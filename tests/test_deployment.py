@@ -588,17 +588,17 @@ install = [{source="chrome-extension/*", target="{data}/workspace-state/chrome-e
         first = self.stage()
         release.install(first['revision'], self.locations)
         (self.locations.runtime / 'workspace-state').mkdir(parents=True)
-        (self.locations.runtime / 'workspace-state/current-operation.json').write_text(json.dumps({'operation_context': {'operation_id': 'exact'}}))
+        (self.locations.runtime / 'workspace-state/login-hud-status.json').write_text(json.dumps({'operation_context': {'operation_id': 'exact'}}))
         checkpoint = self.locations.data / 'workspace-state/snapshots/current.json'
         checkpoint.parent.mkdir(parents=True)
-        checkpoint.write_text('{"version":5}')
+        checkpoint.write_text('damaged')  # The older commands left it; nothing but the migration reads it.
         reader = lambda spec: {'build': {'revision': 'development'}, 'capabilities': []}
         unknown = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=reader)
         self.assertTrue(unknown['components'][0]['pending_activation'])
         self.assertIsNone(unknown['components'][0]['running_revision'])
         self.assertEqual(unknown['components'][0]['missing_capabilities'], ['runtime_build'])
         self.assertEqual(unknown['operation_context'], {'operation_id': 'exact'})
-        self.assertEqual(unknown['checkpoint_version'], 5)
+        self.assertEqual(unknown['diagnostic_errors'], {})
         reader = lambda spec: {'build': {'revision': first['revision']}, 'capabilities': ['runtime_build']}
         known = release.doctor(self.manifest, self.source.parent, self.locations, runtime_reader=reader)
         self.assertFalse(known['components'][0]['pending_activation'])
