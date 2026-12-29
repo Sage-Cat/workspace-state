@@ -348,7 +348,8 @@ def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> b
     """Whether Steam's update process, not the client, draws this window.
 
     Steam installs a pending update in a window of its own, also titled Steam,
-    then closes it and starts the client, which draws the main window.
+    then closes it and starts the client, which draws the main window. A window
+    whose process has ended is about to close, so it is not the client's either.
     """
     pid = window.get("pid")
     if type(pid) is not int or pid <= 0:
@@ -357,9 +358,10 @@ def _steam_updater(window: dict[str, Any], proc_root: Path = Path("/proc")) -> b
     try:
         if process.stat().st_uid != os.getuid():
             return False
-        return STEAM_UPDATE_UI in (process / "cmdline").read_bytes().split(b"\0")
+        command = (process / "cmdline").read_bytes()
     except OSError:
-        return False
+        return True
+    return not command or STEAM_UPDATE_UI in command.split(b"\0")
 
 
 def updater(app: App, window: dict[str, Any]) -> bool:
