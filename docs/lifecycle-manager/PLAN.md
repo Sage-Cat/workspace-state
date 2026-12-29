@@ -130,12 +130,12 @@ The calls for one placement, in this order:
 | Saved state | Calls |
 |---|---|
 | normal | leave minimized, fullscreen or maximized if the window is in it, `change_workspace`, `move_to_monitor`, `move_resize_frame` |
-| maximized | as normal with the saved normal rectangle, then `maximize` |
+| maximized | as normal with the whole work area, then `maximize`; a window that has to grow first draws its full size |
 | fullscreen | as normal with the saved normal rectangle, then `make_fullscreen` |
 | minimized | as normal, then `minimize` |
 
-They are issued in one turn, without a wait between them, and also for a window
-on a hidden workspace. No call activates, raises or focuses a window.
+They are issued in one turn, also for a window on a hidden workspace. Only a
+growing window gets its `maximize` later, when its app has drawn the full size. No call activates, raises or focuses a window.
 
 **Pending target.** A window on a hidden workspace often takes its size only when
 it is first shown. So the mover keeps the target of a move until the window has
@@ -288,7 +288,7 @@ X11 programs. X5 was read from the journal of real power-offs.
 | X1 | When can a new window get a hidden workspace, so that it is never drawn on the active one? How does the mover tell a window that you open yourself? | **At its first size, for every app.** GNOME shows the window only afterwards; no restored window was drawn on the active workspace or took the focus, whether it was started plainly or with `gtk-launch`. A window that you open from the dock or with the app's own shortcut (Ctrl+N) has by then emitted `notify::user-time`; it stayed on the active workspace and got the focus. Held at the app name instead, it took the view to the hidden workspace. Alacritty, VSCodium from the dock and X11 programs do not redeem the launch token in time, so GNOME cannot tell and they are held; the view does not change |
 | X2 | Can a restored window appear on the active workspace without taking the focus? | **Yes, with `focus-new-windows` set to `strict`** from just before its first show until its `shown` signal, 1 to 600 ms. If it stays `strict` for longer, apps started from the dock get no focus either |
 | X3 | Does a window on a hidden workspace take its size before it is first shown? | **Chrome and VSCodium often, the others only when shown.** The request can be issued at once either way; every window was right when its workspace was shown. It has to wait until GNOME has placed the window itself: a move at the first size change was overwritten for every app |
-| X4 | Do the four call sequences work on every monitor? Is a wait needed before `maximize`? Does automatic maximizing interfere? | **They work without a wait,** for all apps, on both other monitors, for windows on hidden workspaces and on the active one. A large normal window stays normal |
+| X4 | Do the four call sequences work on every monitor? Is a wait needed before `maximize`? Does automatic maximizing interfere? | **They work without a wait,** for all apps, on both other monitors, for windows on hidden workspaces and on the active one. A large normal window stays normal. Later finding: an app without hardware acceleration that has just started and has to grow keeps the clickable area of its old size, so `maximize` follows its first full-size drawing |
 | X5 | Do GNOME Shell and the companions still answer when the session ends, which apps have quit, how long does a save take? | **Everything still answers and no app has quit.** The save starts at GNOME's query, before anything is stopped. On 25 December it saved six workspaces completely in 1.0 s; earlier ones took 0.2 to 2.3 s |
 
 ## Milestones
