@@ -1342,8 +1342,6 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
                             'instances', 'mixed_builds', 'activation_pending', 'enabled', 'enable_epoch', 'recovery_pending', 'pid', 'login_key'}}})
     runtime_root = (locations.runtime or locations.state / 'runtime') / 'workspace-state'
     status = _diagnostic_json(runtime_root / 'login-hud-status.json')
-    operation = _diagnostic_json(runtime_root / 'current-operation.json')
-    checkpoint = _diagnostic_json(locations.data / 'workspace-state/snapshots/current.json')
     changed = _changed_bindings(state, locations)
     masked = _preserved_unit_masks(state, locations)
     # The receipt is installation.json: a direct install records itself as applied,
@@ -1366,10 +1364,9 @@ def doctor(manifest_path: Path, source_root: Path, locations: Locations,
             'stored_releases': sum(1 for path in locations.releases.glob('r-*') if _REVISION.fullmatch(path.name)) if locations.releases.is_dir() else 0,
             'backup_directories': sum(1 for _ in (locations.releases / 'backups').iterdir()) if (locations.releases / 'backups').is_dir() else 0,
             'chrome_registration': _chrome_registration(locations),
-            'operation_context': operation.get('operation_context', status.get('operation_context')), 'operation_state': status.get('operation_state'),
-            'checkpoint_version': checkpoint.get('version'),
+            'operation_context': status.get('operation_context'), 'operation_state': status.get('operation_state'),
             'diagnostic_errors': {name: value['_read_error'] for name, value in
-                                  {'installation': state, 'status': status, 'operation': operation, 'checkpoint': checkpoint}.items() if '_read_error' in value}, 'activation': ('release installation scheduled for next graphical login; current session is not restarted'
+                                  {'installation': state, 'status': status}.items() if '_read_error' in value}, 'activation': ('release installation scheduled for next graphical login; current session is not restarted'
                                                  if pending and pending.get('state') != 'applied' else
                                                  'release installation applied; component running revisions must be checked separately' if applied else
                                                  'no release installation scheduled; runtime reload or next login may still be needed')}
