@@ -163,11 +163,10 @@ def _read_terminals(shell: dict[str, Any], names: list[str]) -> dict[str, Any]:
 
 
 def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | None],
-               check: Callable[[], None]) -> tuple[dict[str, Any], set[int], set[str]]:
+               check: Callable[[], None]) -> tuple[dict[str, Any], set[int]]:
     """Ask every app once and at the same time for its windows.
 
-    Return what they answered, the windows that hold nothing to save, and the
-    parts of the snapshot whose app did not answer in time.
+    Return what they answered and the windows that hold nothing to save.
     """
     ids: dict[str, set[int]] = {}
     for window_id, key in wanted.items():
@@ -187,12 +186,11 @@ def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | 
             window["id"]: window for window in shell["windows"] if window["id"] in ids["kitty_dashboards"]}),
     }
     jobs = {category: job for category, job in jobs.items() if category in ids}
-    snapshot, empty, silent = _empty(shell, names), set(), set(jobs)
+    snapshot, empty = _empty(shell, names), set()
     for category, answer, error in steps.side_by_side(jobs, check, steps.READ_SECONDS):
         if error is not None:
             print(f"wsctl: {LABELS.get(category, category)} was not read: {error}", flush=True)
             continue
-        silent.discard(category)
         if category == "terminals":
             snapshot.update({key: value for key, value in answer.items() if key not in {"version", "created_at"}})
         elif category == "browsers":
@@ -202,7 +200,7 @@ def _read_apps(shell: dict[str, Any], names: list[str], wanted: dict[int, Key | 
             empty = ids[category] - set(problems) - {item["_native_id"] for item in snapshot[category]["windows"]}
         else:
             snapshot[category] = answer
-    return snapshot, empty, silent
+    return snapshot, empty
 
 
 def _only(snapshot: dict[str, Any], window_ids: Collection[int]) -> dict[str, Any]:
@@ -282,7 +280,7 @@ def save(shell: dict[str, Any], workspaces: Collection[Workspace],
                              if names[native[window_id]["workspace"]] == workspace.name
                              and not native[window_id].get("sticky")
                              and not external(workspace, native[window_id])} for workspace in workspaces}
-    read, empty, silent = _read_apps(shell, names, {
+    read, empty = _read_apps(shell, names, {
         window_id: key for windows in places.values() for window_id, key in windows.items()}, check)
     result = {}
     for workspace in workspaces:

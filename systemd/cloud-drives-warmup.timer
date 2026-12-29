@@ -1,5 +1,5 @@
 [Unit]
-Description=Verify cloud-drive mounts after workspace restore and periodically
+Description=Verify cloud-drive mounts after login and periodically
 
 [Timer]
 OnActiveSec=15s

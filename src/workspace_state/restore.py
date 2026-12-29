@@ -44,7 +44,7 @@ def _dashboard_launch(pane: dict[str, Any]) -> list[str] | None:
     try:
         return dashboard_command(pane["agent_deck"])
     except AgentDeckError:
-        # The tab still opens as a shell; the missing dashboard is reported.
+        # The tab still opens, as a shell.
         return None
 
 

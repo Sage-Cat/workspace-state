@@ -10,7 +10,7 @@ from .checkpoint import migrate
 
 
 class StateBusy(RuntimeError):
-    """Another save holds the state lock and the caller chose not to wait."""
+    """Another procedure still runs after the time that the caller waits for it."""
 
 
 def validate(snapshot: dict[str, Any]) -> None:

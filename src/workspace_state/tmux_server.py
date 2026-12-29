@@ -3,7 +3,7 @@
 wsctl alone owns the tmux layout, and the server outlives whichever process
 happened to create the first session. A server started inside the restore
 worker's transient unit would die with that unit's `RuntimeMaxSec`, and one
-started from the session agent would hang on the agent's cgroup. The first
+started from a terminal window would die with that window's scope. The first
 session of a login is therefore created through `systemd-run --user --scope`.
 """
 from __future__ import annotations
