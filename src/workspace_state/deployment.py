@@ -639,7 +639,8 @@ def install(revision: str, locations: Locations, *, profiles: tuple[str, ...] = 
                     if target not in old_bindings and backup is not None:
                         originals[target] = str(backup)
                     _symlink(path, bindings[target])
-                elif target in originals:
+                # An older copy of wsctl itself must not come back with a removed command.
+                elif target in originals and not path.name.startswith('wsctl'):
                     original = Path(originals.pop(target))
                     if original.is_symlink():
                         _symlink(path, os.readlink(original))
