@@ -320,8 +320,8 @@ class Controller:
             if login:
                 _wait_for_monitors(desk, saves.values())
             present = {window["id"] for window in desk.shell()["windows"]} if park else set()
-            self._save_and_leave(report, park, desk)
             self._add_slots(desk, saves)
+            self._save_and_leave(report, park, desk)
             self._open_and_close(report, desk, park, present, {
                 workspace: (start[workspace], saves[workspace]) for workspace in saves}, windows)
         except Stopped:
