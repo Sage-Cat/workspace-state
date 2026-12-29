@@ -491,7 +491,9 @@ class Store:
             self._write_opened({key: item for key, item in self.opened().items() if key not in identifiers})
 
     def save(self, workspaces: dict[Workspace, tuple[dict, dict[int, int], list[str]]]) -> dict[str, str]:
-        """Write all workspaces of one save, each as (snapshot, windows, services), unless one was parked meanwhile.
+        """Write all workspaces of one save, each as (snapshot, windows, services).
+
+        One that was parked or takes an older save meanwhile keeps what it has.
 
         Return why a workspace could not be saved; the others are saved all the same.
         """
@@ -499,7 +501,7 @@ class Store:
         with self.lock():
             opened = self.opened()
             for workspace, (snapshot, windows, services) in workspaces.items():
-                if workspace.id not in opened:
+                if workspace.id not in opened or opened[workspace.id].state == "opening":
                     continue
                 try:
                     state = {**self.read(workspace), "services": services, "saved_at": snapshot["created_at"]}
