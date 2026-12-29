@@ -16,7 +16,11 @@ GLib = session.GLib
 
 def _check_enabled() -> bool:
     """A read-only condition shared by the lifecycle user services."""
-    if lifecycle_store.configured():
+    try:
+        if lifecycle_store.configured():
+            return True
+    except lifecycle_store.StateError as error:  # The services run, so that wsctl shows this as its red result.
+        print(f"wsctl: {error}", file=sys.stderr, flush=True)
         return True
     print("wsctl: lifecycle mode is disabled", flush=True)
     return False
