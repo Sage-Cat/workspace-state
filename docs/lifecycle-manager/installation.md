@@ -115,8 +115,20 @@ Before you schedule the release:
 
 After the upgrade `systemctl --user is-enabled wsctl-alerts.timer` must say
 `enabled`; enable the timer if you want the scans. Links of
-removed units under `*.target.wants/` do nothing; `systemctl --user disable
-wsctl-alerts.service` removes the one of the alerts service.
+removed units under `*.target.wants/` do nothing. An older release also left such a
+link for `wsctl-alerts.service`; remove only the link:
+
+```sh
+rm -f ~/.config/systemd/user/*.target.wants/wsctl-alerts.service
+```
+
+Never use `systemctl --user disable` for a unit of this package. On systemd 255 it
+also removes the unit file itself, and the next upgrade or rollback then refuses to
+start.
+
+A source installation (`make install-dev` or `make install-session`) has no list of
+its files, so nothing removes the older units there: run `make uninstall` once before
+the upgrade.
 
 ## Preserve the migration input
 
@@ -325,11 +337,13 @@ changed since migration, including parked workspaces with no running windows.
 Older lifecycle releases may prune history differently. Keep the complete private backup when downgrading.
 
 Identify the previous configuration and verified release revision. At an
-authorized offline graphical-session boundary, disable the new restore
-service:
+authorized offline graphical-session boundary, turn the new restore service off by
+its link alone, because `systemctl --user disable` also removes the unit file that the
+rollback expects:
 
 ```sh
-systemctl --user disable wsctl-lifecycle-restore.service
+rm ~/.config/systemd/user/graphical-session.target.wants/wsctl-lifecycle-restore.service
+systemctl --user daemon-reload
 ```
 
 Set lifecycle mode back to `enabled = false`. Verify that the previous
