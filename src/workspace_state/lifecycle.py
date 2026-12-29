@@ -319,10 +319,11 @@ class Controller:
             saves = self._saves_to_open(report, start)
             if login:
                 _wait_for_monitors(desk, saves.values())
+            present = {window["id"] for window in desk.shell()["windows"]} if park else set()
             self._save_and_leave(report, park, desk)
             self._add_slots(desk, saves)
-            self._open_and_close(
-                report, desk, park, {workspace: (start[workspace], saves[workspace]) for workspace in saves}, windows)
+            self._open_and_close(report, desk, park, present, {
+                workspace: (start[workspace], saves[workspace]) for workspace in saves}, windows)
         except Stopped:
             self._stay_as_they_are(start, windows)
             raise
@@ -403,14 +404,17 @@ class Controller:
         desktop.edit_workspaces(shell, order=[item.name for item in self.config.workspaces.values()], remove=[
             item.name for key, item in self.config.workspaces.items() if key not in opened and item.name in present])
 
-    def _open_and_close(self, report: Report, desk: steps.Desktop, park: Collection[Workspace],
+    def _open_and_close(self, report: Report, desk: steps.Desktop, park: Collection[Workspace], present: set[int],
                         start: dict[Workspace, tuple[str, dict]], windows: dict[Workspace, dict[int, int]]) -> None:
-        """Every window is a job of its own, and all of them run at the same time."""
+        """Every window is a job of its own, and all of them run at the same time.
+
+        Only a window that was `present` before the save closes: a newer one may not be in it.
+        """
         shell, jobs, rows = desk.shell(), {}, []
         leaving = {window_id: (workspace, window) for workspace in park
-                   for window_id, window in _leaving(shell, workspace).items()}
+                   for window_id, window in _leaving(shell, workspace).items() if window_id in present}
         closing = {window_id: window for window_id, (_, window) in leaving.items()}
-        kept: set[int] = set()
+        kept = {window_id for workspace in park for window_id in _leaving(shell, workspace)} - leaving.keys()
         for window_id, (workspace, window) in leaving.items():
             desk.claim(window_id)
             jobs[workspace, "close", window_id] = partial(
@@ -418,8 +422,8 @@ class Controller:
         for workspace in park:
             for window in _on(shell, workspace):
                 if window["id"] not in leaving:
-                    report.update(workspace.id, note=f"{lifecycle_save.label(window)} stays open: "
-                                                     "external_app_ids excludes it")
+                    reason = "external_app_ids excludes it" if window["id"] in present else "it opened after the save"
+                    report.update(workspace.id, note=f"{lifecycle_save.label(window)} stays open: {reason}")
         for workspace in park:
             if self._applications(workspace):
                 jobs[workspace, "stop", None] = partial(runtime.stop_all, workspace)
@@ -500,8 +504,11 @@ class Controller:
                 raise NotDone(f"{label} stays open: {refused}")
 
             def end() -> bool:
-                shell = desk.shell()
-                return lifecycle_force.end_app(window, shell["windows"], {
+                shell, names = desk.shell(), {other.name for other in park}
+                parked = {slot["index"] for slot in shell["workspaces"] if slot["name"] in names}
+                small = [item for item in shell["other_windows"]  # Dialogs and tool windows.
+                         if not item["sticky"] and item["workspace"] not in parked]
+                return lifecycle_force.end_app(window, [*shell["windows"], *small], {
                     window_id for other in park for window_id in _leaving(shell, other)} - kept)
 
             # The windows of one app share its end.
