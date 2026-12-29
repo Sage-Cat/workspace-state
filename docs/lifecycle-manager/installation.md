@@ -112,14 +112,28 @@ Before you schedule the release:
    `make install-session` wrote such a file for every drive, and the installer
    leaves it alone: remove `*.d/50-workspace-restore.conf` under
    `~/.config/systemd/user` yourself.
+4. If `host.toml` lists drives, let systemd start them at login. The removed
+   `wsctl-login-finalize.service` did that, and an older `make install-session` turned
+   their own start off. Without this step the folders are missing at login, and the
+   next save leaves out the windows that show them:
+
+   ```sh
+   systemctl --user enable cloud-drives-warmup.timer \
+     $(~/.local/bin/wsctl-python workspace_state.host_config units)
+   ```
+
+   A drive that another unit of yours starts needs nothing.
 
 After the upgrade `systemctl --user is-enabled wsctl-alerts.timer` must say
 `enabled`; enable the timer if you want the scans. Links of
-removed units under `*.target.wants/` do nothing. An older release also left such a
-link for `wsctl-alerts.service`; remove only the link:
+removed units under `*.target.wants/` do nothing, but after a rollback they start the
+older units again, and the lifecycle login then refuses to run beside them. An older
+release also left such a link for `wsctl-alerts.service`. Remove only the links:
 
 ```sh
-rm -f ~/.config/systemd/user/*.target.wants/wsctl-alerts.service
+cd ~/.config/systemd/user
+rm -f *.target.wants/wsctl-{alerts,gnome-session,login-finalize,tmux-shutdown}.service
+rm -f *.target.wants/wsctl-checkpoint.timer
 ```
 
 Never use `systemctl --user disable` for a unit of this package. On systemd 255 it
