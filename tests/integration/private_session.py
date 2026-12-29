@@ -172,10 +172,17 @@ class Session:
 
     def arrangement(self, app: str = '') -> dict[int, tuple]:
         """Where each window is, after its workspace has been shown."""
+        def taken(index):
+            waiting = [item['id'] for item in self.windows(app) if item['workspace'] == index
+                       and item['state'] != 'minimized' and 'target' in item]
+            # A window behind another one draws, and takes its place, only when it is seen.
+            if waiting:
+                self.control('raise', id=waiting[0])
+            return not waiting
+
         for index in range(len(self.state()['workspaces'])):
             self.control('activate', workspace=index)
-            self.until(lambda: not [item for item in self.windows(app) if item['workspace'] == index
-                                    and item['state'] != 'minimized' and 'target' in item], timeout=10)
+            self.until(lambda: taken(index))
             time.sleep(.3)
         self.control('activate', workspace=0)
         shell = self.state()

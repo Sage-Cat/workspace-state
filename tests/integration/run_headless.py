@@ -58,6 +58,8 @@ TEST_METHOD = '''
         else if (request.action === 'focus-title')
             global.display.list_all_windows().find(item => item.get_title() === request.title)
                 .activate(global.get_current_time());
+        else if (request.action === 'raise')
+            global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id).raise();
         else if (request.action === 'unminimize')
             global.display.list_all_windows().find(item => item.get_stable_sequence() === request.id).unminimize();
         else if (request.action === 'move-to-monitor')
