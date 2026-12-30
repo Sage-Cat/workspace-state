@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const localStorage = {};
 let windows = [];
 let nativeGroups = [];
+let closedWindows = [];
 let nextWindowId = 100;
 let nextTabId = 1000;
 let failUrl = null;
@@ -75,6 +76,23 @@ const chrome = {
             windows = windows.filter(window => window.id !== id);
         },
     },
+    sessions: {
+        getRecentlyClosed: async () => [{tab: {url: 'https://example.test/closed'}},
+            ...closedWindows.map(window => ({window: structuredClone(window)}))],
+        // A tab in a group opens at the address that the group kept.
+        restore: async sessionId => {
+            const closed = closedWindows.find(window => window.sessionId === sessionId);
+            if (!closed)
+                throw new Error('No such closed window');
+            closedWindows = closedWindows.filter(window => window !== closed);
+            const window = chromeWindow(nextWindowId++, []);
+            window.tabs = closed.tabs.map((tab, index) => ({...chromeWindow(window.id, [tab.url]).tabs[0],
+                index, active: index === 0, pinned: tab.pinned, groupId: tab.kept ? 7 : -1,
+                ...tab.kept && {url: '', pendingUrl: tab.kept}}));
+            windows.push(window);
+            return {window: structuredClone(window)};
+        },
+    },
     tabGroups: {
         query: async ({windowId}) => nativeGroups.filter(group => group.windowId === windowId),
         update: async (id, changes) => Object.assign(nativeGroups.find(group => group.id === id), changes),
@@ -107,7 +125,7 @@ const chrome = {
                 index: window.tabs.length, active: false};
             navigate(tab, data.url);
             Object.assign(tab, {status: 'loading', pinned: Boolean(data.pinned)});
-            if (data.active) {
+            if (data.active ?? true) {
                 window.tabs.forEach(item => { item.active = false; });
                 tab.active = true;
             }
@@ -127,6 +145,7 @@ function reset() {
         delete localStorage[key];
     windows = [];
     nativeGroups = [];
+    closedWindows = [];
     createdWindows.length = 0;
     failUrl = null;
 }
@@ -188,12 +207,54 @@ async function testCaptureShowsWhichWindowIsNotFinished() {
     assert.deepEqual((await urls())[1], savedWindow().tabs.map(tab => tab.url));
 }
 
-async function testRestoreAdoptsTheStartWindow() {
+function closedWindow(sessionId, changes = {}) {
+    return {sessionId, tabs: savedWindow().tabs.map(({url, pinned = false}) => ({url, pinned})), ...changes};
+}
+
+async function testTheWindowThatChromeClosedComesBack() {
     reset();
-    windows = [chromeWindow(5, [MARKER])];
-    assert.equal((await restore(savedWindow())).window_id, 5);
+    const [one, two, three] = closedWindow('x').tabs;
+    closedWindows = [closedWindow('shorter', {tabs: [one, two]}),
+        closedWindow('unpinned', {tabs: [{...one, pinned: false}, two, three]}),
+        closedWindow('elsewhere', {tabs: [one, two, {...three, url: 'https://example.test/other'}]}),
+        closedWindow('last', {tabs: [one, {...two, kept: 'https://example.test/older'}, {...three, kept: three.url}]}),
+        closedWindow('before')];
+    const {window_id: id} = await restore(savedWindow());
+    assert.deepEqual(closedWindows.map(window => window.sessionId), ['shorter', 'unpinned', 'elsewhere', 'before']);
+    const [window] = windows;
+    assert.equal(window.id, id);
     assert.equal(createdWindows.length, 0);
-    assert.equal(windows[0].tabs.length, 4);
+    assert.equal(nativeGroups.length, 0, 'no group is made anew');
+    assert.deepEqual(window.tabs.map(tab => [tab.url || tab.pendingUrl, tab.active]),
+        [...savedWindow().tabs.map(tab => [tab.url, false]), [MARKER, true]], 'the saved addresses, and the marker shown');
+    await finish();
+    assert.deepEqual(window.tabs.map(tab => [tab.url || tab.pendingUrl, tab.active]),
+        savedWindow().tabs.map(tab => [tab.url, Boolean(tab.active)]));
+}
+
+async function testTwoWindowsThatLookTheSameTakeOneClosedWindowEach() {
+    reset();
+    closedWindows = [closedWindow('first twin'), closedWindow('second twin')];
+    const answers = await Promise.all([restore(savedWindow()), restore(savedWindow(), 'b'.repeat(32))]);
+    assert.notEqual(answers[0].window_id, answers[1].window_id);
+    assert.deepEqual([closedWindows.length, createdWindows.length], [0, 0]);
+}
+
+async function testTheStartWindowGoesWithThePinnedTabsThatChromeAdded() {
+    reset();
+    const start = chromeWindow(5, ['https://example.test/one', MARKER]);
+    start.tabs[0].pinned = true;
+    windows = [start, chromeWindow(6, ['https://example.test/open'])];
+    assert.deepEqual([...await context.listBrowserWindows()].map(window => [...window.tabs]),
+        [[MARKER], ['https://example.test/open']]);
+    const {windows: captured} = await context.dispatch({action: 'capture'});
+    assert.deepEqual([...captured[0].tabs].map(tab => tab.url), [MARKER], 'a save leaves it out');
+    await finish({start: true});
+    assert.deepEqual(windows.map(window => window.id), [6]);
+    // A Chrome that brings its own windows back may show the marker in one of them.
+    windows = [chromeWindow(5, ['https://example.test/one', 'https://example.test/two', MARKER])];
+    await finish({start: true});
+    assert.deepEqual(windows[0].tabs.map(tab => tab.url), ['https://example.test/one', 'https://example.test/two']);
 }
 
 async function testRefusedAddressKeepsItsPlace() {
@@ -326,7 +387,9 @@ async function testInstalledBuildActivation() {
 async function main() {
     await testRestoreAnswersBeforePagesLoad();
     await testCaptureShowsWhichWindowIsNotFinished();
-    await testRestoreAdoptsTheStartWindow();
+    await testTheWindowThatChromeClosedComesBack();
+    await testTwoWindowsThatLookTheSameTakeOneClosedWindowEach();
+    await testTheStartWindowGoesWithThePinnedTabsThatChromeAdded();
     await testRefusedAddressKeepsItsPlace();
     await testPopupTakesItsPageWhenFinished();
     await testRestoreNeedsATokenAndTabs();

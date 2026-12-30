@@ -98,6 +98,13 @@ class Chrome:
         return result['result'].get('value')
 
 
+PAGE = '<!doctype html><title>The same title</title>Fixture'
+# Left at its second address, this page tells by its history whether Chrome
+# brought its own window back or opened the address anew.
+ANEW = 'Opened anew'
+KEPT = f"{PAGE}<script>if (location.hash && history.length < 2) document.title = '{ANEW}';</script>"
+
+
 class Silent(BaseHTTPRequestHandler):
     """A page that never finishes loading."""
 
@@ -139,15 +146,16 @@ class Apps(Session):
         nemo.mkdir(parents=True)
         shutil.copy(REPOSITORY / 'nemo-extension/wsctl_nemo_bridge.py', nemo)
 
-    def content(self) -> dict[str, list]:
-        """What the apps show, from a save of every workspace."""
+    def content(self) -> tuple[dict[str, list], bool]:
+        """What the apps show, from a save of every workspace, and whether Chrome opened a page anew."""
         saved = self.lifecycle('checkpoint')
         assert saved == {'notes': [], 'error': None}, saved
-        result = {}
+        result, anew = {}, False
         for key in ('one', 'two', 'three'):
             folder = self.data / 'lifecycle' / key
             digest = json.loads((folder / 'state.json').read_text())['checkpoint']
-            snapshot = json.loads((folder / f'checkpoints/{digest}.json').read_text())
+            snapshot = json.loads((folder / f'checkpoints/{digest}.json').read_text())['snapshot']
+            anew |= ANEW in json.dumps(snapshot)
             result[key] = sorted(map(json.dumps, [
                 *[[window.get('type'), [[tab['url'], tab.get('pinned'), tab.get('group')] for tab in window['tabs']],
                    window.get('groups')] for profile in snapshot.get('browsers', {}).get('google_chrome', {}).get('profiles', ())
@@ -155,7 +163,7 @@ class Apps(Session):
                 *[[folder['uri'] for folder in window['folders']] for window in (snapshot.get('vscode') or {}).get('windows', ())],
                 *[window['locations'] for window in (snapshot.get('file_manager') or {}).get('windows', ())],
                 *[[item['session']] for item in snapshot.get('terminals', ())]]))
-        return result
+        return result, anew
 
 
 def run(root: Path, output: Path, source: Path, call, until, _displays, results: list[dict]) -> None:
@@ -176,7 +184,7 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
     pages = []
     for name in ('first', 'second', 'third', 'fourth'):
         page = root / f'{name}.html'
-        page.write_text('<!doctype html><title>The same title</title>Fixture')
+        page.write_text(KEPT if name == 'fourth' else PAGE)
         pages.append(page.as_uri())
     # An editor on a folder in /tmp is not saved, because a reboot removes the folder.
     lasting = Path(tempfile.mkdtemp(prefix='wsctl-headless-', dir='/var/tmp'))
@@ -195,7 +203,13 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
             const group = await chrome.tabs.group({{tabIds: [first.tabs[1].id, first.tabs[2].id],
                                                     createProperties: {{windowId: first.id}}}});
             await chrome.tabGroups.update(group, {{title: 'Fixture', color: 'cyan', collapsed: true}});
-            await chrome.windows.create({{url: pages[3]}});
+            const second = await chrome.windows.create({{url: pages[3]}});
+            // The group keeps the first address of its tab.
+            for (const tab of [first.tabs[1], second.tabs[0]]) {{
+                while ((await chrome.tabs.get(tab.id)).status !== 'complete')
+                    await new Promise(done => setTimeout(done, 50));
+                await chrome.tabs.update(tab.id, {{url: (tab === first.tabs[1] ? pages[1] : pages[3]) + '#read'}});
+            }}
             await chrome.windows.create({{url: pages[3], type: 'popup', width: 500, height: 400}});
             await chrome.windows.create({{url: {json.dumps(silent)}}});''')
         chrome.close()
@@ -218,11 +232,12 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
     own = session.open_own_window()
     layout = session.arrangement()
     session.focus_own_window()
-    content = session.content()
+    content, anew = session.content()
     (output / 'content.json').write_text(json.dumps(content, indent=2))
+    assert not anew and all(content.values()), (content, anew)
     passed('real-apps-are-saved')
 
-    def restored():
+    def restored(interrupted=False):
         found = session.arrangement()
         session.focus_own_window()
         expected = Counter(layout.values())
@@ -231,8 +246,8 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
             'instead': list((Counter(found.values()) - expected).elements())}
         moves = {item[0]: session.moves(key) for key, item in found.items() if 'external' not in item[0]}
         assert set(moves.values()) == {1}, moves
-        after = session.content()
-        assert after == content, (content, after)
+        after, anew = session.content()
+        assert after == content and (interrupted or not anew), (content, after, anew)
 
     started = time.monotonic()
     saved = session.power_cycle()
@@ -267,6 +282,6 @@ def run(root: Path, output: Path, source: Path, call, until, _displays, results:
     result, seen = session.watched(session.start('lifecycle', 'login'))
     undisturbed(seen)
     assert result['state'] == 'ready', result
-    restored()
+    restored(interrupted=True)
     passed('a-power-off-during-a-login-loses-no-content', notes=saved['notes'])
     own.terminate()

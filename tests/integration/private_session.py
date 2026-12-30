@@ -251,6 +251,7 @@ class Session:
     def watched(self, process, code=0) -> tuple[dict, dict]:
         """Follow a restore as the user sees it: their workspace, their focus and what appears."""
         seen = {'active': set(), 'focus': set(), 'on_mine': set(), 'last_window': time.monotonic(), 'windows': 0}
+        known = set()
         while process.poll() is None:
             shell = self.state()
             apps = [item for item in shell['windows'] if item['title'] != OWN]
@@ -259,8 +260,10 @@ class Session:
             # A window without a size is not on the screen yet.
             seen['on_mine'] |= {item['id'] for item in apps if item['geometry']['width']
                                 and item['workspace'] == shell['active_workspace']}
-            if len(apps) > seen['windows']:
-                seen['windows'], seen['last_window'] = len(apps), time.monotonic()
+            seen['windows'] = max(seen['windows'], len(apps))
+            if not known.issuperset(item['id'] for item in apps):
+                known.update(item['id'] for item in apps)
+                seen['last_window'] = time.monotonic()
             time.sleep(.05)
         seen['tail'] = round(time.monotonic() - seen['last_window'], 2)
         return json.loads(self.finish(process, code=code)), seen

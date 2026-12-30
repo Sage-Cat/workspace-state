@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -446,6 +448,17 @@ class LoginTests(LifecycleMixin, unittest.TestCase):
             document["overall_state"], document["operation_state"], [row["id"] for row in document["stages"]]))
         self.assertEqual({"main": {2: 0}, "study": {1: 0}},
                          {key: item.windows for key, item in self.store.opened().items()})
+
+    def test_login_removes_only_browser_locks_from_an_earlier_boot(self):
+        booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        locks = {}
+        for profile, age in (("google-chrome", -60), ("Codex", 60), ("other", -60)):
+            locks[profile] = Path(os.environ["XDG_CONFIG_HOME"], profile, "SingletonLock")
+            locks[profile].parent.mkdir(parents=True)
+            locks[profile].symlink_to("example-1234")
+            os.utime(locks[profile], (booted + age,) * 2, follow_symlinks=False)
+        self.controller.login()
+        self.assertEqual(["Codex", "other"], [profile for profile, lock in locks.items() if lock.is_symlink()])
 
     def test_login_finishes_an_interrupted_switch(self):
         self.show(7, "slack", STUDY)

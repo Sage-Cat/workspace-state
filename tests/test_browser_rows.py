@@ -177,31 +177,21 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         self.assertEqual(notes, ['Chrome window "Private" cannot be reopened', 'Chrome window "App" cannot be reopened'])
         self.assertEqual(self.companion.sent("restore_window"), [])
 
-    def test_a_closed_chrome_starts_once_and_its_first_window_is_used(self):
-        self.companion.connected = False
-        windows, notes = self.restore(browser.rows(chrome(window("Mail"), window("Docs"))))
-        self.assertEqual((len(windows), notes), (2, []))
-        command, = self.launches
-        self.assertEqual(command[-2], "--new-window")
-        tokens = [item["token"] for item in self.companion.sent("restore_window")]
-        self.assertEqual(sum(command[-1] == browser.bootstrap_url(token) for token in tokens), 1)
-
-    def test_the_start_window_goes_after_a_popup_that_cannot_take_it(self):
-        mail, player = window("Mail"), window("Player", type="popup")
-        for back in ([mail], []):
-            with self.subTest(back=len(back)):
+    def test_a_closed_chrome_starts_once_and_its_start_window_goes_after_a_saved_one_is_there(self):
+        for saved in ([window("Mail"), window("Docs")], [window("Player", type="popup")]):
+            with self.subTest(windows=len(saved)):
                 self.setUp()
                 self.companion.connected = False
-                for saved in back:
-                    self.companion.already(3, saved, gnome_id=30)
-                self.assertEqual(self.restore(browser.rows(chrome(*back, player)))[1], [])
-                popup, = self.companion.sent("restore_window")
-                tokens = [item["token"] for item in self.companion.sent("finish_window")]
-                self.assertEqual(len(tokens), 2)
-                self.assertIn(popup["token"], tokens)
-                self.assertTrue(any(token in self.launches[0][-1] for token in tokens))
-                # Chrome would quit with its last window, so the popup is there first.
-                self.assertEqual("restore_window" in [name for name, _ in self.companion.requests][:-1], True)
+                windows, notes = self.restore(browser.rows(chrome(*saved)))
+                self.assertEqual((len(windows), notes), (len(saved), []))
+                command, = self.launches
+                self.assertEqual(command[-2], "--new-window")
+                start, = [item for item in self.companion.sent("finish_window") if item.get("start")]
+                self.assertEqual(command[-1], browser.bootstrap_url(start["token"]))
+                self.assertNotIn(start["token"], [item["token"] for item in self.companion.sent("restore_window")])
+                # Chrome would quit with its last window.
+                actions = [name for name, _ in self.companion.requests]
+                self.assertLess(actions.index("restore_window"), self.companion.requests.index(("finish_window", start)))
 
     def test_the_start_window_goes_when_chrome_brought_every_window_back(self):
         saved = window("Mail")
@@ -210,6 +200,7 @@ class BrowserRowTests(FakeDesktopMixin, unittest.TestCase):
         windows, notes = self.restore(browser.rows(chrome(saved)))
         self.assertEqual((windows, notes), ([30], []))
         finished, = self.companion.sent("finish_window")
+        self.assertTrue(finished["start"])
         self.assertIn(finished["token"], self.launches[0][-1])
 
     def test_a_chrome_that_never_connects_is_started_once_with_one_sentence_per_window(self):
