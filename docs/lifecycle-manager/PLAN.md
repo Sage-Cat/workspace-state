@@ -184,10 +184,10 @@ verified placements. The other capabilities keep their names: `edit_workspaces`,
 `close_window`, `quiet_restore`. `expect`, `expectation`, `cancel`,
 `workspace-insert`, `workspace-remove` and `place --wait` go.
 
-**Chrome.** The companion never asks for `focused: true`. It creates a restored
-window unfocused, with the marker page as the active first tab and the saved tabs
-behind it, and answers with its window id at once, without waiting for a page. The
-marker title tells wsctl which GNOME window it is. Then wsctl sends the companion
+**Chrome.** The companion never asks for `focused: true`. It brings back the window
+that Chrome closed with the same tabs, or creates one unfocused. The marker page is
+its active tab beside the saved ones, and the answer with the window id does not wait
+for a page. The marker title tells wsctl which GNOME window it is. Then wsctl sends the companion
 `finish_window`: it selects the saved tab and closes the marker tab. wsctl sends
 it also when no GNOME window appeared within the time limit. The marker tab that
 is added to a window that is already open goes from the restore, because it

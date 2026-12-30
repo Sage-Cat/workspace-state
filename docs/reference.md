@@ -54,10 +54,12 @@ are never rewritten automatically.
 The fixed unpacked-extension ID is `gnccboicpdhhhpdcogeleiegokieocmn`.
 
 Restore leaves the tab groups of an open Chrome window as they are. A window that
-wsctl creates again gets its saved groups. A group that Chrome refuses is left
-out and its tabs stay. Chrome's extension API cannot reopen a saved group from
-the bookmarks bar.
-See the [Chrome tab-group API](https://developer.chrome.com/docs/extensions/reference/api/tabGroups).
+Chrome remembers as closed comes back with its own groups. A window that wsctl
+creates again gets its saved groups. Chrome keeps each of them as one more saved
+group, because its extension API cannot reopen a saved group from the bookmarks bar.
+A group that Chrome refuses is left out and its tabs stay.
+See the Chrome APIs for [tab groups](https://developer.chrome.com/docs/extensions/reference/api/tabGroups)
+and [closed windows](https://developer.chrome.com/docs/extensions/reference/api/sessions).
 
 `make install` also installs the Alacritty wrappers. The desktop launcher and the
 GNOME terminal shortcut start no restore. A terminal opened from them without
@@ -155,6 +157,11 @@ If you remove the entry of an app that a save still holds, its windows are notes
 Content and sign-in stay with the app. Disable an app's own autostart if its
 windows should follow the saves.
 
+Chromium apps keep a lock in their profile that names a process only by its number.
+After a power-off that number can belong to another program, which the app then
+kills. Therefore the login first removes `SingletonLock` of Chrome and ChatGPT
+(`google-chrome` and `Codex` in `~/.config`) if it is older than this boot.
+
 ## Browser and desktop integration
 
 Chrome communicates through a native-messaging host and a private Unix socket
@@ -162,16 +169,24 @@ under `$XDG_RUNTIME_DIR/workspace-state/`; wsctl does not parse Chrome's private
 session files.
 
 **Restore.** A profile that is not connected is started once with its
-`--profile-directory`, `--hide-crash-restore-bubble` and one marker window that
-the first saved window takes. The companion must connect within 60 s and
+`--profile-directory`, `--hide-crash-restore-bubble` and one marker window. When
+the first saved window is there, the marker window goes, with the pinned tabs that
+Chrome added to it from its last run. The companion must connect within 60 s and
 report protocol version 3 with `list_windows`, `restore_window`, `finish_window`
 and `exact_capture_identity`.
 
 A saved window and an open one are the same when more than half of the tabs of
 both agree. An open window is taken as it is: restore does not navigate, regroup
-or close it. A saved window with no open one is created once. `restore_window`
-makes an unfocused window with a marker page and the saved tabs and groups, and
-answers without waiting for the pages. wsctl finds the GNOME window by the marker
+or close it. A saved window with no open one is opened once. `restore_window`
+looks among the windows that Chrome remembers as closed, at most 25 with the closed
+tabs. One with the same addresses and pinned tabs in the same order comes back as
+Chrome's own window: with the history of its tabs and the saved tab groups it had. A
+tab in a group opens at the address that its group kept, so a tab whose address
+differs is sent to the saved one. If there is no such window, `restore_window` makes
+an unfocused one with the saved tabs and groups. Chrome does not remember a tab whose
+page never answered, so a window made just before a power-off is made once more.
+Either window gets a marker page, and the
+answer does not wait for the pages. wsctl finds the GNOME window by the marker
 title, and `finish_window` selects the saved tab and removes the marker. Then the
 mover gets one move. Restore does not compare tabs afterwards. An incognito
 window, a window type other than normal or popup, and a window without tabs
