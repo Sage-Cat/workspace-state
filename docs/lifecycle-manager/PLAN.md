@@ -137,17 +137,18 @@ The calls for one placement, in this order:
 They are issued in one turn, also for a window on a hidden workspace. Only a
 growing window gets its `maximize` later, when its app has drawn the full size. No call activates, raises or focuses a window.
 
-**Pending target.** A window on a hidden workspace often takes its size only when
-it is first shown. So the mover keeps the target of a move until the window has
-been visible for one second, and until its monitor connects if it was
-`displaced`. The target is a note for the saves; it causes no second move. A
-newer `PlaceWindow`, a move by you and the end of the window drop it. A move by
-you is a grab with the mouse, a drag in the overview, or a `workspace-changed` or
-`monitor-changed` that neither the mover nor a change of the monitors caused. The
-window list reports the target as `"target": {"workspace", "monitor", "geometry",
-"state"}` next to the current place, and a save records the target. Every listed
-window also carries `workspace_name`. The mover stores workspaces by name, because
-an edit of the slots shifts their numbers.
+**Pending target.** A window on a hidden workspace often takes its size only
+when it is first shown. So the mover keeps the target of a move until the window
+has been visible for one second (up to ten if it does not take its size), and
+until its monitor connects if it was `displaced`. The target is a note for the
+saves; it causes no second move. A newer `PlaceWindow`, a move by you and the
+end of the window drop it. A move by you is a grab with the mouse, a drag in the
+overview, or a `workspace-changed` or `monitor-changed` that neither the mover
+nor a change of the monitors caused. The window list reports the target as
+`"target": {"workspace", "monitor", "geometry", "state"}` next to the current
+place, and a save records the target. Every listed window also carries
+`workspace_name`. The mover stores workspaces by name, because an edit of the
+slots shifts their numbers.
 
 **Slots: `EditWorkspaces(request)`** replaces `InsertWorkspace` and
 `RemoveWorkspace`.
