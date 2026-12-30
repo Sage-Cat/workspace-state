@@ -10,7 +10,7 @@ import argparse
 import ast
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -45,6 +45,20 @@ def _session_ending() -> str | None:
 def _check_session() -> None:
     if reason := _session_ending():
         raise Stopped(reason)
+
+
+def _remove_old_browser_locks() -> None:
+    """Remove the profile locks of Chrome and ChatGPT that are older than this boot.
+
+    Such a lock names its process only by number. If another program has that
+    number now, the app kills it: ChatGPT has ended a starting Chrome this way.
+    """
+    booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    for profile in ("google-chrome", "Codex"):
+        lock = environment_path("XDG_CONFIG_HOME", Path.home() / ".config") / profile / "SingletonLock"
+        with suppress(OSError):
+            if lock.lstat().st_mtime < booted:
+                lock.unlink()
 
 
 @contextmanager
@@ -228,6 +242,7 @@ class Controller:
         report.last_save(self.store.last_save())
         with self._reported(report), procedure_lock(LOCK_SECONDS):
             self.store.clear_opened()
+            _remove_old_browser_locks()
             self._run(report, lambda: startup_control.abort_requested(report.context), login=True)
         return {"state": report.state, "message": report.message, "rows": report.rows}
 
