@@ -5,7 +5,7 @@ if (globalThis.WSCTL_BUILD_REVISION === undefined && typeof importScripts === 'f
 const BUILD_REVISION = globalThis.WSCTL_BUILD_REVISION ?? 'development';
 const NATIVE_HOST = 'org.sagecat.workspace_state';
 const PROTOCOL_VERSION = 3;
-// A restored window starts as this page, so its title names it at once. wsctl
+// A restored window shows this page first, so its title names it at once. wsctl
 // also starts a closed Chrome with it (bootstrap_url in browser.py).
 const RESTORE_MARKER = 'data:text/html,<title>wsctl-bootstrap-';
 
@@ -22,6 +22,7 @@ let reconnectTimer = null;
 let activeNativeMutations = 0;
 let activationPending = false;
 const MUTATING_ACTIONS = new Set(['restore_window', 'finish_window']);
+const reopening = new Set(); // Closed windows that a restore has already taken.
 
 async function configuration() {
     const stored = await chrome.storage.local.get(null);
@@ -50,10 +51,16 @@ function restoreMarker(tab) {
     return url.startsWith('data:text/html,') ? /wsctl-bootstrap-([0-9a-f]{32})/.exec(url)?.[1] ?? null : null;
 }
 
-// Tabs that are not wsctl's own. A window of nothing else is shown as it is.
+// The window that wsctl started Chrome with. Chrome adds the pinned tabs of its last run to it.
+function isStartWindow(tabs) {
+    return tabs.some(restoreMarker) && tabs.every(tab => tab.pinned || restoreMarker(tab));
+}
+
+// Tabs that are not wsctl's own. The start window has only its marker.
 function ownContent(window) {
-    const tabs = (window.tabs ?? []).filter(tab => !restoreMarker(tab));
-    return tabs.length ? {...window, tabs} : window;
+    const tabs = window.tabs ?? [];
+    const start = isStartWindow(tabs);
+    return {...window, tabs: tabs.filter(tab => Boolean(restoreMarker(tab)) === start)};
 }
 
 function browserWindowSummary(window) {
@@ -76,8 +83,10 @@ async function listBrowserWindows() {
     return windows.map(browserWindowSummary);
 }
 
-// wsctl leaves out a window that still has its marker, because it is not finished.
+// The marker of a window that is not finished stays: its title tells the GNOME window.
 async function captureWindow(window, ordinal) {
+    if (isStartWindow(window.tabs ?? []))
+        window = ownContent(window);
     const groups = await chrome.tabGroups.query({windowId: window.id});
     groups.sort((left, right) => left.id - right.id);
     const groupIds = new Map(groups.map((group, index) => [group.id, `group-${index + 1}`]));
@@ -158,33 +167,55 @@ async function groupTabs(windowId, saved, tabs) {
     }
 }
 
-// Answers without waiting for any page. The window is the one Chrome was
-// started with, if wsctl started it, else a new unfocused one.
+// Chrome keeps each tab group for good, so a group made for new tabs is one more
+// copy of it. The window that Chrome itself closed comes back with the group it had.
+async function reopenClosedWindow(saved) {
+    const closed = (await chrome.sessions.getRecentlyClosed()).map(entry => entry.window).find(window =>
+        window && !reopening.has(window.sessionId) && window.tabs.length === saved.tabs.length &&
+        window.tabs.every((tab, index) =>
+            tab.url === saved.tabs[index].url && tab.pinned === Boolean(saved.tabs[index].pinned)));
+    if (!closed)
+        return null;
+    reopening.add(closed.sessionId);
+    const {window} = await chrome.sessions.restore(closed.sessionId);
+    // A tab in a group opens at the address that its group kept, which can be an older one.
+    for (const [index, tab] of window.tabs.entries()) {
+        const {url} = saved.tabs[index] ?? {};
+        if (url && url !== (tab.pendingUrl || tab.url))
+            await chrome.tabs.update(tab.id, {url}).catch(() => {}); // Chrome refuses some addresses.
+    }
+    return window.id;
+}
+
+// Answers without waiting for any page.
 async function restoreWindow({window: saved, token}) {
     if (!/^[0-9a-f]{32}$/.test(token ?? '') || !saved?.tabs?.length)
         throw new Error('A saved window and its token are required');
-    const type = saved.type === 'popup' ? 'popup' : 'normal';
-    let marker = await findMarkerTab(token);
-    if (!marker) {
-        // While Chrome builds a popup, it may put its own size over one that GNOME gives it.
-        const {width, height} = type === 'popup' && saved.bounds || {};
-        const created = await chrome.windows.create(
-            {url: `${RESTORE_MARKER}${token}</title>`, focused: false, type, ...width && height && {width, height}});
-        marker = created.tabs[0];
+    const url = `${RESTORE_MARKER}${token}</title>`;
+    if (saved.type === 'popup') {
+        // It holds one tab, which takes its address when it is finished. While Chrome
+        // builds a popup, it may put its own size over one that GNOME gives it.
+        const {width, height} = saved.bounds ?? {};
+        const popup = await chrome.windows.create(
+            {url, focused: false, type: 'popup', ...width && height && {width, height}});
+        return {window_id: popup.id};
     }
-    // A popup holds one tab, which takes its address when it is finished.
-    if (type === 'normal') {
-        const tabs = [];
-        for (const tab of saved.tabs)
-            tabs.push(await openTab(marker.windowId, tab));
-        await groupTabs(marker.windowId, saved, tabs);
+    const reopened = await reopenClosedWindow(saved);
+    if (reopened !== null) {
+        await chrome.tabs.create({windowId: reopened, url});
+        return {window_id: reopened};
     }
-    return {window_id: marker.windowId};
+    const {id} = await chrome.windows.create({url, focused: false, type: 'normal'});
+    const tabs = [];
+    for (const tab of saved.tabs)
+        tabs.push(await openTab(id, tab));
+    await groupTabs(id, saved, tabs);
+    return {window_id: id};
 }
 
 // Select the saved tab and remove the marker. A window that got no other tab
-// closes with it.
-async function finishWindow({token, active_index: active = 0, url}) {
+// closes with it, and so does the start window.
+async function finishWindow({token, active_index: active = 0, url, start}) {
     const marker = await findMarkerTab(token);
     if (!marker)
         return {finished: false};
@@ -192,8 +223,12 @@ async function finishWindow({token, active_index: active = 0, url}) {
         await chrome.tabs.update(marker.id, {url});
         return {finished: true};
     }
-    const tabs = (await chrome.tabs.query({windowId: marker.windowId}))
-        .filter(tab => tab.id !== marker.id).sort((left, right) => left.index - right.index);
+    const all = await chrome.tabs.query({windowId: marker.windowId});
+    if (start && isStartWindow(all)) {
+        await chrome.windows.remove(marker.windowId);
+        return {finished: true};
+    }
+    const tabs = all.filter(tab => tab.id !== marker.id).sort((left, right) => left.index - right.index);
     if (tabs.length)
         await chrome.tabs.update((tabs[active] ?? tabs[0]).id, {active: true});
     await chrome.tabs.remove(marker.id);

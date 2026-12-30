@@ -7,7 +7,7 @@ files = ["src/**/*.py", "bin/*", "completions/_wsctl", "applications/*.desktop.i
 containers = ["{data}/workspace-state/chrome-extension"]
 # The companion keeps one worker URL and version while its sources are unchanged: Chrome
 # can retain a registration across releases. sha256 covers chrome-extension/; see docs/deployment.md.
-chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-387ea75a338db2ae81c01ebe", sha256="387ea75a338db2ae81c01ebe0b155426a1cddc206faee963e0511a190eb03689"}
+chrome_worker = {manifest="chrome-extension/manifest.json", source="chrome-extension/service-worker.js", revision="r-9b5ec0291ba7a8c47a00267e", sha256="9b5ec0291ba7a8c47a00267eee61c8b3cb3e17e2388e76bcbfe17a4433ab5ff0"}
 probes = [
  {name="native-host", runtime={kind="native-host"}},
  {name="chrome", protocol=3, capabilities=["exact_capture_identity", "restore_window", "finish_window", "installed_build_activation", "runtime_build"], runtime={kind="chrome"}},

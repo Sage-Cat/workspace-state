@@ -9,6 +9,7 @@
     "nativeMessaging",
     "identity",
     "identity.email",
+    "sessions",
     "storage",
     "tabs",
     "tabGroups"

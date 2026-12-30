@@ -378,7 +378,7 @@ def _shows_title(window: dict[str, Any], title: str) -> bool:
 class _Started:
     """A connected profile: what it had open, and the window wsctl started it with."""
     windows: list[dict[str, Any]]
-    spare: list[str]  # The token of that window until a saved one takes it.
+    start: list[str]  # The token of that window until it goes.
 
 
 def _start_profile(profile: dict[str, Any], desk: steps.Desktop) -> _Started:
@@ -396,7 +396,7 @@ def _start_profile(profile: dict[str, Any], desk: steps.Desktop) -> _Started:
         started = uuid.uuid4().hex
         desk.check()
         # A closed Chrome without a window exits at once, so it starts with one:
-        # the marker page that the first saved window takes.
+        # a marker page that goes when the first saved window is there.
         launch_graphical_service([
             command, f"--profile-directory={directory}", "--hide-crash-restore-bubble",
             "--new-window", bootstrap_url(started),
@@ -459,17 +459,16 @@ class _Restore:
             if id(window) in pairs:
                 window_id = _take_open(name, pairs[id(window)], label, desk)
             if window_id is None:
-                window_id = _reopen(name, window, started, label, desk)
+                window_id = _reopen(name, window, label, desk)
         except steps.NotDone as error:
             if str(error).startswith(label):
                 raise
             raise steps.NotDone(f"{label} did not open: {error}") from error
         except BrowserUnavailable as error:
             raise steps.NotDone(f"{label} did not open: {error}") from error
-        # The window Chrome was started with goes when no saved one is left to take it.
-        if started.spare and all(id(other) in pairs for owner, other in self.saved
-                                 if _name(owner) == name and _reopens(other) and other.get("type") != "popup"):
-            _finish_window(name, started.spare.pop())
+        with desk.turn(("chrome-start", name)):
+            if started.start:
+                _finish_window(name, started.start.pop())
         return window_id
 
 
@@ -499,7 +498,9 @@ def _finish_window(profile: str, token: str, window: dict[str, Any] | None = Non
     tabs = (window or {}).get("tabs") or []
     payload: dict[str, Any] = {"token": token, "active_index": next(
         (index for index, tab in enumerate(tabs) if tab.get("active")), 0)}
-    if window and window.get("type") == "popup":
+    if window is None:
+        payload["start"] = True
+    elif window.get("type") == "popup":
         payload["url"] = tabs[0]["url"]
     try:
         request_browser("finish_window", payload, profile=profile, timeout=steps.COMPANION_SECONDS)
@@ -507,17 +508,10 @@ def _finish_window(profile: str, token: str, window: dict[str, Any] | None = Non
         pass  # Unknown whether the marker tab went; the window is there.
 
 
-def _reopen(profile: str, window: dict[str, Any], started: _Started, label: str, desk: steps.Desktop) -> int:
-    kind = window.get("type") or "normal"
+def _reopen(profile: str, window: dict[str, Any], label: str, desk: steps.Desktop) -> int:
     if not _reopens(window):
         raise steps.NotDone(f"{label} cannot be reopened")
-    token = None
-    if kind == "normal":
-        try:
-            token = started.spare.pop()
-        except IndexError:
-            pass
-    token = token or uuid.uuid4().hex
+    token = uuid.uuid4().hex
     marker = f"wsctl-bootstrap-{token}"
     desk.check()
     try:
